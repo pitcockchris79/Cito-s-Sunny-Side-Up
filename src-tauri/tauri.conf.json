@@ -1,8 +1,8 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "citos sunny side up",
-  "version": "0.1.0",
-  "identifier": "com.tauri.dev",
+  "productName": "Sunny Side Up",
+  "version": "0.2.0",
+  "identifier": "com.pitcockchris79.sunnysideup",
   "build": {
     "frontendDist": "/build",
     "devUrl": "http://localhost:3000",
@@ -12,9 +12,9 @@
   "app": {
     "windows": [
       {
-        "title": "citos sunny side up",
-        "width": 800,
-        "height": 600,
+        "title": "Sunny Side Up — Solar Monitor",
+        "width": 1280,
+        "height": 800,
         "resizable": true,
         "fullscreen": false
       }

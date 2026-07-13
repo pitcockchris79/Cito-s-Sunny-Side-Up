@@ -1,0 +1,12 @@
+# GitHub Sponsors funding configuration.
+# Enables the "Sponsor" button on the repo. Users pick their own amount.
+#
+# When you create your GitHub Sponsors profile, replace `pitcockchris79` with
+# your username. The other platforms are optional — uncomment as you set them
+# up. See https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/displaying-a-sponsor-button-in-your-repository
+
+github: [pitcockchris79]
+# patreon: pitcockchris79
+# open_collective: sunny-side-up
+# custom: ['https://pitcockchris79.gumroad.com/l/sunny-side-up-desktop']
+# ko_fi: pitcockchris79

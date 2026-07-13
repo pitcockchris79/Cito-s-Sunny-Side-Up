@@ -689,11 +689,12 @@ The Solution: Install a fast-acting 1A fuse inline on the positive lead right at
 The Issue: When you deploy this React app to Google Cloud Run, it serves over a secure https:// connection. If your app attempts to poll the ESP32 directly via its local home IP address (e.g., http://192.168.1.145/api/telemetry), the browser will block the request under security guidelines called "Mixed Content Blockers."
 The Solution:
 Tauri Desktop App: Running your app within Tauri circumvents this because Tauri operates on a custom protocol (tauri:// or asset://) where standard browser security sandboxing is disabled, allowing direct local HTTP requests.
-Cloud Inversion (Push instead of Pull): Instead of the web dashboard requesting data from the ESP32, program the ESP32 to push its data directly up to your Firebase Firestore database every 5 seconds. The React client then simply listens to Firestore updates. This resolves all local IP routing issues and allows you to view your telemetry anywhere in the world!
+LAN-only Tailscale mesh: Expose your home ESP32 over a Tailscale IP (100.x.x.x) instead of the public internet. The React dashboard can poll `http://100.x.x.x/api/telemetry` over HTTPS without mixed-content warnings, and the data still stays inside your private network.
+Self-hosted backend: Deploy `server.ts` to a small VPS or a Raspberry Pi on your LAN, and have the ESP32 POST telemetry to it. The React dashboard reads from that backend. (Local edition, by design, does not require any cloud account.)
 The Issue: If your home internet goes down, or the gateway is situated out of range of your router, the ESP32 will hang, blocking loop execution, or telemetry data will simply be lost forever.
 The Solution:
 Implement non-blocking Wi-Fi reconnect attempts in your firmware (WiFi.setAutoReconnect(true)).
-Unforeseen Feature: Add a MicroSD card breakout module or utilize the ESP32's internal SPIFFS/LittleFS storage. If the Wi-Fi connection fails, log your telemetry locally. Once internet connectivity is restored, push the cached offline records up to Firestore.
+Unforeseen Feature: Add a MicroSD card breakout module or utilize the ESP32's internal SPIFFS/LittleFS storage. If the Wi-Fi connection fails, log your telemetry locally on the ESP32 itself. Once internet connectivity is restored, replay the cached records to your backend.
 🔍 User Errors & Deployment Pitfalls
 Wiring Swap on RS485: The A(+) and B(-) lines on different manufacturers' RS485 modems are notoriously mislabeled or inverted (sometimes labeled Tx/Rx, +/- or D+/D-). If you cannot establish a Modbus handshake, swap the A and B wires. This is harmless and fixes communication 90% of the time.
 MAX485 Flow Control Timing: The basic MAX485 chip requires you to manually pull the DE (Driver Enable) and RE (Receiver Enable) pins High to transmit, and Low to receive. If your firmware timing is off by even a few microseconds, it will truncate the Modbus packet.
