@@ -1,0 +1,3 @@
+serial,date,assembler,test1_ds18b20,test2_rs485,test3_dashboard,test4_seed,test5_ai,test6_thermal,test7_powercycle,notes
+# Header row only. Append one row per kit built and tested.
+# See docs/assembly-and-qa.md for the QA test procedure.
