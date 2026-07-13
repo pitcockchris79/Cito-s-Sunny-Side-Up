@@ -1,6 +1,10 @@
 {
   "name": "Sunny Side Up",
-  "description": "A high-fidelity dashboard and logger for solar panel outputs and inverter conversion metrics. Includes efficiency metrics, interactive charts, and AI-powered performance diagnostics.",
+  "description": "A high-fidelity dashboard and logger for solar panel outputs and inverter conversion metrics. Includes efficiency metrics, interactive charts, and AI-powered performance diagnostics. Self-hosted, local-first edition.",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"],
+  "edition": "local-only",
+  "storage": "localStorage (browser)",
+  "auth": "none",
+  "version": "0.2.0-local-edition"
 }

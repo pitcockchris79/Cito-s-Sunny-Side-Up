@@ -7,7 +7,8 @@ import dotenv from "dotenv";
 dotenv.config();
 
 const app = express();
-const PORT = 3000;
+const PORT = parseInt(process.env.PORT || '3000', 10);
+const HOST = process.env.HOST || '0.0.0.0';
 
 app.use(express.json());
 
@@ -266,8 +267,8 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Solar Logger Server running on port ${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`Solar Logger Server running on http://${HOST}:${PORT}`);
   });
 }
 

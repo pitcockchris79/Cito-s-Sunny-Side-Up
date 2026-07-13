@@ -7,14 +7,14 @@ import { LogTable } from './components/LogTable';
 import { AnalyticsCharts } from './components/AnalyticsCharts';
 import { AIAnalyst } from './components/AIAnalyst';
 import { HardwareIntegration } from './components/HardwareIntegration';
-import { 
-  Sun, 
-  Zap, 
-  TrendingUp, 
-  Gauge, 
-  Settings, 
-  RefreshCw, 
-  ShieldCheck, 
+import {
+  Sun,
+  Zap,
+  TrendingUp,
+  Gauge,
+  Settings,
+  RefreshCw,
+  ShieldCheck,
   Info,
   Database,
   Download,
@@ -22,23 +22,9 @@ import {
   DollarSign,
   Leaf,
   FileText,
-  User,
-  LogIn,
-  LogOut,
-  Lock,
-  AlertTriangle
+  Lock
 } from 'lucide-react';
 
-// Firebase core modules and references
-import { 
-  onAuthStateChanged, 
-  signInWithPopup, 
-  signInAnonymously, 
-  signOut, 
-  User as FirebaseUser 
-} from 'firebase/auth';
-import { doc, getDoc, setDoc, collection, deleteDoc, getDocs, writeBatch, query, orderBy } from 'firebase/firestore';
-import { auth, db, googleProvider, OperationType, handleFirestoreError } from './lib/firebase';
 import { getApiUrl } from './lib/api';
 
 export default function App() {
@@ -47,11 +33,6 @@ export default function App() {
   const [showConfig, setShowConfig] = useState<boolean>(false);
   const [seeding, setSeeding] = useState<boolean>(false);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(false);
-  const [authError, setAuthError] = useState<string | null>(null);
-  
-  // Firebase Auth states
-  const [currentUser, setCurrentUser] = useState<FirebaseUser | null>(null);
-  const [authLoading, setAuthLoading] = useState<boolean>(true);
   
   const [systemMode, setSystemMode] = useState<'grid-tied' | 'hybrid' | 'off-grid'>(() => {
     const saved = localStorage.getItem('solar_logger_system_mode');
@@ -64,177 +45,34 @@ export default function App() {
     return saved ? parseFloat(saved) : 0.16;
   });
 
-  // Listen for Firebase Auth changes and load configuration & logs accordingly
+  // Local-only load: pull persisted logs out of localStorage on mount.
+  // All previous auth/db loading has been removed in the local edition.
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
-      setAuthLoading(true);
-      if (firebaseUser) {
-        setCurrentUser(firebaseUser);
-        
-        // Load user settings from Firestore
-        const userDocRef = doc(db, 'users', firebaseUser.uid);
-        try {
-          const userDocSnap = await getDoc(userDocRef);
-          
-          if (userDocSnap.exists()) {
-            const userData = userDocSnap.data();
-            const loadedMode = userData.systemMode || 'hybrid';
-            const loadedRate = userData.utilityRate !== undefined ? userData.utilityRate : 0.16;
-            const loadedCapacity = userData.systemCapacityW !== undefined ? userData.systemCapacityW : 4000;
-            
-            setSystemMode(loadedMode);
-            setUtilityRate(loadedRate);
-            setSystemCapacityW(loadedCapacity);
-          } else {
-            // Document doesn't exist, seed default profile
-            await setDoc(userDocRef, {
-              uid: firebaseUser.uid,
-              email: firebaseUser.email || 'guest@sunnyside.local',
-              displayName: firebaseUser.displayName || 'Solar Analyst',
-              photoURL: firebaseUser.photoURL || '',
-              systemMode,
-              utilityRate,
-              systemCapacityW,
-              updatedAt: new Date().toISOString()
-            });
-          }
-
-          // Query user telemetry logs from Firestore
-          const logsQuery = query(
-            collection(db, 'users', firebaseUser.uid, 'logs'),
-            orderBy('timestamp', 'asc')
-          );
-          
-          const logsSnap = await getDocs(logsQuery);
-          const fbLogs: LogEntry[] = [];
-          logsSnap.forEach((d) => {
-            fbLogs.push({
-              ...(d.data() as Omit<LogEntry, 'id'>),
-              id: d.id
-            });
-          });
-
-          // Perform seamless automatic migration if Firestore has no logs but local storage has them
-          const localSavedLogs = localStorage.getItem('solar_logger_logs');
-          if (fbLogs.length === 0 && localSavedLogs) {
-            try {
-              const localLogs: LogEntry[] = JSON.parse(localSavedLogs);
-              if (localLogs.length > 0) {
-                console.log("Migrating local telemetry logs to Firestore database...", firebaseUser.uid);
-                const batch = writeBatch(db);
-                localLogs.forEach((log) => {
-                  const logDocRef = doc(db, 'users', firebaseUser.uid, 'logs', log.id);
-                  const { id, ...logData } = log;
-                  const cleanedLogData: Record<string, any> = {};
-                  Object.entries(logData).forEach(([key, val]) => {
-                    if (val !== undefined) {
-                      cleanedLogData[key] = val;
-                    }
-                  });
-                  batch.set(logDocRef, {
-                    ...cleanedLogData,
-                    userId: firebaseUser.uid
-                  });
-                });
-                await batch.commit();
-
-                // Reload from Firestore
-                const reloadedSnap = await getDocs(logsQuery);
-                const reloadedLogs: LogEntry[] = [];
-                reloadedSnap.forEach((d) => {
-                  reloadedLogs.push({
-                    ...(d.data() as Omit<LogEntry, 'id'>),
-                    id: d.id
-                  });
-                });
-                setLogs(reloadedLogs);
-              } else {
-                setLogs([]);
-              }
-            } catch (e) {
-              console.error("Migration error: ", e);
-              setLogs([]);
-            }
-          } else {
-            setLogs(fbLogs);
-          }
-        } catch (err) {
-          console.error("Firestore loading error: ", err);
-          handleFirestoreError(err, OperationType.GET, `users/${firebaseUser.uid}`);
-        }
-      } else {
-        setCurrentUser(null);
-        // Fallback to offline cached local storage logs
-        const saved = localStorage.getItem('solar_logger_logs');
-        if (saved) {
-          try {
-            setLogs(JSON.parse(saved));
-          } catch (e) {
-            console.error("Failed to load offline logs from local storage", e);
-            setLogs([]);
-          }
-        } else {
-          setLogs([]);
-        }
+    const saved = localStorage.getItem('solar_logger_logs');
+    if (saved) {
+      try {
+        setLogs(JSON.parse(saved));
+      } catch (e) {
+        console.error('Failed to load offline logs from local storage', e);
+        setLogs([]);
       }
-      setAuthLoading(false);
-    });
-    
-    return () => unsubscribe();
+    } else {
+      setLogs([]);
+    }
   }, []);
-
-  // Save settings on changes
-  const updateSystemMode = async (mode: 'grid-tied' | 'hybrid' | 'off-grid') => {
+  // Save settings on changes (local-only edition)
+  const updateSystemMode = (mode: 'grid-tied' | 'hybrid' | 'off-grid') => {
     setSystemMode(mode);
     localStorage.setItem('solar_logger_system_mode', mode);
-    if (auth.currentUser) {
-      try {
-        await setDoc(doc(db, 'users', auth.currentUser.uid), {
-          systemMode: mode,
-          utilityRate,
-          systemCapacityW,
-          updatedAt: new Date().toISOString()
-        }, { merge: true });
-      } catch (err) {
-        console.error("Failed to update system mode in Firestore", err);
-        handleFirestoreError(err, OperationType.UPDATE, `users/${auth.currentUser.uid}`);
-      }
-    }
   };
 
-  const updateUtilityRate = async (rate: number) => {
+  const updateUtilityRate = (rate: number) => {
     setUtilityRate(rate);
     localStorage.setItem('solar_logger_utility_rate', rate.toString());
-    if (auth.currentUser) {
-      try {
-        await setDoc(doc(db, 'users', auth.currentUser.uid), {
-          systemMode,
-          utilityRate: rate,
-          systemCapacityW,
-          updatedAt: new Date().toISOString()
-        }, { merge: true });
-      } catch (err) {
-        console.error("Failed to update utility rate in Firestore", err);
-        handleFirestoreError(err, OperationType.UPDATE, `users/${auth.currentUser.uid}`);
-      }
-    }
   };
 
-  const updateSystemCapacity = async (capacity: number) => {
+  const updateSystemCapacity = (capacity: number) => {
     setSystemCapacityW(capacity);
-    if (auth.currentUser) {
-      try {
-        await setDoc(doc(db, 'users', auth.currentUser.uid), {
-          systemMode,
-          utilityRate,
-          systemCapacityW: capacity,
-          updatedAt: new Date().toISOString()
-        }, { merge: true });
-      } catch (err) {
-        console.error("Failed to update array capacity in Firestore", err);
-        handleFirestoreError(err, OperationType.UPDATE, `users/${auth.currentUser.uid}`);
-      }
-    }
   };
 
   // Sync simulated battery SoC with latest logs on load
@@ -350,24 +188,8 @@ export default function App() {
         weather: solarFactor > 0.6 ? 'sunny' : (solarFactor > 0.2 ? 'cloudy' : 'overcast'),
         notes: modeNotes
       };
-      
-      if (auth.currentUser) {
-        const { id, ...logData } = newLiveLog;
-        const cleanedLogData: Record<string, any> = {};
-        Object.entries(logData).forEach(([key, val]) => {
-          if (val !== undefined) {
-            cleanedLogData[key] = val;
-          }
-        });
-        setDoc(doc(db, 'users', auth.currentUser.uid, 'logs', newLiveLog.id), {
-          ...cleanedLogData,
-          userId: auth.currentUser.uid
-        }).catch(err => {
-          console.error("Error saving live log to Firestore:", err);
-          handleFirestoreError(err, OperationType.WRITE, `users/${auth.currentUser?.uid}/logs/${newLiveLog.id}`);
-        });
-      }
 
+      // Local-only: just append to state; the setLogs below persists to localStorage.
       setLogs((prev) => {
         const updated = [...prev, newLiveLog].sort(
           (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
@@ -400,59 +222,17 @@ export default function App() {
       (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
     );
     await saveLogs(updated);
-
-    if (auth.currentUser) {
-      try {
-        const { id, ...logData } = log;
-        const cleanedLogData: Record<string, any> = {};
-        Object.entries(logData).forEach(([key, val]) => {
-          if (val !== undefined) {
-            cleanedLogData[key] = val;
-          }
-        });
-        await setDoc(doc(db, 'users', auth.currentUser.uid, 'logs', logId), {
-          ...cleanedLogData,
-          userId: auth.currentUser.uid
-        });
-      } catch (err) {
-        console.error("Failed to add log to Firestore:", err);
-        handleFirestoreError(err, OperationType.CREATE, `users/${auth.currentUser.uid}/logs/${logId}`);
-      }
-    }
   };
 
   // Delete a log entry
   const handleDeleteLog = async (id: string) => {
     const filtered = logs.filter(log => log.id !== id);
     await saveLogs(filtered);
-
-    if (auth.currentUser) {
-      try {
-        await deleteDoc(doc(db, 'users', auth.currentUser.uid, 'logs', id));
-      } catch (err) {
-        console.error("Failed to delete log from Firestore:", err);
-        handleFirestoreError(err, OperationType.DELETE, `users/${auth.currentUser.uid}/logs/${id}`);
-      }
-    }
   };
 
-  // Clear all logs
+  // Clear all logs (local-only edition)
   const handleClearLogs = async () => {
     await saveLogs([]);
-
-    if (auth.currentUser) {
-      try {
-        const logsSnap = await getDocs(collection(db, 'users', auth.currentUser.uid, 'logs'));
-        const batch = writeBatch(db);
-        logsSnap.forEach((d) => {
-          batch.delete(doc(db, 'users', auth.currentUser.uid, 'logs', d.id));
-        });
-        await batch.commit();
-      } catch (err) {
-        console.error("Failed to clear logs from Firestore:", err);
-        handleFirestoreError(err, OperationType.DELETE, `users/${auth.currentUser.uid}/logs`);
-      }
-    }
   };
 
   // Seed 48 hours of historical readings from our backend API
@@ -466,30 +246,6 @@ export default function App() {
       const data = await res.json();
       const seededLogs = data.logs as LogEntry[];
       await saveLogs(seededLogs);
-
-      if (auth.currentUser) {
-        console.log("Seeding telemetry logs to Firestore for user:", auth.currentUser.uid);
-        const batch = writeBatch(db);
-        seededLogs.forEach((log) => {
-          const logDocRef = doc(db, 'users', auth.currentUser!.uid, 'logs', log.id);
-          const { id, ...logData } = log;
-          const cleanedLogData: Record<string, any> = {};
-          Object.entries(logData).forEach(([key, val]) => {
-            if (val !== undefined) {
-              cleanedLogData[key] = val;
-            }
-          });
-          batch.set(logDocRef, {
-            ...cleanedLogData,
-            userId: auth.currentUser!.uid
-          });
-        });
-        try {
-          await batch.commit();
-        } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `users/${auth.currentUser.uid}/logs`);
-        }
-      }
     } catch (e) {
       console.error(e);
       alert("Failed to seed historical data. Please verify your connection.");
@@ -950,117 +706,21 @@ export default function App() {
               </>
             )}
 
-            {/* Firebase Auth Controls */}
+            {/* Local-Only Mode Indicator (cloud-sync edition removed) */}
             <div className="flex items-center gap-2 border-l border-slate-800/80 pl-2 ml-1">
-              {authLoading ? (
-                <div className="h-8 w-24 bg-[#1A1C20] border border-slate-800 animate-pulse flex items-center justify-center">
-                  <span className="text-[8px] text-slate-500 font-bold uppercase tracking-wider">SYNCING...</span>
-                </div>
-              ) : currentUser ? (
-                <div className="flex items-center gap-2">
-                  <div className="flex items-center gap-1.5 bg-[#1A1C20] border border-slate-800 px-2.5 py-1.5">
-                    {currentUser.photoURL ? (
-                      <img src={currentUser.photoURL} alt="User Avatar" className="w-4 h-4 rounded-full" referrerPolicy="no-referrer" />
-                    ) : (
-                      <div className="w-4 h-4 rounded-full bg-yellow-500 flex items-center justify-center text-[10px] font-bold text-slate-950 uppercase">
-                        {currentUser.displayName ? currentUser.displayName[0] : (currentUser.isAnonymous ? 'G' : 'U')}
-                      </div>
-                    )}
-                    <div className="hidden md:flex flex-col text-left">
-                      <span className="text-[8px] font-bold text-white uppercase tracking-wider max-w-[100px] truncate">
-                        {currentUser.displayName || (currentUser.isAnonymous ? 'Guest Analyst' : 'Cloud Analyst')}
-                      </span>
-                      <span className="text-[7px] text-emerald-400 font-bold uppercase tracking-widest mt-[-2px]">
-                        ● CLOUD SYNCED
-                      </span>
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => signOut(auth)}
-                    className="text-[10px] font-mono font-bold text-slate-400 hover:text-white bg-[#1A1C20] hover:bg-slate-800 border border-slate-800 px-2.5 py-2 flex items-center gap-1 transition-all uppercase cursor-pointer"
-                    title="Sign Out of Cloud Session"
-                  >
-                    <LogOut size={11} />
-                    <span className="hidden sm:inline">DISCONNECT</span>
-                  </button>
-                </div>
-              ) : (
-                <div className="flex items-center gap-1">
-                  <button
-                    onClick={() => {
-                      setAuthError(null);
-                      signInWithPopup(auth, googleProvider)
-                        .catch((err) => {
-                          console.log("Google Sign-In blocked/failed. Falling back to anonymous login.", err);
-                          signInAnonymously(auth).catch((anonErr) => {
-                            console.error("Anonymous Sign-In failed too:", anonErr);
-                            setAuthError(
-                              "Google Sign-In failed/blocked. Automatic Guest fallback also failed because the Anonymous Sign-In provider is disabled in your Firebase Console configuration."
-                            );
-                          });
-                        });
-                    }}
-                    className="text-[10px] font-mono font-bold text-slate-950 bg-emerald-500 hover:bg-emerald-400 border border-emerald-600 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer"
-                    title="Sync Telemetry index with secure Google Cloud account"
-                  >
-                    <LogIn size={12} />
-                    CLOUD SYNC
-                  </button>
-                  <button
-                    onClick={() => {
-                      setAuthError(null);
-                      signInAnonymously(auth).catch((err) => {
-                        console.error("Anonymous Sign-In failed:", err);
-                        setAuthError(
-                          "Guest/Anonymous login failed because the 'Anonymous' provider is disabled in your Firebase Authentication settings."
-                        );
-                      });
-                    }}
-                    className="text-[9px] font-mono font-bold text-slate-400 hover:text-white bg-[#1A1C20] hover:bg-slate-800 border border-slate-800 px-2 py-2 transition-all uppercase cursor-pointer"
-                    title="Log in anonymously as a Guest Analyst"
-                  >
-                    GUEST
-                  </button>
-                </div>
-              )}
+              <div
+                className="flex items-center gap-1.5 bg-[#1A1C20] border border-slate-800 px-2.5 py-1.5"
+                title="Running in fully local mode. Your telemetry stays in this browser (localStorage)."
+              >
+                <ShieldCheck size={12} className="text-emerald-400" />
+                <span className="text-[9px] font-bold text-emerald-400 uppercase tracking-widest">
+                  ● Local Mode
+                </span>
+              </div>
             </div>
           </div>
         </div>
       </header>
-
-      {/* Auth and Connection Error Banner */}
-      {authError && (
-        <div className="max-w-7xl mx-auto px-6 mt-4">
-          <div className="bg-red-500/10 border border-red-500/30 p-4 text-xs text-red-400 flex items-start justify-between gap-3">
-            <div className="flex gap-2">
-              <AlertTriangle size={16} className="shrink-0 mt-0.5 text-red-500" />
-              <div>
-                <p className="font-bold uppercase tracking-wider text-[10px]">Database Authentication Constraint</p>
-                <p className="mt-1 leading-relaxed text-slate-300">
-                  {authError}
-                </p>
-                <div className="mt-2 text-[9px] text-slate-500 leading-relaxed font-sans max-w-4xl space-y-1">
-                  <p><strong>Recommended Next Steps:</strong></p>
-                  <ul className="list-disc pl-4 space-y-0.5">
-                    <li>
-                      <strong>Enable Anonymous Sign-In:</strong> Go to your <a href={`https://console.firebase.google.com/project/${auth.app.options.projectId}/authentication/providers`} target="_blank" rel="noopener noreferrer" className="text-yellow-500 hover:underline font-bold">Firebase Console &rarr; Authentication &rarr; Sign-in method</a> and enable the <strong>Anonymous</strong> provider.
-                    </li>
-                    <li>
-                      <strong>Google Sign-In Popup Support:</strong> Browsers block third-party popups inside iframes. To use Google Account sync, click the <strong>Open in New Tab</strong> button at the top-right corner of the screen and try again.
-                    </li>
-                  </ul>
-                </div>
-              </div>
-            </div>
-            <button
-              onClick={() => setAuthError(null)}
-              className="text-slate-500 hover:text-white uppercase font-bold text-[9px] px-2 py-1 border border-slate-800 bg-[#14161C] cursor-pointer"
-            >
-              DISMISS
-            </button>
-          </div>
-        </div>
-      )}
 
       {/* Main Container */}
       <main className="max-w-7xl mx-auto px-6 mt-8 space-y-8">

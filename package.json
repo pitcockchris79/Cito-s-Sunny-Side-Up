@@ -1,15 +1,17 @@
 {
-  "name": "react-example",
+  "name": "sunny-side-up",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.2.0-local-edition",
   "type": "module",
+  "description": "Self-hosted solar inverter monitor with AI-powered diagnostics. Local-only edition.",
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
     "start": "node dist/server.cjs",
     "tauri": "tauri",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "verify:no-firebase": "node scripts/verify-no-firebase.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
@@ -17,7 +19,6 @@
     "@vitejs/plugin-react": "^5.0.4",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
-    "firebase": "^12.15.0",
     "jspdf": "^4.2.1",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
@@ -37,5 +38,18 @@
     "tsx": "^4.21.0",
     "typescript": "~5.8.2",
     "vite": "^6.2.3"
-  }
+  },
+  "keywords": [
+    "solar",
+    "inverter",
+    "off-grid",
+    "monitoring",
+    "self-hosted",
+    "local-first",
+    "ai",
+    "gemini",
+    "esp32",
+    "modbus"
+  ],
+  "license": "MIT"
 }
