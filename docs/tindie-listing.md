@@ -72,6 +72,8 @@ The dashboard runs entirely on the ESP32 + your browser. No cloud account, no su
 6. **Open** `http://<esp32-ip>:3000` from any computer on your LAN. Done.
 
 Full wiring diagrams and pin mappings are in the project's [Hardware Integration Guide](https://github.com/pitcockchris79/Cito-s-Sunny-Side-Up/blob/main/HARDWARE_INTEGRATION_GUIDE.md).
+- The printed quickstart card that ships in every kit is reproduced at [`docs/quickstart-card.md`](https://github.com/pitcockchris79/Cito-s-Sunny-Side-Up/blob/main/docs/quickstart-card.md).
+- Production-floor assembly procedure + 7-stage QA test plan at [`docs/assembly-and-qa.md`](https://github.com/pitcockchris79/Cito-s-Sunny-Side-Up/blob/main/docs/assembly-and-qa.md).
 
 ### Bill of materials — what your $199 buys
 
