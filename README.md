@@ -2,6 +2,12 @@
 
 A self-hosted solar inverter monitor with AI-powered diagnostics. **Local-only edition**: everything runs in your browser (and an embedded Node/Express server, or the Tauri desktop bundle). No cloud account required, no telemetry leaves your network.
 
+[![Sponsor on GitHub](https://img.shields.io/badge/Sponsor-pitcockchris79-pink?logo=github)](https://github.com/sponsors/pitcockchris79)
+
+## Support this project
+
+If Sunny Side Up is useful to you, the most helpful thing you can do is [sponsor the maintainer on GitHub](https://github.com/sponsors/pitcockchris79). Pre-flashed hardware kits are also for sale — see [Pre-flashed kit](#pre-flashed-kit) below.
+
 ## Features
 
 - 📊 Real-time DC/AC power monitoring (volts, amps, watts, efficiency, panel temperature)
@@ -48,7 +54,13 @@ See [`HARDWARE_INTEGRATION_GUIDE.md`](HARDWARE_INTEGRATION_GUIDE.md) for full BO
 
 ## Pre-flashed kit
 
-Want a turnkey setup? **Pre-flashed ESP32 + sensors + wiring guide — $199.** _(Tindie listing coming soon — open an issue or watch the repo for the announcement.)_ For now, ping the maintainer directly.
+Want a turnkey setup? **Pre-flashed ESP32 + sensors + wiring guide — $199.**
+
+- Full BOM + cost breakdown + support policy in [`docs/tindie-listing.md`](docs/tindie-listing.md)
+- Tindie store: _coming soon — link will appear here when the listing is published_
+- For now, ping the maintainer directly
+
+For broader questions about pricing tiers, commercial licensing, or sponsorship, see [`docs/monetization.md`](docs/monetization.md).
 
 ## Project layout
 

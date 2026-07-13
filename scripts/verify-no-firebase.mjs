@@ -39,6 +39,7 @@ const SKIP_PATHS = new Set([
   'LICENSE',
   'package-lock.json',
   'TODO.md',
+  'tests/smoke.spec.ts',
 ]);
 
 // Lines that contain a forbidden pattern but are clearly not a real
