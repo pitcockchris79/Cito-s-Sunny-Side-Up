@@ -45,7 +45,7 @@ export const AIAnalyst: React.FC<AIAnalystProps> = ({ logs, systemCapacityW }) =
     setReport(null);
 
     try {
-      const response = await fetch(getApiUrl("/api/analyze-performance"), {
+      const response = await fetch(getApiUrl("/api/ai/analyze"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ logs, systemCapacityW })
@@ -54,7 +54,11 @@ export const AIAnalyst: React.FC<AIAnalystProps> = ({ logs, systemCapacityW }) =
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(data.error || "Failed to generate AI performance report.");
+        // Handle graceful "AI disabled" case
+        if (response.status === 400 && data.error === 'no_key') {
+          throw new Error('AI disabled — set GEMINI_API_KEY to enable');
+        }
+        throw new Error(data.error || 'Failed to generate AI performance report.');
       }
 
       setReport(data);
@@ -141,13 +145,11 @@ export const AIAnalyst: React.FC<AIAnalystProps> = ({ logs, systemCapacityW }) =
                   {error}
                 </p>
                 {error.includes("API Key") && (
-                  <div className="mt-3.5 p-3 bg-[#111318] border border-slate-800 text-[10px] text-slate-400 leading-normal uppercase">
-                    <p className="text-slate-200 font-bold mb-1">To configure your Gemini API Key:</p>
-                    1. Navigate to Google AI Studio Workspace.<br />
-                    2. Click Settings &gt; Secrets panel.<br />
-                    3. Bind key to <code className="bg-[#1A1C20] text-yellow-500 px-1 rounded border border-slate-800 font-mono text-xxs lowercase">GEMINI_API_KEY</code>.<br />
-                    4. Rerun smart diagnostic pipeline.
-                  </div>
+                  <div className="mt-3.5 p-3 bg-[#111318] border border-slate-800 text-[10px] text-slate-400 leading-normal uppercase space-y-2">
+                  <p className="text-slate-200 font-bold">AI Diagnostics Unavailable</p>
+                  <p>The Gemini API key is not configured on the backend server.</p>
+                  <p>Set the <code className="bg-[#1A1C20] text-yellow-500 px-1 rounded border border-slate-800 font-mono text-xxs">GEMINI_API_KEY</code> environment variable on your backend host, then restart the server.</p>
+                </div>
                 )}
               </div>
             </div>
