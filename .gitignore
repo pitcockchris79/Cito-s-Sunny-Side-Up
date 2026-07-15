@@ -6,3 +6,9 @@ coverage/
 *.log
 .env*
 !.env.example
+# Firmware secrets (real credentials — never commit)
+firmware/esp32_logger/secrets.h
+# PlatformIO build artifacts
+.pio/
+*.pio/
+*.pio/
