@@ -21,6 +21,11 @@ import type { TelemetryRow } from "./db.js";
 
 const ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models";
 
+// Models tried in order. We use whichever the user's key actually has
+// access to. As of 2026-07, gemini-2.0-flash is widely available; older
+// 1.5 models may still work for some keys but are being deprecated.
+const MODEL_FALLBACKS = ["gemini-2.0-flash", "gemini-1.5-flash", "gemini-1.5-pro"];
+
 export type AiOk = {
   ok: true;
   summary: string;
@@ -57,51 +62,61 @@ export class AiClient {
     const sample = input.telemetry.slice(-30); // last 30 rows; cheap
     const prompt = buildPrompt({ ...agg, sample, range: input.range, question: input.question });
 
-    const url = `${ENDPOINT}/${encodeURIComponent(this.model)}:generateContent?key=${encodeURIComponent(this.apiKey)}`;
+    const body = JSON.stringify({
+      contents: [{ role: "user", parts: [{ text: prompt }] }],
+      generationConfig: {
+        temperature: 0.4,
+        responseMimeType: "application/json",
+      },
+      systemInstruction: {
+        role: "system",
+        parts: [{
+          text: "You are Sunny Side Up, a concise solar inverter diagnostic assistant. Respond ONLY with valid JSON matching: {\"summary\": string, \"suggestions\": string[], \"anomalies\": string[]}. Use plain language, no Markdown.",
+        }],
+      },
+    });
 
-    try {
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          contents: [{ role: "user", parts: [{ text: prompt }] }],
-          generationConfig: {
-            temperature: 0.4,
-            responseMimeType: "application/json",
-          },
-          systemInstruction: {
-            role: "system",
-            parts: [{
-              text: "You are Sunny Side Up, a concise solar inverter diagnostic assistant. Respond ONLY with valid JSON matching: {\"summary\": string, \"suggestions\": string[], \"anomalies\": string[]}. Use plain language, no Markdown.",
-            }],
-          },
-        }),
-      });
-
-      if (!res.ok) {
-        const body = await safeText(res);
-        logger.warn({ status: res.status, body }, "Gemini call failed");
-        return { ok: false, error: "api_error", detail: `HTTP ${res.status}` };
+    // Try the configured model first; on 404 (model not available for this key)
+    // fall back through known alternatives. We don't waste time on other status
+    // codes — those will fail the same way for any model.
+    const candidates = Array.from(new Set([this.model, ...MODEL_FALLBACKS]));
+    let lastErr: { status: number; body: string; model: string } | null = null;
+    for (const candidate of candidates) {
+      const candidateUrl = `${ENDPOINT}/${encodeURIComponent(candidate)}:generateContent?key=${encodeURIComponent(this.apiKey)}`;
+      try {
+        const res = await fetch(candidateUrl, { method: "POST", headers: { "content-type": "application/json" }, body });
+        if (res.status === 404) {
+          const errBody = await safeText(res);
+          logger.warn({ model: candidate, status: 404, body: errBody.slice(0, 200) }, "Gemini model not found, trying next");
+          lastErr = { status: 404, body: errBody, model: candidate };
+          continue;
+        }
+        if (!res.ok) {
+          const errBody = await safeText(res);
+          logger.warn({ model: candidate, status: res.status, body: errBody }, "Gemini call failed");
+          return { ok: false, error: "api_error", detail: `HTTP ${res.status} from ${candidate}` };
+        }
+        const json = await res.json() as GeminiResponse;
+        const text = json?.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
+        const parsed = safeParseJson(text);
+        if (!parsed) {
+          logger.warn({ model: candidate, text: text.slice(0, 500) }, "Gemini returned unparseable JSON");
+          return { ok: false, error: "parse_error", detail: text.slice(0, 500) };
+        }
+        return {
+          ok: true,
+          model: candidate,
+          generatedAt: new Date().toISOString(),
+          summary: String(parsed.summary ?? ""),
+          suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions.map(String) : [],
+          anomalies: Array.isArray(parsed.anomalies) ? parsed.anomalies.map(String) : [],
+        };
+      } catch (e) {
+        logger.error({ err: e, model: candidate }, "Gemini call threw");
+        return { ok: false, error: "api_error", detail: e instanceof Error ? e.message : String(e) };
       }
-      const json = await res.json() as GeminiResponse;
-      const text = json?.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
-      const parsed = safeParseJson(text);
-      if (!parsed) {
-        logger.warn({ text: text.slice(0, 500) }, "Gemini returned unparseable JSON");
-        return { ok: false, error: "parse_error", detail: text.slice(0, 500) };
-      }
-      return {
-        ok: true,
-        model: this.model,
-        generatedAt: new Date().toISOString(),
-        summary: String(parsed.summary ?? ""),
-        suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions.map(String) : [],
-        anomalies: Array.isArray(parsed.anomalies) ? parsed.anomalies.map(String) : [],
-      };
-    } catch (e) {
-      logger.error({ err: e }, "Gemini call threw");
-      return { ok: false, error: "api_error", detail: e instanceof Error ? e.message : String(e) };
     }
+    return { ok: false, error: "api_error", detail: `No working model (tried: ${candidates.join(", ")}); last error: HTTP ${lastErr?.status} from ${lastErr?.model}` };
   }
 }
 
