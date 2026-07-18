@@ -45,7 +45,7 @@ app.get('/api/bootstrap', (_req, res) => {
   });
 });
 
-// --- Bearer-token middleware (opt-in) ---
+// --- Bearer-token middleware (opt-in, scoped to /api/*) ---
 const requireAuth = (req: any, res: any, next: any) => {
   if (!API_TOKEN) return next();
   const auth = req.get('Authorization') || '';
@@ -55,7 +55,17 @@ const requireAuth = (req: any, res: any, next: any) => {
   }
   next();
 };
-app.use(requireAuth);
+
+// Public poller status (operator-visibility, no secrets).
+app.get('/api/poller/status', (_req, res) => {
+  if (!inverterPoller) return res.json({ enabled: false, running: false });
+  res.json({ enabled: true, ...inverterPoller.status() });
+});
+
+// Scope auth to /api/* only — the SPA HTML and static assets must stay
+// reachable so the frontend can boot, fetch /api/bootstrap, then send
+// Bearer headers on subsequent /api/* calls.
+app.use('/api', requireAuth);
 
 // Initialize Gemini SDK with telemetry header
 const ai = process.env.GEMINI_API_KEY 
@@ -249,11 +259,6 @@ if (POLLER_CONFIG.enabled) {
     }
   }
 }
-
-app.get('/api/poller/status', (_req, res) => {
-  if (!inverterPoller) return res.json({ enabled: false, running: false });
-  res.json({ enabled: true, ...inverterPoller.status() });
-});
 
 app.post('/api/poller/tick', async (_req, res) => {
   if (!inverterPoller) return res.status(503).json({ error: 'poller not running' });

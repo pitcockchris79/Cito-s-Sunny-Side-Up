@@ -2,9 +2,9 @@
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "citos sunny side up",
   "version": "0.1.0",
-  "identifier": "com.tauri.dev",
+  "identifier": "dev.pitcockchris79.citos-sunny-side-up",
   "build": {
-    "frontendDist": "/build",
+    "frontendDist": "../dist",
     "devUrl": "http://localhost:3000",
     "beforeDevCommand": "npm run dev",
     "beforeBuildCommand": "npm run build"
