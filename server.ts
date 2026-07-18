@@ -4,6 +4,11 @@ import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
 import { createStorage, type LogEntry } from "./server/storage.js";
+import {
+  buildSource,
+  InverterPoller,
+  pollerConfigFromEnv,
+} from "./server/poller.js";
 
 dotenv.config();
 
@@ -225,6 +230,37 @@ if (STORAGE_MODE === 'local') {
   app.delete('/api/logs/:id', notImpl);
 }
 
+// --- Inverter poller (only when STORAGE_MODE=local + POLLER_ENABLED=true) ---
+const POLLER_CONFIG = pollerConfigFromEnv();
+let inverterPoller: InverterPoller | null = null;
+
+if (POLLER_CONFIG.enabled) {
+  if (STORAGE_MODE !== 'local') {
+    console.warn('[poller] POLLER_ENABLED=true ignored: requires STORAGE_MODE=local (no server-side storage adapter in firebase mode).');
+  } else {
+    try {
+      const source = buildSource(POLLER_CONFIG);
+      inverterPoller = new InverterPoller(source, storage as any, POLLER_CONFIG.intervalMs);
+      inverterPoller.start();
+      console.log(`[poller] started: source=${source.name} interval=${POLLER_CONFIG.intervalMs}ms`);
+      if (source.name === 'http') console.log(`[poller] http target: ${POLLER_CONFIG.url}`);
+    } catch (e: any) {
+      console.error('[poller] failed to start:', e?.message);
+    }
+  }
+}
+
+app.get('/api/poller/status', (_req, res) => {
+  if (!inverterPoller) return res.json({ enabled: false, running: false });
+  res.json({ enabled: true, ...inverterPoller.status() });
+});
+
+app.post('/api/poller/tick', async (_req, res) => {
+  if (!inverterPoller) return res.status(503).json({ error: 'poller not running' });
+  const result = await inverterPoller.tickOnce();
+  res.json(result);
+});
+
 // AI analysis endpoint using Gemini
 app.post("/api/analyze-performance", async (req, res) => {
   try {
@@ -366,6 +402,17 @@ async function startServer() {
   app.listen(PORT, HOST, () => {
     console.log(`Solar Logger Server running on http://${HOST}:${PORT}/  (storage=${STORAGE_MODE})`);
   });
+
+  // Graceful shutdown: stop the poller if it's running.
+  const shutdown = () => {
+    if (inverterPoller) {
+      inverterPoller.stop();
+      console.log('[poller] stopped');
+    }
+    process.exit(0);
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }
 
 startServer();
