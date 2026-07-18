@@ -6,3 +6,12 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Local SQLite database files (server storage in STORAGE_MODE=local)
+data/
+*.db
+*.sqlite
+*.sqlite3
+
+# OpenClaw workspace state (if cloned into a project that exports one)
+.openclaw-workspace-state.json

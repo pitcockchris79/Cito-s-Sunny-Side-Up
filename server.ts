@@ -3,6 +3,7 @@ import path from "path";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
+import { createStorage, type LogEntry } from "./server/storage.js";
 
 dotenv.config();
 
@@ -167,6 +168,62 @@ app.get("/api/seed-logs", (req, res) => {
     res.status(500).json({ error: err.message || "Failed to generate seed logs." });
   }
 });
+
+// --- Storage-backed logs (only registered in STORAGE_MODE=local) ---
+const storage = createStorage({ mode: STORAGE_MODE, sqlitePath: process.env.SQLITE_PATH });
+if (STORAGE_MODE === 'local') {
+  const dbFile = process.env.SQLITE_PATH || path.join(process.cwd(), 'data', 'sunny.db');
+  console.log(`[storage] SQLite at ${dbFile}`);
+
+  app.get('/api/logs', (_req, res) => {
+    try {
+      res.json({ logs: storage.listLogs() });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || 'failed to list logs' });
+    }
+  });
+
+  app.post('/api/logs', (req, res) => {
+    try {
+      const body = req.body;
+      if (!body || !Array.isArray(body.logs)) {
+        return res.status(400).json({ error: 'expected { logs: LogEntry[] }' });
+      }
+      storage.upsertLogs(body.logs as LogEntry[]);
+      res.json({ ok: true, count: body.logs.length });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || 'failed to upsert logs' });
+    }
+  });
+
+  app.delete('/api/logs/:id', (req, res) => {
+    try {
+      storage.deleteLog(req.params.id);
+      res.json({ ok: true });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || 'failed to delete log' });
+    }
+  });
+
+  app.delete('/api/logs', (_req, res) => {
+    try {
+      storage.deleteAllLogs();
+      res.json({ ok: true });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || 'failed to clear logs' });
+    }
+  });
+} else {
+  // In firebase mode the frontend talks to Firestore directly. These endpoints
+  // return 501 with a clear message instead of pretending they exist.
+  const notImpl = (_req: any, res: any) => res.status(501).json({
+    error: 'STORAGE_MODE=firebase; logs are managed by Firestore on the client. Set STORAGE_MODE=local to use server-side SQLite.',
+  });
+  app.get('/api/logs', notImpl);
+  app.post('/api/logs', notImpl);
+  app.delete('/api/logs', notImpl);
+  app.delete('/api/logs/:id', notImpl);
+}
 
 // AI analysis endpoint using Gemini
 app.post("/api/analyze-performance", async (req, res) => {

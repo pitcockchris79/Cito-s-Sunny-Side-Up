@@ -1,0 +1,189 @@
+import { DatabaseSync } from 'node:sqlite';
+import path from 'path';
+import fs from 'fs';
+
+// Server-side mirror of the LogEntry interface. Keep in sync with src/types.ts.
+export interface LogEntry {
+  id: string;
+  timestamp: string;
+  solarVolts: number;
+  solarAmps: number;
+  solarWatts: number;
+  inverterVolts: number;
+  inverterAmps: number;
+  inverterWatts: number;
+  efficiency: number;
+  lossWatts: number;
+  panelTemp?: number;
+  gridFreq?: number;
+  batterySoC?: number;
+  systemMode?: 'grid-tied' | 'hybrid' | 'off-grid';
+  weather?: 'sunny' | 'cloudy' | 'overcast' | 'rainy' | 'shaded' | 'unknown';
+  notes?: string;
+  userId?: string;
+}
+
+export interface Storage {
+  readonly mode: 'local' | 'firebase';
+  listLogs(): LogEntry[];
+  upsertLogs(logs: LogEntry[]): void;
+  deleteLog(id: string): void;
+  deleteAllLogs(): void;
+  close(): void;
+}
+
+class SqliteStorage implements Storage {
+  readonly mode = 'local' as const;
+  private db: DatabaseSync;
+
+  constructor(filePath: string) {
+    const dir = path.dirname(filePath);
+    fs.mkdirSync(dir, { recursive: true });
+
+    this.db = new DatabaseSync(filePath);
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS logs (
+        id TEXT PRIMARY KEY,
+        timestamp TEXT NOT NULL,
+        solar_volts REAL NOT NULL,
+        solar_amps REAL NOT NULL,
+        solar_watts REAL NOT NULL,
+        inverter_volts REAL NOT NULL,
+        inverter_amps REAL NOT NULL,
+        inverter_watts REAL NOT NULL,
+        efficiency REAL NOT NULL,
+        loss_watts REAL NOT NULL,
+        panel_temp REAL,
+        grid_freq REAL,
+        battery_soc REAL,
+        system_mode TEXT,
+        weather TEXT,
+        notes TEXT,
+        user_id TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON logs(timestamp);
+    `);
+  }
+
+  listLogs(): LogEntry[] {
+    const rows = this.db.prepare('SELECT * FROM logs ORDER BY timestamp DESC').all() as any[];
+    return rows.map(rowToLog);
+  }
+
+  upsertLogs(logs: LogEntry[]): void {
+    if (logs.length === 0) return;
+    const stmt = this.db.prepare(`
+      INSERT INTO logs (
+        id, timestamp,
+        solar_volts, solar_amps, solar_watts,
+        inverter_volts, inverter_amps, inverter_watts,
+        efficiency, loss_watts,
+        panel_temp, grid_freq, battery_soc,
+        system_mode, weather, notes, user_id
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        timestamp       = excluded.timestamp,
+        solar_volts     = excluded.solar_volts,
+        solar_amps      = excluded.solar_amps,
+        solar_watts     = excluded.solar_watts,
+        inverter_volts  = excluded.inverter_volts,
+        inverter_amps   = excluded.inverter_amps,
+        inverter_watts  = excluded.inverter_watts,
+        efficiency      = excluded.efficiency,
+        loss_watts      = excluded.loss_watts,
+        panel_temp      = excluded.panel_temp,
+        grid_freq       = excluded.grid_freq,
+        battery_soc     = excluded.battery_soc,
+        system_mode     = excluded.system_mode,
+        weather         = excluded.weather,
+        notes           = excluded.notes,
+        user_id         = excluded.user_id
+    `);
+    const tx = this.db.prepare('BEGIN');
+    const commit = this.db.prepare('COMMIT');
+    const rollback = this.db.prepare('ROLLBACK');
+    tx.run();
+    try {
+      for (const log of logs) {
+        stmt.run(
+          log.id, log.timestamp,
+          log.solarVolts, log.solarAmps, log.solarWatts,
+          log.inverterVolts, log.inverterAmps, log.inverterWatts,
+          log.efficiency, log.lossWatts,
+          log.panelTemp ?? null, log.gridFreq ?? null, log.batterySoC ?? null,
+          log.systemMode ?? null, log.weather ?? null, log.notes ?? null,
+          log.userId ?? null
+        );
+      }
+      commit.run();
+    } catch (e) {
+      rollback.run();
+      throw e;
+    }
+  }
+
+  deleteLog(id: string): void {
+    this.db.prepare('DELETE FROM logs WHERE id = ?').run(id);
+  }
+
+  deleteAllLogs(): void {
+    this.db.prepare('DELETE FROM logs').run();
+  }
+
+  close() {
+    this.db.close();
+  }
+}
+
+class FirebasePassthroughStorage implements Storage {
+  readonly mode = 'firebase' as const;
+  listLogs(): LogEntry[] { throw notImpl('list'); }
+  upsertLogs(_logs: LogEntry[]): void { throw notImpl('upsert'); }
+  deleteLog(_id: string): void { throw notImpl('delete'); }
+  deleteAllLogs(): void { throw notImpl('deleteAll'); }
+  close() {}
+}
+
+function notImpl(op: string) {
+  return new Error(
+    `Storage operation '${op}' not available in firebase mode; the frontend talks to Firestore directly. ` +
+    `Set STORAGE_MODE=local to use server-side SQLite.`
+  );
+}
+
+function rowToLog(row: any): LogEntry {
+  return {
+    id: row.id,
+    timestamp: row.timestamp,
+    solarVolts: row.solar_volts,
+    solarAmps: row.solar_amps,
+    solarWatts: row.solar_watts,
+    inverterVolts: row.inverter_volts,
+    inverterAmps: row.inverter_amps,
+    inverterWatts: row.inverter_watts,
+    efficiency: row.efficiency,
+    lossWatts: row.loss_watts,
+    panelTemp: row.panel_temp ?? undefined,
+    gridFreq: row.grid_freq ?? undefined,
+    batterySoC: row.battery_soc ?? undefined,
+    systemMode: row.system_mode ?? undefined,
+    weather: row.weather ?? undefined,
+    notes: row.notes ?? undefined,
+    userId: row.user_id ?? undefined,
+  };
+}
+
+export interface StorageFactoryOptions {
+  mode: string;
+  sqlitePath?: string;
+}
+
+export function createStorage(opts: StorageFactoryOptions): Storage {
+  if (opts.mode === 'local') {
+    const filePath = opts.sqlitePath || path.join(process.cwd(), 'data', 'sunny.db');
+    return new SqliteStorage(filePath);
+  }
+  return new FirebasePassthroughStorage();
+}

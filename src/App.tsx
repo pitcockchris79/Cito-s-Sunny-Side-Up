@@ -39,7 +39,7 @@ import {
 } from 'firebase/auth';
 import { doc, getDoc, setDoc, collection, deleteDoc, getDocs, writeBatch, query, orderBy } from 'firebase/firestore';
 import { auth, db, googleProvider, OperationType, handleFirestoreError } from './lib/firebase';
-import { getApiUrl } from './lib/api';
+import { apiFetch, getApiToken } from './lib/api';
 
 export default function App() {
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -459,7 +459,7 @@ export default function App() {
   const handleImportSeedLogs = async () => {
     setSeeding(true);
     try {
-      const res = await fetch(getApiUrl("/api/seed-logs"));
+      const res = await apiFetch("/api/seed-logs");
       if (!res.ok) {
         throw new Error("Server failed to generate seed logs.");
       }
