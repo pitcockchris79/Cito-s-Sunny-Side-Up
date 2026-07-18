@@ -7,9 +7,49 @@ import dotenv from "dotenv";
 dotenv.config();
 
 const app = express();
-const PORT = 3000;
 
-app.use(express.json());
+// --- Server config (env-driven, secure-by-default) ---
+const PORT = parseInt(process.env.PORT || '3000', 10);
+const API_TOKEN = process.env.API_TOKEN || '';
+const STORAGE_MODE = (process.env.STORAGE_MODE || 'firebase').toLowerCase();
+// If API_TOKEN is unset, default-bind to loopback so the unauthenticated server
+// is at least reachable only from this machine. Setting API_TOKEN implies the
+// operator chose LAN exposure with token-based auth, so HOST defaults to 0.0.0.0.
+const HOST = process.env.HOST || (API_TOKEN ? '0.0.0.0' : '127.0.0.1');
+
+if (API_TOKEN) {
+  console.log(`[auth] API_TOKEN set; /api/* (except /api/health + /api/bootstrap) requires Bearer token`);
+} else {
+  console.warn(`[auth] API_TOKEN UNSET; binding to ${HOST} and accepting unauthenticated /api/*. Set API_TOKEN in .env before any LAN/Tailnet exposure.`);
+}
+console.log(`[config] PORT=${PORT} HOST=${HOST} STORAGE_MODE=${STORAGE_MODE}`);
+
+app.use(express.json({ limit: '1mb' }));
+
+// --- Public discovery endpoints (no auth) ---
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, mode: STORAGE_MODE, ts: new Date().toISOString() });
+});
+app.get('/api/bootstrap', (_req, res) => {
+  res.json({
+    mode: STORAGE_MODE,
+    apiBase: '',
+    requiresToken: !!API_TOKEN,
+    version: '0.2.0',
+  });
+});
+
+// --- Bearer-token middleware (opt-in) ---
+const requireAuth = (req: any, res: any, next: any) => {
+  if (!API_TOKEN) return next();
+  const auth = req.get('Authorization') || '';
+  const m = auth.match(/^Bearer\s+(.+)$/);
+  if (!m || m[1] !== API_TOKEN) {
+    return res.status(401).json({ error: 'invalid or missing bearer token' });
+  }
+  next();
+};
+app.use(requireAuth);
 
 // Initialize Gemini SDK with telemetry header
 const ai = process.env.GEMINI_API_KEY 
@@ -266,8 +306,8 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Solar Logger Server running on port ${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`Solar Logger Server running on http://${HOST}:${PORT}/  (storage=${STORAGE_MODE})`);
   });
 }
 
