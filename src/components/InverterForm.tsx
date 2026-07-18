@@ -7,9 +7,10 @@ interface InverterFormProps {
   systemMode: 'grid-tied' | 'hybrid' | 'off-grid';
   onAddLog: (log: Omit<LogEntry, 'id' | 'timestamp'> & { timestamp?: string }) => void;
   defaultAcVolts?: number;
+  defaultAcHz?: number;
 }
 
-export const InverterForm: React.FC<InverterFormProps> = ({ systemMode, onAddLog, defaultAcVolts = 240 }) => {
+export const InverterForm: React.FC<InverterFormProps> = ({ systemMode, onAddLog, defaultAcVolts = 240, defaultAcHz = 60 }) => {
   // Solar Input DC
   const [solarVolts, setSolarVolts] = useState<string>('320');
   const [solarAmps, setSolarAmps] = useState<string>('8.2');
@@ -21,7 +22,7 @@ export const InverterForm: React.FC<InverterFormProps> = ({ systemMode, onAddLog
 
   // Additional Fields
   const [panelTemp, setPanelTemp] = useState<string>('32');
-  const [gridFreq, setGridFreq] = useState<string>('60.0');
+  const [gridFreq, setGridFreq] = useState<string>(defaultAcHz.toFixed(1));
   const [batterySoC, setBatterySoC] = useState<string>('80');
   const [weather, setWeather] = useState<LogEntry['weather']>('sunny');
   const [notes, setNotes] = useState<string>('');
@@ -62,7 +63,7 @@ export const InverterForm: React.FC<InverterFormProps> = ({ systemMode, onAddLog
         setInverterVolts(String(defaultAcVolts));
         setInverterAmps('12.8');
         setPanelTemp('45');
-        setGridFreq('59.98');
+        setGridFreq((defaultAcHz - 0.02).toFixed(2));
         setWeather('sunny');
         setNotes('Peak solar performance, clean panels.');
         break;
@@ -72,7 +73,7 @@ export const InverterForm: React.FC<InverterFormProps> = ({ systemMode, onAddLog
         setInverterVolts(String(Math.max(110, defaultAcVolts - 1)));
         setInverterAmps('3.4');
         setPanelTemp('22');
-        setGridFreq('60.01');
+        setGridFreq((defaultAcHz + 0.01).toFixed(2));
         setWeather('cloudy');
         setNotes('Passing altocumulus clouds.');
         break;
@@ -82,7 +83,7 @@ export const InverterForm: React.FC<InverterFormProps> = ({ systemMode, onAddLog
         setInverterVolts(String(defaultAcVolts));
         setInverterAmps('0.2');
         setPanelTemp('16');
-        setGridFreq('60.00');
+        setGridFreq(defaultAcHz.toFixed(2));
         setWeather('overcast');
         setNotes('Sunset decline, standby current.');
         break;
@@ -92,7 +93,7 @@ export const InverterForm: React.FC<InverterFormProps> = ({ systemMode, onAddLog
         setInverterVolts(String(defaultAcVolts));
         setInverterAmps('9.8');
         setPanelTemp('28');
-        setGridFreq('59.96');
+        setGridFreq((defaultAcHz - 0.04).toFixed(2));
         setWeather('shaded');
         setNotes('Hybrid inverter drawing battery backup to meet grid load.');
         break;

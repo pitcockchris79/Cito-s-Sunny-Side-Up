@@ -68,6 +68,12 @@ export default function App() {
     const saved = localStorage.getItem('solar_logger_ac_nominal_volts');
     return saved ? parseInt(saved, 10) : 240;
   });
+  // Nominal AC mains frequency — 50 Hz (EU/Asia/JP-east) or 60 Hz
+  // (US/JP-west/most-of-Americas). Defaults the grid freq field in the form.
+  const [acNominalHz, setAcNominalHz] = useState<number>(() => {
+    const saved = localStorage.getItem('solar_logger_ac_nominal_hz');
+    return saved ? parseInt(saved, 10) : 60;
+  });
   const [showConfig, setShowConfig] = useState<boolean>(false);
   const [seeding, setSeeding] = useState<boolean>(false);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(false);
@@ -202,11 +208,13 @@ export default function App() {
     utilityRate: number;
     systemCapacityW: number;
     acNominalVolts: number;
+    acNominalHz: number;
   }>) => {
     // Local persist
     if (patch.systemMode) localStorage.setItem('solar_logger_system_mode', patch.systemMode);
     if (patch.utilityRate !== undefined) localStorage.setItem('solar_logger_utility_rate', String(patch.utilityRate));
     if (patch.acNominalVolts !== undefined) localStorage.setItem('solar_logger_ac_nominal_volts', String(patch.acNominalVolts));
+    if (patch.acNominalHz !== undefined) localStorage.setItem('solar_logger_ac_nominal_hz', String(patch.acNominalHz));
     // Firestore is gated on firebase mode + signed-in user. In local mode we
     // don't have a server-side settings endpoint, so localStorage is the only
     // canonical store — which is fine because the dashboard runs on one machine.
@@ -237,6 +245,11 @@ export default function App() {
   const updateAcNominalVolts = async (volts: number) => {
     setAcNominalVolts(volts);
     await writeSettings({ acNominalVolts: volts });
+  };
+
+  const updateAcNominalHz = async (hz: number) => {
+    setAcNominalHz(hz);
+    await writeSettings({ acNominalHz: hz });
   };
 
   // Sync simulated battery SoC with latest logs on load
@@ -728,60 +741,70 @@ export default function App() {
               className="text-[10px] font-mono font-bold text-slate-300 bg-[#1A1C20] hover:bg-slate-800 border border-slate-800 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer"
             >
               <Settings size={12} />
-              Array Limit: {systemCapacityW}W
+              Array: {systemCapacityW}W
+            </button>
+            <button
+              onClick={() => setShowConfig(!showConfig)}
+              title="User-selected AC mains (V / Hz) — persisted in localStorage"
+              className="text-[10px] font-mono font-bold text-slate-300 bg-[#1A1C20] hover:bg-slate-800 border border-slate-800 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer"
+            >
+              <Zap size={12} className="text-yellow-500" />
+              Mains: {acNominalVolts}V · {acNominalHz}Hz
             </button>
 
-            {logs.length === 0 ? (
-              <button
-                onClick={handleImportSeedLogs}
-                disabled={seeding}
-                className="text-[10px] font-mono font-bold text-slate-950 bg-yellow-500 hover:bg-yellow-400 border border-yellow-600 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer disabled:opacity-55"
-              >
-                <Database size={12} className={seeding ? "animate-spin" : ""} />
-                {seeding ? "LOADING INDEX..." : "SEED TELEMETRY"}
-              </button>
-            ) : (
-              <>
-                <button
-                  onClick={handleDownloadPDFReport}
-                  className="text-[10px] font-mono font-bold text-slate-950 bg-yellow-500 hover:bg-yellow-400 border border-yellow-600 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer"
-                  title="Download PDF Telemetry Report"
-                >
-                  <FileText size={12} />
-                  DOWNLOAD REPORT
-                </button>
-                <button
-                  onClick={handleExportJSON}
-                  className="text-[10px] font-mono font-bold text-slate-300 bg-[#1A1C20] hover:bg-slate-800 border border-slate-800 px-3 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer"
-                  title="Export records to JSON file"
-                >
-                  <Download size={12} />
-                  EXPORT
-                </button>
-                <button
-                  onClick={() => {
-                    if (window.confirm(`Delete all ${logs.length} logged readings? This cannot be undone. Live poll will pause.`)) {
-                      handleClearLogs();
-                    }
-                  }}
-                  className="text-[10px] font-mono font-bold text-rose-400 hover:text-rose-300 bg-rose-950/10 hover:bg-rose-950/30 border border-rose-900/50 px-3 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer"
-                  title="Purge all logged readings from storage"
-                >
-                  <Trash2 size={12} />
-                  CLEAR LOGS
-                </button>
-                <label className="text-[10px] font-mono font-bold text-slate-300 bg-[#1A1C20] hover:bg-slate-800 border border-slate-800 px-3 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer relative">
-                  <Upload size={12} />
-                  IMPORT
-                  <input
-                    type="file"
-                    accept=".json"
-                    onChange={handleImportJSON}
-                    className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
-                  />
-                </label>
-              </>
-            )}
+            <button
+              onClick={handleImportSeedLogs}
+              disabled={seeding}
+              className="text-[10px] font-mono font-bold text-slate-950 bg-yellow-500 hover:bg-yellow-400 border border-yellow-600 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer disabled:opacity-55"
+            >
+              <Database size={12} className={seeding ? "animate-spin" : ""} />
+              {seeding ? "LOADING..." : "SEED"}
+            </button>
+            <button
+              onClick={handleDownloadPDFReport}
+              disabled={logs.length === 0}
+              className="text-[10px] font-mono font-bold text-slate-950 bg-yellow-500 hover:bg-yellow-400 border border-yellow-600 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+              title="Download PDF Telemetry Report"
+            >
+              <FileText size={12} />
+              REPORT
+            </button>
+            <button
+              onClick={handleExportJSON}
+              disabled={logs.length === 0}
+              className="text-[10px] font-mono font-bold text-slate-300 bg-[#1A1C20] hover:bg-slate-800 border border-slate-800 px-3 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+              title="Export records to JSON file"
+            >
+              <Download size={12} />
+              EXPORT
+            </button>
+            <button
+              onClick={() => {
+                const count = logs.length;
+                if (count === 0) {
+                  handleClearLogs();
+                  return;
+                }
+                if (window.confirm(`Delete all ${count} logged readings? This cannot be undone. Live poll will pause.`)) {
+                  handleClearLogs();
+                }
+              }}
+              className="text-[10px] font-mono font-bold text-rose-400 hover:text-rose-300 bg-rose-950/10 hover:bg-rose-950/30 border border-rose-900/50 px-3 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer"
+              title="Purge all logged readings from storage"
+            >
+              <Trash2 size={12} />
+              CLEAR LOGS
+            </button>
+            <label className="text-[10px] font-mono font-bold text-slate-300 bg-[#1A1C20] hover:bg-slate-800 border border-slate-800 px-3 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer relative">
+              <Upload size={12} />
+              IMPORT
+              <input
+                type="file"
+                accept=".json"
+                onChange={handleImportJSON}
+                className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
+              />
+            </label>
 
             {/* Storage mode badge — local | firebase */}
             {storageMode === 'local' ? (
@@ -1019,6 +1042,28 @@ export default function App() {
                   <option value={240}>240 V</option>
                 </select>
               </div>
+              <div className="flex items-center gap-3 p-4 bg-[#1A1C20] border border-slate-800 sm:col-span-2">
+                <div className="flex-1">
+                  <label className="text-[10px] font-bold text-slate-400 uppercase block">AC Mains Nominal Frequency</label>
+                  <p className="text-[9px] text-slate-500 uppercase mt-1 leading-relaxed">50 Hz (EU/Asia/JP-east) or 60 Hz (US/JP-west/Americas) — defaults the grid-freq field</p>
+                </div>
+                <div className="flex gap-1 bg-[#111318] border border-slate-800 p-0.5">
+                  {[50, 60].map((hz) => (
+                    <button
+                      key={hz}
+                      type="button"
+                      onClick={() => updateAcNominalHz(hz)}
+                      className={`text-xs font-mono font-bold px-3 py-1.5 transition-all uppercase cursor-pointer ${
+                        acNominalHz === hz
+                          ? 'bg-yellow-500 text-slate-950'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {hz} Hz
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
           </div>
         )}
@@ -1230,7 +1275,7 @@ export default function App() {
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
 
           <div className="lg:col-span-4 h-fit">
-            <InverterForm systemMode={systemMode} onAddLog={handleAddLog} defaultAcVolts={acNominalVolts} />
+            <InverterForm systemMode={systemMode} onAddLog={handleAddLog} defaultAcVolts={acNominalVolts} defaultAcHz={acNominalHz} />
             <div className="mt-6 p-4 bg-[#111318] border border-slate-800 flex items-start gap-2.5">
               <Info size={14} className="text-slate-500 mt-0.5 shrink-0" />
               <div>
