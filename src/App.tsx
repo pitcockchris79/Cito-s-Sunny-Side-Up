@@ -48,6 +48,7 @@ import {
   type StorageMode,
 } from './lib/storage';
 import { apiFetch } from './lib/api';
+import { aggregateStats, totalKWh as computeTotalKWh } from './lib/metrics';
 
 export default function App() {
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -699,71 +700,11 @@ export default function App() {
     }
   };
 
-  // Calculate stats based on logs
-  const stats = useMemo<InverterStats>(() => {
-    if (logs.length === 0) {
-      return {
-        totalLogs: 0,
-        avgSolarWatts: 0,
-        avgInverterWatts: 0,
-        avgEfficiency: 0,
-        peakSolarWatts: 0,
-        peakInverterWatts: 0,
-        peakSolarAmps: 0,
-        peakInverterAmps: 0,
-        totalLossWatts: 0
-      };
-    }
-
-    const totalInput = logs.reduce((sum, l) => sum + l.solarWatts, 0);
-    const totalOutput = logs.reduce((sum, l) => sum + l.inverterWatts, 0);
-    const avgEff = logs.reduce((sum, l) => sum + l.efficiency, 0) / logs.length;
-    const peakDC = Math.max(...logs.map((l) => l.solarWatts));
-    const peakAC = Math.max(...logs.map((l) => l.inverterWatts));
-    const peakDCAmps = Math.max(...logs.map((l) => l.solarAmps));
-    const peakACAmps = Math.max(...logs.map((l) => l.inverterAmps));
-    const totalLoss = logs.reduce((sum, l) => sum + l.lossWatts, 0);
-
-    return {
-      totalLogs: logs.length,
-      avgSolarWatts: Math.round(totalInput / logs.length),
-      avgInverterWatts: Math.round(totalOutput / logs.length),
-      avgEfficiency: Number(avgEff.toFixed(1)),
-      peakSolarWatts: peakDC,
-      peakInverterWatts: peakAC,
-      peakSolarAmps: peakDCAmps,
-      peakInverterAmps: peakACAmps,
-      totalLossWatts: totalLoss
-    };
-  }, [logs]);
+  // Calculate stats based on logs (delegates to tested metrics module)
+  const stats = useMemo(() => aggregateStats(logs), [logs]);
 
   // Calculate cumulative energy yield in kWh
-  const totalKWh = useMemo(() => {
-    if (logs.length === 0) return 0;
-    if (logs.length === 1) {
-      return Number(((logs[0].inverterWatts * 1) / 1000).toFixed(2));
-    }
-
-    const sorted = [...logs].sort(
-      (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
-    );
-
-    let sumKWh = 0;
-    for (let i = 1; i < sorted.length; i++) {
-      const prev = sorted[i - 1];
-      const curr = sorted[i];
-      const prevTime = new Date(prev.timestamp).getTime();
-      const currTime = new Date(curr.timestamp).getTime();
-      const timeDiffMs = currTime - prevTime;
-      const hours = timeDiffMs / 3600000;
-
-      if (hours > 0 && hours < 24) {
-        const avgWatts = (prev.inverterWatts + curr.inverterWatts) / 2;
-        sumKWh += (avgWatts * hours) / 1000;
-      }
-    }
-    return Number(sumKWh.toFixed(2));
-  }, [logs]);
+  const totalKWh = useMemo(() => computeTotalKWh(logs), [logs]);
 
   const latestLog = useMemo<LogEntry | null>(() => {
     if (logs.length === 0) return null;
