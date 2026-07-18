@@ -5,7 +5,7 @@
   "identifier": "dev.pitcockchris79.citos-sunny-side-up",
   "build": {
     "frontendDist": "../dist",
-    "devUrl": "http://localhost:3000",
+    "devUrl": "http://localhost:3100",
     "beforeDevCommand": "npm run dev",
     "beforeBuildCommand": "npm run build"
   },

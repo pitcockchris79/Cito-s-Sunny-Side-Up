@@ -1,5 +1,6 @@
 import { setTimeout as wait } from 'node:timers/promises';
 import type { LogEntry, Storage } from './storage.js';
+import { efficiency as calcEff, lossWatts as calcLoss } from '../src/lib/metrics.js';
 
 /**
  * Periodic inverter poller. Plugs into a Storage adapter and an InverterSource
@@ -115,11 +116,13 @@ export class DummyInverterSource implements InverterSource {
 
     const solarWatts = Math.round(solarVolts * solarAmps);
 
+    // Generate realistic noise as a watts-equivalent (drives thermal loss);
+    // derived fields are then derived from raw watts via the same pure
+    // functions the frontend uses, so demo data is bit-for-bit consistent.
     const baseEff = 96.2;
     const tempFactor = hour >= 11 && hour <= 15 ? 1.5 : 0.5;
-    const efficiency = Number((baseEff - tempFactor - (Math.random() * 0.8)).toFixed(1));
-
-    const inverterWatts = Math.round(solarWatts * (efficiency / 100));
+    const effVariation = baseEff - tempFactor - (Math.random() * 0.8);
+    const inverterWatts = Math.max(0, Math.round(solarWatts * (effVariation / 100)));
 
     const inverterVolts = Math.round(240 + (Math.sin(hour / 4) * 3) + (Math.random() * 1.5));
     const inverterAmps = inverterWatts > 0
@@ -138,8 +141,8 @@ export class DummyInverterSource implements InverterSource {
       inverterVolts,
       inverterAmps,
       inverterWatts,
-      efficiency,
-      lossWatts: solarWatts - inverterWatts,
+      efficiency: calcEff({ solarWatts, inverterWatts }),
+      lossWatts: calcLoss({ solarWatts, inverterWatts }),
       panelTemp,
       gridFreq,
       systemMode: this.systemMode,
@@ -155,15 +158,38 @@ export class DummyInverterSource implements InverterSource {
 
 export class HttpInverterSource implements InverterSource {
   readonly name = 'http';
+  // Retry policy for transient upstream failures (ESP32 rebooting, WiFi
+  // flapping, momentary 5xx). Three attempts at 250/500/1000 ms is enough
+  // to ride out a WiFi reconnect without backing off so far that the
+  // dashboard sees a multi-second gap for a single dropped request.
+  private readonly maxAttempts = 3;
+  private readonly baseBackoffMs = 250;
+
   constructor(private url: string) {}
 
   async fetchReading(): Promise<Omit<LogEntry, 'id'>> {
-    const res = await fetch(this.url, { signal: AbortSignal.timeout(5000) });
-    if (!res.ok) {
-      throw new Error(`HttpInverterSource: ${this.url} → ${res.status} ${res.statusText}`);
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
+      try {
+        const res = await fetch(this.url, { signal: AbortSignal.timeout(5000) });
+        if (!res.ok) {
+          // 4xx is client error (firmware sent bad shape); don't retry.
+          // 5xx is upstream problem; worth a retry.
+          if (res.status >= 400 && res.status < 500) {
+            throw new Error(`HttpInverterSource: ${this.url} → ${res.status} ${res.statusText} (not retrying)`);
+          }
+          throw new Error(`HttpInverterSource: ${this.url} → ${res.status} ${res.statusText}`);
+        }
+        const data: any = await res.json();
+        return normalizeHttpReading(data);
+      } catch (e) {
+        lastErr = e;
+        if (attempt < this.maxAttempts) {
+          await wait(this.baseBackoffMs * attempt);
+        }
+      }
     }
-    const data: any = await res.json();
-    return normalizeHttpReading(data);
+    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
   }
 }
 
@@ -174,14 +200,14 @@ export function normalizeHttpReading(data: any): Omit<LogEntry, 'id'> {
   const inverterWatts = numField(data.inverterWatts, data.acW, data.outputW);
   const inverterVolts = numField(data.inverterVolts, data.acV);
   const inverterAmps = numField(data.inverterAmps, data.acA);
-  const explicitEff = numFieldOpt(data.efficiency);
-  const explicitLoss = numFieldOpt(data.lossWatts);
-  const efficiency = explicitEff != null
-    ? explicitEff
-    : (solarWatts > 0
-        ? Number(((inverterWatts / solarWatts) * 100).toFixed(1))
-        : 0);
-  const lossWatts = explicitLoss != null ? explicitLoss : Math.max(0, solarWatts - inverterWatts);
+  // Use the same pure functions as the frontend — single source of truth,
+  // no clamp drift between server- and client-derived values. Explicity-set
+  // upstream efficiency is ignored on purpose: trusting raw watts keeps the
+  // graph math self-consistent.
+  const efficiency = solarWatts > 0
+    ? calcEff({ solarWatts, inverterWatts })
+    : 0;
+  const lossWatts = calcLoss({ solarWatts, inverterWatts });
 
   return {
     timestamp: typeof data.timestamp === 'string' ? data.timestamp : new Date().toISOString(),

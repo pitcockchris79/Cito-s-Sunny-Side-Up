@@ -9,13 +9,14 @@ import {
   InverterPoller,
   pollerConfigFromEnv,
 } from "./server/poller.js";
+import { efficiency as calcEff, lossWatts as calcLoss } from "./src/lib/metrics.js";
 
 dotenv.config();
 
 const app = express();
 
 // --- Server config (env-driven, secure-by-default) ---
-const PORT = parseInt(process.env.PORT || '3000', 10);
+const PORT = parseInt(process.env.PORT || '3100', 10);
 const API_TOKEN = process.env.API_TOKEN || '';
 const STORAGE_MODE = (process.env.STORAGE_MODE || 'firebase').toLowerCase();
 // If API_TOKEN is unset, default-bind to loopback so the unauthenticated server
@@ -133,7 +134,7 @@ const generateSeedData = () => {
       const efficiency = Number((baseEff - tempFactor - (Math.random() * 0.8)).toFixed(1));
 
       const inverterWatts = Math.round(solarWatts * (efficiency / 100));
-      
+
       // Inverter AC output usually regulated to standard utility volts (e.g., 240V split-phase AC)
       const inverterVolts = Math.round(240 + (Math.sin(hour / 4) * 3) + (Math.random() * 1.5));
       const inverterAmps = Math.max(0.1, Math.round((inverterWatts / inverterVolts) * 100) / 100);
@@ -152,8 +153,10 @@ const generateSeedData = () => {
         inverterVolts,
         inverterAmps,
         inverterWatts,
-        efficiency,
-        lossWatts: solarWatts - inverterWatts,
+        // Derived fields use the same pure functions as the frontend so
+        // server-seeded and manually-entered logs are bit-for-bit consistent.
+        efficiency: calcEff({ solarWatts, inverterWatts }),
+        lossWatts: calcLoss({ solarWatts, inverterWatts }),
         panelTemp,
         gridFreq,
         weather: weatherType,
@@ -190,11 +193,28 @@ if (STORAGE_MODE === 'local') {
   const dbFile = process.env.SQLITE_PATH || path.join(process.cwd(), 'data', 'sunny.db');
   console.log(`[storage] SQLite at ${dbFile}`);
 
-  app.get('/api/logs', (_req, res) => {
+  app.get('/api/logs', (req, res) => {
     try {
-      res.json({ logs: storage.listLogs() });
+      // ?limit=N trims the response to the newest N rows. Real-time pollers
+      // hit this with limit=1 every couple seconds — keeps the wire tiny
+      // even after months of accumulated telemetry.
+      const rawLimit = req.query.limit;
+      const limit = rawLimit != null ? Math.max(0, parseInt(String(rawLimit), 10) || 0) : undefined;
+      const logs = storage.listLogs(limit && limit > 0 ? limit : undefined);
+      res.json({ logs, mode: 'local' });
     } catch (e: any) {
       res.status(500).json({ error: e?.message || 'failed to list logs' });
+    }
+  });
+
+  // Lightweight "give me the latest" alias for pollers.
+  app.get('/api/logs/latest', (_req, res) => {
+    try {
+      const [latest] = storage.listLogs(1);
+      if (!latest) return res.status(404).json({ error: 'no logs yet' });
+      res.json({ log: latest });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || 'failed to fetch latest log' });
     }
   });
 

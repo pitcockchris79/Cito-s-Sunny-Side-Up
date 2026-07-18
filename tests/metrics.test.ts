@@ -1,5 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { efficiency, lossWatts, aggregateStats, totalKWh } from '../src/lib/metrics';
+import {
+  efficiency,
+  lossWatts,
+  aggregateStats,
+  totalKWh,
+  isBatteryAssisted,
+} from '../src/lib/metrics';
 
 describe('efficiency()', () => {
   it('returns 0 when solarWatts is 0 (avoid div-by-zero)', () => {
@@ -17,22 +23,49 @@ describe('efficiency()', () => {
     expect(efficiency({ solarWatts: 100, inverterWatts: 33 })).toBe(33);
     expect(efficiency({ solarWatts: 200, inverterWatts: 100 })).toBe(50);
   });
-  it('returns >100 when inverter exceeds solar (physically impossible but should not crash)', () => {
-    const out = efficiency({ solarWatts: 100, inverterWatts: 150 });
-    expect(out).toBeGreaterThan(100);
-    expect(out).toBe(150);
+  it('clamps negative ratios to 0', () => {
+    expect(efficiency({ solarWatts: 100, inverterWatts: -10 })).toBe(0);
+    expect(efficiency({ solarWatts: 100, inverterWatts: -200 })).toBe(0);
+  });
+  it('clamps battery-assist (>100%) ratio to 100', () => {
+    // AC > DC means the LFP bank is feeding the inverter; physically the
+    // inverter still has a sub-100% conversion ratio, so the panel ratio
+    // gets pinned at 100% and `isBatteryAssisted()` carries the real story.
+    expect(efficiency({ solarWatts: 100, inverterWatts: 150 })).toBe(100);
+    expect(efficiency({ solarWatts: 100, inverterWatts: 99 })).toBe(99);
+  });
+});
+
+describe('isBatteryAssisted()', () => {
+  it('is true when AC > DC', () => {
+    expect(isBatteryAssisted({ solarWatts: 100, inverterWatts: 101 })).toBe(true);
+    expect(isBatteryAssisted({ solarWatts: 100, inverterWatts: 250 })).toBe(true);
+  });
+  it('is false when AC <= DC', () => {
+    expect(isBatteryAssisted({ solarWatts: 100, inverterWatts: 100 })).toBe(false);
+    expect(isBatteryAssisted({ solarWatts: 100, inverterWatts: 50 })).toBe(false);
+    expect(isBatteryAssisted({ solarWatts: 100, inverterWatts: -10 })).toBe(false);
+  });
+  it('is false when solar is zero / non-finite (nothing to assist)', () => {
+    expect(isBatteryAssisted({ solarWatts: 0, inverterWatts: 100 })).toBe(false);
+    expect(isBatteryAssisted({ solarWatts: -5, inverterWatts: 100 })).toBe(false);
+    expect(isBatteryAssisted({ solarWatts: NaN, inverterWatts: 50 })).toBe(false);
+    expect(isBatteryAssisted({ solarWatts: 50, inverterWatts: Infinity })).toBe(false);
   });
 });
 
 describe('lossWatts()', () => {
-  it('clamps negative results to zero', () => {
+  it('clamps negative results to zero (battery-discharge / regen case)', () => {
     expect(lossWatts({ solarWatts: 100, inverterWatts: 150 })).toBe(0);
+    expect(lossWatts({ solarWatts: 100, inverterWatts: 100 })).toBe(0);
+    expect(lossWatts({ solarWatts: 100, inverterWatts: -50 })).toBe(0);
   });
   it('returns solar - inverter when positive', () => {
     expect(lossWatts({ solarWatts: 1000, inverterWatts: 950 })).toBe(50);
   });
   it('returns 0 for non-finite', () => {
     expect(lossWatts({ solarWatts: NaN, inverterWatts: 50 })).toBe(0);
+    expect(lossWatts({ solarWatts: 50, inverterWatts: Infinity })).toBe(0);
   });
 });
 
@@ -41,6 +74,8 @@ describe('aggregateStats()', () => {
     const out = aggregateStats([]);
     expect(out.totalLogs).toBe(0);
     expect(out.peakSolarWatts).toBe(0);
+    expect(out.peakInverterWatts).toBe(0);
+    expect(out.peakReverseInverterWatts).toBe(0);
     expect(out.avgEfficiency).toBe(0);
   });
   it('computes peaks, averages, and totals correctly', () => {
@@ -59,6 +94,21 @@ describe('aggregateStats()', () => {
     expect(out.avgInverterWatts).toBe(Math.round((950+1450+770) / 3)); // 1056
     expect(out.avgEfficiency).toBe(96); // rounded average of 95+96.7+96.3 = 96 (1dp)
     expect(out.totalLossWatts).toBe(130);
+    expect(out.peakReverseInverterWatts).toBe(0);
+    expect(out.peakReverseInverterAmps).toBe(0);
+  });
+  it('separates forward peak from reverse peak (regen / battery discharge)', () => {
+    const logs = [
+      { solarWatts: 1000, inverterWatts: 950, efficiency: 95, lossWatts: 50, solarAmps: 3, inverterAmps: 4 },
+      { solarWatts: 200, inverterWatts: -150, efficiency: 0, lossWatts: 0, solarAmps: 0.6, inverterAmps: -0.6 },
+      { solarWatts: 50, inverterWatts: -300, efficiency: 0, lossWatts: 0, solarAmps: 0.2, inverterAmps: -1.2 },
+      { solarWatts: 1800, inverterWatts: 1750, efficiency: 97.2, lossWatts: 50, solarAmps: 6, inverterAmps: 7 },
+    ];
+    const out = aggregateStats(logs);
+    expect(out.peakInverterWatts).toBe(1750); // highest forward
+    expect(out.peakReverseInverterWatts).toBe(-300); // most-negative AC flow
+    expect(out.peakInverterAmps).toBe(7);
+    expect(out.peakReverseInverterAmps).toBe(-1.2);
   });
 });
 
@@ -93,5 +143,18 @@ describe('totalKWh()', () => {
       { timestamp: '2026-07-18T10:00:00Z', inverterWatts: 1000 },
     ]);
     expect(out).toBe(1.5);
+  });
+  it('clamps negative inverterWatts to 0 in trapezoidal integration', () => {
+    // Sample pair was producing a small yield but a regen spike in the middle
+    // used to subtract from the total. Now regen counts as zero load.
+    const out = totalKWh([
+      { timestamp: '2026-07-18T10:00:00Z', inverterWatts: 1000 },
+      { timestamp: '2026-07-18T11:00:00Z', inverterWatts: -2000 },
+    ]);
+    // avg = max(0, 1000) + max(0, -2000) over 2 / hours = 1 → 0.5 kWh
+    expect(out).toBe(0.5);
+  });
+  it('clamps a single negative log to 0 (single-sample path)', () => {
+    expect(totalKWh([{ timestamp: '2026-07-18T10:00:00Z', inverterWatts: -500 }])).toBe(0);
   });
 });

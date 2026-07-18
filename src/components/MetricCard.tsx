@@ -64,15 +64,25 @@ interface SemiGaugeProps {
   value: number; // percentage, e.g. 96.5
   title: string;
   lossW: number;
+  batteryAssisted?: boolean;
 }
 
-export const EfficiencyGauge: React.FC<SemiGaugeProps> = ({ value, title, lossW }) => {
+export const EfficiencyGauge: React.FC<SemiGaugeProps> = ({ value, title, lossW, batteryAssisted }) => {
+  // Battery-assist mode (AC > DC): the inverter is being topped up by the LFP
+  // bank. efficiency() clamps to 100%, but the badge + color reflect assist.
+  if (batteryAssisted) {
+    value = 100;
+  }
   // Determine color based on efficiency
   let strokeColor = "stroke-emerald-400";
   let badgeText = "EXCELLENT";
   let badgeBg = "bg-emerald-500/10 text-emerald-400 border-emerald-500/20";
 
-  if (value < 80) {
+  if (batteryAssisted) {
+    strokeColor = "stroke-blue-400";
+    badgeText = "LFP ASSIST";
+    badgeBg = "bg-blue-400/10 text-blue-400 border-blue-400/20";
+  } else if (value < 80) {
     strokeColor = "stroke-rose-500";
     badgeText = "CRITICAL LOSS";
     badgeBg = "bg-rose-500/10 text-rose-400 border-rose-500/20";
@@ -110,6 +120,11 @@ export const EfficiencyGauge: React.FC<SemiGaugeProps> = ({ value, title, lossW 
         <p className="text-[10px] text-slate-500 mt-4 uppercase">
           CONVERSION LOSS: <span className="text-rose-400 font-mono font-bold">{lossW.toLocaleString()} W</span>
         </p>
+        {batteryAssisted && (
+          <p className="text-[9px] text-blue-300 mt-2 uppercase tracking-wider">
+            ⚡ LFP BANK IS ASSISTING INVERTER
+          </p>
+        )}
       </div>
 
       <div className="relative flex items-center justify-center shrink-0">

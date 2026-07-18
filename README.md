@@ -31,7 +31,7 @@ cp .env.example .env.local
 #   API_TOKEN=$(openssl rand -hex 32)   # require bearer for /api/* on LAN
 #   HOST=127.0.0.1              # loopback unless you set HOST above
 npm run dev
-# Open http://localhost:3000
+# Open http://localhost:3100
 ```
 
 For LAN/Tailscale exposure, set `API_TOKEN` and `HOST` (or leave it default-derive 0.0.0.0 from `API_TOKEN`). The frontend needs the same `API_TOKEN` at runtime — either as `VITE_API_TOKEN` at build time or as `localStorage.setItem('sunny_api_token', '...')` from a browser console once the page is loaded.
@@ -49,7 +49,7 @@ Everything is environment-driven. Copy `.env.example` to `.env.local` and edit.
 | `SQLITE_PATH`     | `./data/sunny.db`      | SQLite file location when `STORAGE_MODE=local`.              |
 | `API_TOKEN`       | *(unset)*              | Bearer token required for all `/api/*` (except health + bootstrap). |
 | `HOST`            | `127.0.0.1` / `0.0.0.0` | Bind address. Defaults to loopback when `API_TOKEN` is empty, `0.0.0.0` when set. |
-| `PORT`            | `3000`                 | Express port.                                               |
+| `PORT`            | `3100`                 | Express port. (Avoids 3000, which Open WebUI and many Node tools use.) |
 | `VITE_API_BASE`   | *(unset)*              | Build-time override for the API base URL (Tailscale / hosted). |
 | `POLLER_ENABLED`  | `false`                | `true` to start the server-side inverter poller. |
 | `POLLER_SOURCE`   | `dummy`                | `dummy` (no hardware) or `http` (poll a URL). |
@@ -107,7 +107,7 @@ See `server/poller.ts` for the source interface; `DummyInverterSource` is the no
   npm run tauri:build:local   # or tauri:dev:local
   ```
 
-  The script sets `VITE_API_BASE=http://${TAILNET_BASE}:3000` at build time so the Tauri shell hits your backend instead of the Cloud Run fallback. Default fallback IP is `100.83.120.53` (current Tailscale IP of this host).
+  The script sets `VITE_API_BASE=http://${TAILNET_BASE}:3100` at build time so the Tauri shell hits your backend instead of the Cloud Run fallback. Default fallback IP is `100.83.120.53` (current Tailscale IP of this host).
 
 ## License
 

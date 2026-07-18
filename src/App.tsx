@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { jsPDF } from 'jspdf';
 import { LogEntry, InverterStats } from './types';
 import { MetricCard, EfficiencyGauge } from './components/MetricCard';
@@ -19,6 +19,7 @@ import {
   Database,
   Download,
   Upload,
+  Trash2,
   DollarSign,
   Leaf,
   FileText,
@@ -48,11 +49,25 @@ import {
   type StorageMode,
 } from './lib/storage';
 import { apiFetch } from './lib/api';
-import { aggregateStats, totalKWh as computeTotalKWh } from './lib/metrics';
+import {
+  aggregateStats,
+  totalKWh as computeTotalKWh,
+  efficiency as calcEff,
+  lossWatts as calcLoss,
+  isBatteryAssisted,
+} from './lib/metrics';
 
 export default function App() {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [systemCapacityW, setSystemCapacityW] = useState<number>(4000);
+  // Nominal AC mains voltage — drives the inverter form's default voltage
+  // input, the seed generator's nominal, and the poller dummy source.
+  // Persisted in localStorage so a refresh doesn't reset to the US 240 V
+  // default for users on 110/120/220 V grids.
+  const [acNominalVolts, setAcNominalVolts] = useState<number>(() => {
+    const saved = localStorage.getItem('solar_logger_ac_nominal_volts');
+    return saved ? parseInt(saved, 10) : 240;
+  });
   const [showConfig, setShowConfig] = useState<boolean>(false);
   const [seeding, setSeeding] = useState<boolean>(false);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(false);
@@ -95,7 +110,7 @@ export default function App() {
         if (cancelled) return;
 
         const sortChrono = (xs: LogEntry[]) =>
-          [...xs].sort(
+          [...xs].map((l) => normalizeLog(l)).sort(
             (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
           );
 
@@ -131,7 +146,10 @@ export default function App() {
         // best-effort fallback to localStorage so the UI isn't blank
         try {
           const saved = localStorage.getItem('solar_logger_logs');
-          if (saved) setLogs(JSON.parse(saved));
+          if (saved) {
+            const parsed: LogEntry[] = JSON.parse(saved);
+            setLogs(parsed.map((l) => normalizeLog(l)));
+          }
         } catch {}
       } finally {
         if (!cancelled) setStorageReady(true);
@@ -165,7 +183,7 @@ export default function App() {
         const next = await dataLayer.listLogs();
         if (cancelled) return;
         setLogs(
-          [...next].sort(
+          [...next].map((l) => normalizeLog(l)).sort(
             (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
           )
         );
@@ -183,10 +201,12 @@ export default function App() {
     systemMode: 'grid-tied' | 'hybrid' | 'off-grid';
     utilityRate: number;
     systemCapacityW: number;
+    acNominalVolts: number;
   }>) => {
     // Local persist
     if (patch.systemMode) localStorage.setItem('solar_logger_system_mode', patch.systemMode);
     if (patch.utilityRate !== undefined) localStorage.setItem('solar_logger_utility_rate', String(patch.utilityRate));
+    if (patch.acNominalVolts !== undefined) localStorage.setItem('solar_logger_ac_nominal_volts', String(patch.acNominalVolts));
     // Firestore is gated on firebase mode + signed-in user. In local mode we
     // don't have a server-side settings endpoint, so localStorage is the only
     // canonical store — which is fine because the dashboard runs on one machine.
@@ -214,6 +234,11 @@ export default function App() {
     await writeSettings({ systemCapacityW: capacity });
   };
 
+  const updateAcNominalVolts = async (volts: number) => {
+    setAcNominalVolts(volts);
+    await writeSettings({ acNominalVolts: volts });
+  };
+
   // Sync simulated battery SoC with latest logs on load
   useEffect(() => {
     if (logs.length > 0) {
@@ -224,119 +249,49 @@ export default function App() {
     }
   }, [logs]);
 
-  // Auto-refresh / Simulated live telemetry feed
+  // Real-time telemetry: when `autoRefresh` is on, poll the server's poller
+  // every 2s and merge the latest reading into local state. The server's
+  // `InverterPoller` is the source of truth (whether it's the dummy source,
+  // an ESP32 HTTP bridge, or a future SSE feed). No client-side synthetic
+  // data — what you see is what's in storage.
+  const logsRef = useRef<LogEntry[]>([]);
+  useEffect(() => {
+    logsRef.current = logs;
+  }, [logs]);
+
   useEffect(() => {
     if (!autoRefresh) return;
 
-    const interval = setInterval(() => {
-      const now = new Date();
-      const hour = now.getHours();
+    const tick = async () => {
+      try {
+        const res = await apiFetch('/api/logs/latest');
+        if (!res.ok) return; // 404 = no logs yet, 501 = firebase mode, etc.
+        const data = await res.json();
+        if (!data?.log) return;
+        const incoming: LogEntry = data.log;
+        // Skip rows the bootstrap already pulled in.
+        const latestLocal = logsRef.current[logsRef.current.length - 1];
+        if (latestLocal && incoming.timestamp <= latestLocal.timestamp) return;
 
-      // Solar curve calculation
-      const hourOffset = hour - 13; // Peak at 13:00 (1 PM)
-      const solarFactor = Math.max(0, Math.exp(-Math.pow(hourOffset, 2) / 14));
-
-      // Calculate realistic metrics
-      const voltageFluc = (Math.sin(hour / 2) * 15) + (Math.random() * 5);
-      const solarVolts = solarFactor > 0 ? Math.round(320 + voltageFluc) : 0;
-
-      const maxAmps = 10.5;
-      const baseAmps = maxAmps * solarFactor;
-      const ampsFluc = (Math.random() * 0.4) - 0.2;
-      const solarAmps = solarFactor > 0 ? Math.max(0.1, Math.round((baseAmps + ampsFluc) * 100) / 100) : 0;
-
-      const solarWatts = Math.round(solarVolts * solarAmps);
-      const baseEff = 96.2;
-      const tempFactor = hour >= 11 && hour <= 15 ? 1.5 : 0.5;
-      const efficiency = solarFactor > 0
-        ? Number((baseEff - tempFactor - (Math.random() * 0.8)).toFixed(1))
-        : 0;
-
-      let inverterWatts = Math.round(solarWatts * (efficiency / 100));
-
-      let battSoC: number | undefined = undefined;
-      let gridFreq: number | undefined = Number((59.95 + (Math.random() * 0.1)).toFixed(2));
-      let modeNotes = "";
-
-      if (systemMode !== 'grid-tied') {
-        setSimulatedBatterySoC((prev) => {
-          let change = 0;
-          if (solarWatts > 1200) {
-            change = 0.8 + (Math.random() * 0.4);
-          } else if (solarWatts < 400) {
-            change = -0.5 - (Math.random() * 0.3);
-          } else {
-            change = 0.1 - (Math.random() * 0.1);
-          }
-          const nextVal = Math.min(100, Math.max(0, prev + change));
-          return Number(nextVal.toFixed(1));
+        const normalized = normalizeLog(incoming);
+        setLogs((prev) => {
+          const existingIdx = prev.findIndex((l) => l.id === normalized.id);
+          const next = existingIdx >= 0
+            ? prev.map((l, i) => (i === existingIdx ? normalized : l))
+            : [...prev, normalized];
+          next.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+          localStorage.setItem('solar_logger_logs', JSON.stringify(next));
+          return next;
         });
-
-        battSoC = Math.round(simulatedBatterySoC);
+      } catch (e) {
+        console.warn('[live poll]', (e as Error).message);
       }
+    };
 
-      if (systemMode === 'off-grid') {
-        gridFreq = undefined;
-        if (battSoC !== undefined && battSoC <= 10) {
-          inverterWatts = 0;
-          modeNotes = `Off-grid telemetry. CRITICAL LOW BATTERY (${battSoC}%). Inverter load disconnected to preserve battery bank.`;
-        } else {
-          inverterWatts = Math.min(3000, Math.round(inverterWatts + (solarWatts > 1000 ? 200 : -100)));
-          modeNotes = `Off-grid telemetry stream. Isolated standalone inverter mode. Battery SoC: ${battSoC}%.`;
-        }
-      } else if (systemMode === 'hybrid') {
-        if (battSoC !== undefined && battSoC <= 20) {
-          modeNotes = `Hybrid telemetry stream. Low Battery (${battSoC}%), drawing supplemental bypass current from grid to cover home load.`;
-        } else {
-          modeNotes = `Hybrid telemetry stream. Smart storage and net-metered load balancing active. Battery SoC: ${battSoC}%.`;
-        }
-      } else {
-        modeNotes = `Grid-tied telemetry stream. Active net-metered feedback to public utility grid. Dynamic phase synchronization locked.`;
-      }
-
-      const inverterVolts = Math.round(240 + (Math.sin(hour / 4) * 3) + (Math.random() * 1.5));
-      const inverterAmps = inverterWatts > 0 ? Math.max(0.1, Math.round((inverterWatts / inverterVolts) * 100) / 100) : 0;
-
-      const ambientTemp = 18 + Math.sin((hour - 8) / 3) * 8;
-      const panelTemp = Math.round(ambientTemp + (solarFactor * 25));
-
-      const newLiveLog: LogEntry = {
-        id: `live-${Date.now()}`,
-        timestamp: now.toISOString(),
-        solarVolts,
-        solarAmps,
-        solarWatts,
-        inverterVolts,
-        inverterAmps,
-        inverterWatts,
-        efficiency,
-        lossWatts: Math.max(0, solarWatts - inverterWatts),
-        panelTemp,
-        gridFreq,
-        batterySoC: battSoC,
-        systemMode,
-        weather: solarFactor > 0.6 ? 'sunny' : (solarFactor > 0.2 ? 'cloudy' : 'overcast'),
-        notes: modeNotes
-      };
-
-      // Persist via the data layer (Firebase or local SQLite — same call shape).
-      if (dataLayer) {
-        dataLayer.upsertLogs([newLiveLog]).catch((err) => {
-          console.error('failed to persist live log:', err);
-        });
-      }
-
-      setLogs((prev) => {
-        const updated = [...prev, newLiveLog].sort(
-          (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
-        );
-        localStorage.setItem('solar_logger_logs', JSON.stringify(updated));
-        return updated;
-      });
-    }, 5000); // 5 seconds polling rate
-
-    return () => clearInterval(interval);
-  }, [autoRefresh, systemMode, simulatedBatterySoC, dataLayer]);
+    tick();
+    const id = setInterval(tick, 2000);
+    return () => clearInterval(id);
+  }, [autoRefresh, dataLayer]);
 
   // Save logs to local storage whenever they change (offline fallback)
   const saveLogs = async (updatedLogs: LogEntry[]) => {
@@ -344,13 +299,19 @@ export default function App() {
     localStorage.setItem('solar_logger_logs', JSON.stringify(updatedLogs));
   };
 
-  // Add a new log entry
+  // Add a new log entry. Derived fields are *always* recomputed here from
+  // the raw watts before the log is persisted, regardless of which path
+  // (form, seed, manual, import) produced the entry. No drift.
   const handleAddLog = async (newEntry: Omit<LogEntry, 'id' | 'timestamp'> & { timestamp?: string }) => {
     const logId = `log-${Date.now()}`;
+    const sw = Number.isFinite(newEntry.solarWatts) ? newEntry.solarWatts : 0;
+    const iw = Number.isFinite(newEntry.inverterWatts) ? newEntry.inverterWatts : 0;
     const log: LogEntry = {
       ...newEntry,
       id: logId,
-      timestamp: newEntry.timestamp || new Date().toISOString()
+      timestamp: newEntry.timestamp || new Date().toISOString(),
+      efficiency: calcEff({ solarWatts: sw, inverterWatts: iw }),
+      lossWatts: calcLoss({ solarWatts: sw, inverterWatts: iw }),
     };
 
     const updated = [...logs, log].sort(
@@ -381,9 +342,13 @@ export default function App() {
     }
   };
 
-  // Clear all logs
+  // Clear all logs. Stops the live poll so the user doesn't see a new
+  // entry appear 2s after clearing (the server poller keeps writing in
+  // the background; the user can re-enable auto-refresh when ready).
   const handleClearLogs = async () => {
+    setAutoRefresh(false);
     await saveLogs([]);
+    logsRef.current = [];
 
     if (dataLayer) {
       try {
@@ -403,7 +368,7 @@ export default function App() {
         throw new Error("Server failed to generate seed logs.");
       }
       const data = await res.json();
-      const seededLogs = data.logs as LogEntry[];
+      const seededLogs = (data.logs as LogEntry[]).map((l) => normalizeLog(l));
       await saveLogs(seededLogs);
 
       if (dataLayer) {
@@ -419,6 +384,18 @@ export default function App() {
     } finally {
       setSeeding(false);
     }
+  };
+
+  // Recompute derived fields from raw watts; never trust stored efficiency/loss.
+  // Single source of truth = `metrics.ts`.
+  const normalizeLog = (l: LogEntry): LogEntry => {
+    const sw = Number.isFinite(l.solarWatts) ? l.solarWatts : 0;
+    const iw = Number.isFinite(l.inverterWatts) ? l.inverterWatts : 0;
+    return {
+      ...l,
+      efficiency: calcEff({ solarWatts: sw, inverterWatts: iw }),
+      lossWatts: calcLoss({ solarWatts: sw, inverterWatts: iw }),
+    };
   };
 
   // Export logs to JSON
@@ -673,7 +650,9 @@ export default function App() {
     doc.save(`sunny_side_up_report_${new Date().toISOString().split('T')[0]}.pdf`);
   };
 
-  // Import logs from JSON upload
+  // Import logs from JSON upload. Any imported entry has its derived fields
+  // recomputed via `normalizeLog` so mismatches from older backups can't
+  // leak into the dashboard.
   const handleImportJSON = (e: React.ChangeEvent<HTMLInputElement>) => {
     const fileReader = new FileReader();
     if (e.target.files && e.target.files[0]) {
@@ -682,14 +661,15 @@ export default function App() {
         try {
           const parsed = JSON.parse(event.target?.result as string);
           if (Array.isArray(parsed) && parsed.every((item) => item.solarWatts !== undefined && item.inverterWatts !== undefined)) {
-            const merged = [...logs, ...parsed].filter((item, index, self) =>
+            const normalized = parsed.map((item: LogEntry) => normalizeLog(item));
+            const merged = [...logs, ...normalized].filter((item, index, self) =>
               index === self.findIndex((t) => t.id === item.id)
             ).sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
             saveLogs(merged);
             if (dataLayer) {
-              dataLayer.upsertLogs(parsed).catch((err) => console.error('import persistence failed:', err));
+              dataLayer.upsertLogs(normalized).catch((err) => console.error('import persistence failed:', err));
             }
-            alert(`Imported ${parsed.length} log records successfully.`);
+            alert(`Imported ${normalized.length} log records successfully.`);
           } else {
             alert("Invalid log backup format. Missing required conversion metrics.");
           }
@@ -777,6 +757,18 @@ export default function App() {
                 >
                   <Download size={12} />
                   EXPORT
+                </button>
+                <button
+                  onClick={() => {
+                    if (window.confirm(`Delete all ${logs.length} logged readings? This cannot be undone. Live poll will pause.`)) {
+                      handleClearLogs();
+                    }
+                  }}
+                  className="text-[10px] font-mono font-bold text-rose-400 hover:text-rose-300 bg-rose-950/10 hover:bg-rose-950/30 border border-rose-900/50 px-3 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer"
+                  title="Purge all logged readings from storage"
+                >
+                  <Trash2 size={12} />
+                  CLEAR LOGS
                 </button>
                 <label className="text-[10px] font-mono font-bold text-slate-300 bg-[#1A1C20] hover:bg-slate-800 border border-slate-800 px-3 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer relative">
                   <Upload size={12} />
@@ -974,33 +966,59 @@ export default function App() {
 
         {/* Capacity configuration block */}
         {showConfig && (
-          <div className="p-5 bg-[#111318] border border-slate-800 flex flex-col sm:flex-row items-center justify-between gap-4">
-            <div className="flex items-start gap-3">
-              <div className="p-2 bg-[#1A1C20] border border-slate-800 text-slate-400 mt-1">
-                <ShieldCheck size={14} />
-              </div>
-              <div>
-                <h3 className="text-xs font-bold text-white uppercase tracking-wider">HARDWARE MATRIX RATING</h3>
-                <p className="text-[10px] text-slate-500 uppercase mt-0.5">Configure PV panel rating limits for efficiency index scaling</p>
-              </div>
-            </div>
-            <div className="flex items-center gap-3 w-full sm:w-auto">
-              <label className="text-[10px] font-bold text-slate-400 uppercase whitespace-nowrap">Capacity Limit:</label>
-              <div className="relative w-36">
-                <input
-                  type="number"
-                  value={systemCapacityW}
-                  onChange={(e) => updateSystemCapacity(Math.max(100, parseInt(e.target.value) || 0))}
-                  className="w-full text-xs font-mono font-bold bg-[#1A1C20] text-white border border-slate-800 pl-3 pr-10 py-2 focus:outline-none focus:border-yellow-500"
-                />
-                <span className="absolute right-3 top-2.5 text-[9px] font-bold text-slate-500">W</span>
+          <div className="p-5 bg-[#111318] border border-slate-800 flex flex-col gap-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div className="p-2 bg-[#1A1C20] border border-slate-800 text-slate-400 mt-1">
+                  <ShieldCheck size={14} />
+                </div>
+                <div>
+                  <h3 className="text-xs font-bold text-white uppercase tracking-wider">HARDWARE MATRIX RATING</h3>
+                  <p className="text-[10px] text-slate-500 uppercase mt-0.5">PV array peak and AC mains nominal — both persisted in localStorage</p>
+                </div>
               </div>
               <button
                 onClick={() => setShowConfig(false)}
-                className="text-[10px] font-bold bg-yellow-500 hover:bg-yellow-400 text-slate-950 px-4 py-2 transition-all uppercase"
+                className="text-[10px] font-bold bg-yellow-500 hover:bg-yellow-400 text-slate-950 px-4 py-2 transition-all uppercase self-start sm:self-auto"
               >
-                COMMIT
+                CLOSE
               </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="flex items-center gap-3 p-4 bg-[#1A1C20] border border-slate-800">
+                <div className="flex-1">
+                  <label className="text-[10px] font-bold text-slate-400 uppercase block">PV Array Capacity Limit</label>
+                  <p className="text-[9px] text-slate-500 uppercase mt-1 leading-relaxed">Peak DC watts the panel can produce at STC</p>
+                </div>
+                <div className="relative w-28">
+                  <input
+                    type="number"
+                    min="100"
+                    step="100"
+                    value={systemCapacityW}
+                    onChange={(e) => updateSystemCapacity(Math.max(100, parseInt(e.target.value) || 0))}
+                    className="w-full text-xs font-mono font-bold bg-[#111318] text-white border border-slate-800 pl-3 pr-10 py-2 focus:outline-none focus:border-yellow-500"
+                  />
+                  <span className="absolute right-3 top-2.5 text-[9px] font-bold text-slate-500">W</span>
+                </div>
+              </div>
+              <div className="flex items-center gap-3 p-4 bg-[#1A1C20] border border-slate-800">
+                <div className="flex-1">
+                  <label className="text-[10px] font-bold text-slate-400 uppercase block">AC Mains Nominal Voltage</label>
+                  <p className="text-[9px] text-slate-500 uppercase mt-1 leading-relaxed">110 / 120 / 220 / 230 / 240 — defaults the inverter form</p>
+                </div>
+                <select
+                  value={acNominalVolts}
+                  onChange={(e) => updateAcNominalVolts(parseInt(e.target.value, 10))}
+                  className="text-xs font-mono font-bold bg-[#111318] text-white border border-slate-800 pl-3 pr-8 py-2 focus:outline-none focus:border-yellow-500"
+                >
+                  <option value={110}>110 V</option>
+                  <option value={120}>120 V</option>
+                  <option value={220}>220 V</option>
+                  <option value={230}>230 V</option>
+                  <option value={240}>240 V</option>
+                </select>
+              </div>
             </div>
           </div>
         )}
@@ -1009,7 +1027,7 @@ export default function App() {
         <div className={`grid grid-cols-1 ${systemMode === 'grid-tied' ? 'md:grid-cols-3' : 'sm:grid-cols-2 lg:grid-cols-4'} gap-6`}>
           <MetricCard
             title="Solar panel production (DC)"
-            value={latestLog ? latestLog.solarWatts.toLocaleString() : "0"}
+            value={latestLog ? Math.max(0, latestLog.solarWatts).toLocaleString() : "0"}
             unit="W"
             icon={Sun}
             iconColor="text-yellow-500"
@@ -1028,12 +1046,14 @@ export default function App() {
 
           <MetricCard
             title={systemMode === 'grid-tied' ? "Inverter Grid Output (AC)" : "Inverter Load Output (AC)"}
-            value={latestLog ? latestLog.inverterWatts.toLocaleString() : "0"}
+            value={latestLog ? Math.max(0, latestLog.inverterWatts).toLocaleString() : "0"}
             unit="W"
             icon={Zap}
-            iconColor="text-emerald-400"
-            iconBg="bg-emerald-500/10"
-            description={latestLog ? `V: ${latestLog.inverterVolts.toFixed(1)}V  ·  A: ${latestLog.inverterAmps.toFixed(2)}A` : "NO READINGS REGISTERED"}
+            iconColor={latestLog && latestLog.inverterWatts < 0 ? "text-rose-400" : "text-emerald-400"}
+            iconBg={latestLog && latestLog.inverterWatts < 0 ? "bg-rose-500/10" : "bg-emerald-500/10"}
+            description={latestLog
+              ? `V: ${latestLog.inverterVolts.toFixed(1)}V  ·  A: ${Math.abs(latestLog.inverterAmps).toFixed(2)}A${latestLog.inverterWatts < 0 ? '  ·  EXPORTING' : ''}`
+              : "NO READINGS REGISTERED"}
           >
             <div className="flex justify-between items-center text-[10px] text-slate-500">
               <span className="uppercase">PEAK AC LOAD:</span>
@@ -1041,14 +1061,21 @@ export default function App() {
             </div>
             <div className="flex justify-between items-center text-[10px] text-slate-500 mt-1.5">
               <span className="uppercase">AVERAGE AC LOAD:</span>
-              <span className="font-bold text-slate-200">{stats.avgInverterWatts.toLocaleString()} W</span>
+              <span className="font-bold text-slate-200">{Math.max(0, stats.avgInverterWatts).toLocaleString()} W</span>
             </div>
+            {latestLog && latestLog.inverterWatts < 0 && (
+              <div className="flex justify-between items-center text-[10px] text-rose-400 mt-1.5">
+                <span className="uppercase">⚡ GRID EXPORT:</span>
+                <span className="font-bold">{Math.abs(latestLog.inverterWatts).toLocaleString()} W</span>
+              </div>
+            )}
           </MetricCard>
 
           <EfficiencyGauge
             title="Inverter Conversion Efficiency"
-            value={latestLog ? latestLog.efficiency : stats.avgEfficiency}
-            lossW={latestLog ? latestLog.lossWatts : (logs.length > 0 ? Math.round(stats.totalLossWatts / logs.length) : 0)}
+            value={latestLog ? calcEff({ solarWatts: latestLog.solarWatts, inverterWatts: latestLog.inverterWatts }) : stats.avgEfficiency}
+            lossW={latestLog ? calcLoss({ solarWatts: latestLog.solarWatts, inverterWatts: latestLog.inverterWatts }) : (logs.length > 0 ? Math.round(stats.totalLossWatts / logs.length) : 0)}
+            batteryAssisted={latestLog ? isBatteryAssisted({ solarWatts: latestLog.solarWatts, inverterWatts: latestLog.inverterWatts }) : false}
           />
 
           {systemMode !== 'grid-tied' && (
@@ -1203,7 +1230,7 @@ export default function App() {
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
 
           <div className="lg:col-span-4 h-fit">
-            <InverterForm systemMode={systemMode} onAddLog={handleAddLog} />
+            <InverterForm systemMode={systemMode} onAddLog={handleAddLog} defaultAcVolts={acNominalVolts} />
             <div className="mt-6 p-4 bg-[#111318] border border-slate-800 flex items-start gap-2.5">
               <Info size={14} className="text-slate-500 mt-0.5 shrink-0" />
               <div>

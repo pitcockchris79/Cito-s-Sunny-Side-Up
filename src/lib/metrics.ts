@@ -13,19 +13,46 @@ export interface EfficiencyInput {
 /**
  * Inverter efficiency as a percentage of (AC out / DC in) * 100.
  * Returns 0 when DC input is non-positive (no solar → no meaningful ratio).
+ * Clamped to [0, 100]: when AC > DC the inverter is being assisted by the
+ * battery bank — see `isBatteryAssisted()` for that mode.
  * Rounded to one decimal to match what the dashboard displays.
  */
 export function efficiency({ solarWatts, inverterWatts }: EfficiencyInput): number {
   if (!Number.isFinite(solarWatts) || !Number.isFinite(inverterWatts)) return 0;
   if (solarWatts <= 0) return 0;
   const pct = (inverterWatts / solarWatts) * 100;
-  return Math.round(pct * 10) / 10;
+  const clamped = Math.max(0, Math.min(100, pct));
+  return Math.round(clamped * 10) / 10;
 }
 
-/** Power dissipated by the inverter (W). Clamped to non-negative. */
+/**
+ * True when the inverter is delivering more AC power than the panels are
+ * producing at that instant — i.e. the LFP bank is making up the difference.
+ * In that case `efficiency()` clamps to 100% and `isBatteryAssisted()` lets
+ * the UI swap to a battery-assist badge rather than implying >100% conversion.
+ */
+export function isBatteryAssisted({ solarWatts, inverterWatts }: EfficiencyInput): boolean {
+  if (!Number.isFinite(solarWatts) || !Number.isFinite(inverterWatts)) return false;
+  if (solarWatts <= 0) return false;
+  return inverterWatts > solarWatts;
+}
+
+/**
+ * Power dissipated by the inverter (W).
+ * Only meaningful during forward solar→AC conversion. Returns 0 when:
+ *  - inputs are non-finite
+ *  - solarWatts is non-positive (no solar, no solar-side loss)
+ *  - inverterWatts > solarWatts (LFP bank is assisting; nothing is owed to
+ *    solar-side conversion loss)
+ *  - inverterWatts < 0 (regen / grid-export: inverter thermal loss is
+ *    out-of-scope here)
+ */
 export function lossWatts({ solarWatts, inverterWatts }: EfficiencyInput): number {
   if (!Number.isFinite(solarWatts) || !Number.isFinite(inverterWatts)) return 0;
-  return Math.max(0, solarWatts - inverterWatts);
+  if (solarWatts <= 0) return 0;
+  if (inverterWatts > solarWatts) return 0;
+  if (inverterWatts < 0) return 0;
+  return solarWatts - inverterWatts;
 }
 
 export interface StatsLog {
@@ -43,9 +70,15 @@ export interface AggregateStats {
   avgInverterWatts: number;
   avgEfficiency: number;
   peakSolarWatts: number;
+  /** Highest *forward* AC load seen (inverterWatts > 0). */
   peakInverterWatts: number;
+  /** Most-negative AC flow seen (regen / grid export). Zero when none. */
+  peakReverseInverterWatts: number;
   peakSolarAmps: number;
+  /** Highest forward AC current seen (inverterAmps > 0). */
   peakInverterAmps: number;
+  /** Most-negative AC current seen. Zero when none. */
+  peakReverseInverterAmps: number;
   totalLossWatts: number;
 }
 
@@ -56,8 +89,10 @@ const EMPTY_STATS: AggregateStats = {
   avgEfficiency: 0,
   peakSolarWatts: 0,
   peakInverterWatts: 0,
+  peakReverseInverterWatts: 0,
   peakSolarAmps: 0,
   peakInverterAmps: 0,
+  peakReverseInverterAmps: 0,
   totalLossWatts: 0,
 };
 
@@ -73,8 +108,10 @@ export function aggregateStats<T extends StatsLog>(logs: T[]): AggregateStats {
   let totalEff = 0;
   let peakDC = 0;
   let peakAC = 0;
+  let peakReverseAC = 0;
   let peakDCAmps = 0;
   let peakACAmps = 0;
+  let peakReverseACAmps = 0;
   let totalLoss = 0;
   for (const log of logs) {
     totalInput += log.solarWatts;
@@ -82,8 +119,10 @@ export function aggregateStats<T extends StatsLog>(logs: T[]): AggregateStats {
     totalEff += log.efficiency;
     if (log.solarWatts > peakDC) peakDC = log.solarWatts;
     if (log.inverterWatts > peakAC) peakAC = log.inverterWatts;
+    if (log.inverterWatts < peakReverseAC) peakReverseAC = log.inverterWatts;
     if (log.solarAmps > peakDCAmps) peakDCAmps = log.solarAmps;
     if (log.inverterAmps > peakACAmps) peakACAmps = log.inverterAmps;
+    if (log.inverterAmps < peakReverseACAmps) peakReverseACAmps = log.inverterAmps;
     totalLoss += log.lossWatts;
   }
   return {
@@ -93,8 +132,10 @@ export function aggregateStats<T extends StatsLog>(logs: T[]): AggregateStats {
     avgEfficiency: Math.round((totalEff / logs.length) * 10) / 10,
     peakSolarWatts: peakDC,
     peakInverterWatts: peakAC,
+    peakReverseInverterWatts: peakReverseAC,
     peakSolarAmps: peakDCAmps,
     peakInverterAmps: peakACAmps,
+    peakReverseInverterAmps: peakReverseACAmps,
     totalLossWatts: totalLoss,
   };
 }
@@ -108,7 +149,7 @@ export function aggregateStats<T extends StatsLog>(logs: T[]): AggregateStats {
 export function totalKWh(logs: { timestamp: string; inverterWatts: number }[]): number {
   if (logs.length === 0) return 0;
   if (logs.length === 1) {
-    const wh = logs[0].inverterWatts * 1;
+    const wh = Math.max(0, logs[0].inverterWatts) * 1;
     return Math.round((wh / 1000) * 100) / 100;
   }
   const sorted = [...logs].sort(
@@ -120,7 +161,11 @@ export function totalKWh(logs: { timestamp: string; inverterWatts: number }[]): 
     const curr = sorted[i];
     const hours = (new Date(curr.timestamp).getTime() - new Date(prev.timestamp).getTime()) / 3_600_000;
     if (hours <= 0 || hours >= 24) continue;
-    const avgW = (prev.inverterWatts + curr.inverterWatts) / 2;
+    // Negative inverterWatts (regen / grid export) doesn't add to home-load yield.
+    // Forward power from battery discharge still counts as AC delivered.
+    const prevW = Math.max(0, prev.inverterWatts);
+    const currW = Math.max(0, curr.inverterWatts);
+    const avgW = (prevW + currW) / 2;
     sum += (avgW * hours) / 1000;
   }
   return Math.round(sum * 100) / 100;

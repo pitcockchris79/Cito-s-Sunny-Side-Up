@@ -25,7 +25,7 @@ export interface LogEntry {
 
 export interface Storage {
   readonly mode: 'local' | 'firebase';
-  listLogs(): LogEntry[];
+  listLogs(limit?: number): LogEntry[];
   upsertLogs(logs: LogEntry[]): void;
   deleteLog(id: string): void;
   deleteAllLogs(): void;
@@ -66,8 +66,15 @@ class SqliteStorage implements Storage {
     `);
   }
 
-  listLogs(): LogEntry[] {
-    const rows = this.db.prepare('SELECT * FROM logs ORDER BY timestamp DESC').all() as any[];
+  listLogs(limit?: number): LogEntry[] {
+    // SQL prepared once per call: when limit is provided, return only the
+    // newest N rows so real-time pollers don't fetch the whole table every tick.
+    const sql = limit != null && limit > 0
+      ? 'SELECT * FROM logs ORDER BY timestamp DESC LIMIT ?'
+      : 'SELECT * FROM logs ORDER BY timestamp DESC';
+    const rows = limit != null && limit > 0
+      ? (this.db.prepare(sql).all(limit) as any[])
+      : (this.db.prepare(sql).all() as any[]);
     return rows.map(rowToLog);
   }
 
@@ -139,7 +146,7 @@ class SqliteStorage implements Storage {
 
 class FirebasePassthroughStorage implements Storage {
   readonly mode = 'firebase' as const;
-  listLogs(): LogEntry[] { throw notImpl('list'); }
+  listLogs(_limit?: number): LogEntry[] { throw notImpl('list'); }
   upsertLogs(_logs: LogEntry[]): void { throw notImpl('upsert'); }
   deleteLog(_id: string): void { throw notImpl('delete'); }
   deleteAllLogs(): void { throw notImpl('deleteAll'); }
