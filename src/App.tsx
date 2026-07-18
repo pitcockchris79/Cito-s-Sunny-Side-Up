@@ -155,6 +155,28 @@ export default function App() {
     return () => unsub();
   }, [storageMode]);
 
+  // Re-fetch logs when the firebase user changes (sign-in / sign-out after boot).
+  useEffect(() => {
+    if (storageMode !== 'firebase' || !dataLayer) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const next = await dataLayer.listLogs();
+        if (cancelled) return;
+        setLogs(
+          [...next].sort(
+            (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
+          )
+        );
+      } catch (e) {
+        if (!cancelled) console.error('re-fetch logs failed:', e);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.uid, dataLayer, storageMode]);
+
   // --- Settings (localStorage always; firestore optional in firebase mode) ---
   const writeSettings = async (patch: Partial<{
     systemMode: 'grid-tied' | 'hybrid' | 'off-grid';
