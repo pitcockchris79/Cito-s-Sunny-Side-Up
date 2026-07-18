@@ -15,10 +15,8 @@ Track your PV array output, conversion efficiency, and battery state-of-charge f
 
 ## What this does NOT do yet
 
-- ❌ **No live hardware integration** — there is no MQTT / Modbus / serial polling code path. The ESP32-S3 + RS-485 integration referenced in `HARDWARE_INTEGRATION_GUIDE.md` is *documentation*, not a working pipeline. To get data in today, either (a) use the seed button (48 h of synthetic data), (b) hand-enter readings via the Inverter form, or (c) build the polling path.
-- ❌ **Self-hosted from the frontend is partial** — the server now persists logs to SQLite when `STORAGE_MODE=local`, but `App.tsx` still talks directly to Firestore for read/write. The dataLayer refactor that routes the frontend through the server's `/api/logs` endpoints is the next step (tracked as a TODO in this repo). Until then, "self-hosted" means: your server serves the bundled UI on `localhost:3000` and the dashboard renders against Firestore.
-
-These are honest gaps, not bugs. Both are on the roadmap.
+- ❌ **No live Modbus / RS-485 polling client** — the ESP32-S3 + RS-485 integration referenced in `HARDWARE_INTEGRATION_GUIDE.md` is *documentation*, not a working pipeline. There **is** now a server-side HTTP poller (`server/poller.ts`, enabled with `POLLER_ENABLED=true POLLER_SOURCE=http POLLER_URL=...`) that polls an ESP32 over HTTP and persists via `/api/logs`. The right shape is: ESP32 firmware exposes a small JSON endpoint over LAN, this poller pulls it. Modbus RTU over a USB-RS485 adapter is intentionally out of scope here.
+- ✅ **Self-hosted from the frontend** — done; `App.tsx` routes through the dataLayer, so `STORAGE_MODE=local` is end-to-end SQLite.
 
 ## Quick start (local self-hosted)
 
@@ -53,6 +51,11 @@ Everything is environment-driven. Copy `.env.example` to `.env.local` and edit.
 | `HOST`            | `127.0.0.1` / `0.0.0.0` | Bind address. Defaults to loopback when `API_TOKEN` is empty, `0.0.0.0` when set. |
 | `PORT`            | `3000`                 | Express port.                                               |
 | `VITE_API_BASE`   | *(unset)*              | Build-time override for the API base URL (Tailscale / hosted). |
+| `POLLER_ENABLED`  | `false`                | `true` to start the server-side inverter poller. |
+| `POLLER_SOURCE`   | `dummy`                | `dummy` (no hardware) or `http` (poll a URL). |
+| `POLLER_URL`      | *(unset)*              | URL the HTTP source polls (e.g. `http://esp32.local/inverter`). |
+| `POLLER_INTERVAL_MS` | `10000`             | Polling cadence in milliseconds. |
+| `POLLER_SYSTEM_MODE` | `hybrid`              | System mode tagged onto dummy readings. |
 
 **Bearer-token rule**: when `API_TOKEN` is empty, all `/api/*` requests pass through (development convenience). When set, the server binds `0.0.0.0` by default and every protected route returns `401` without a matching `Authorization: Bearer <token>` header.
 
@@ -62,9 +65,11 @@ Public, no auth required:
 
 - `GET /api/health`    — `{ ok: true, mode, ts }`
 - `GET /api/bootstrap` — `{ mode, apiBase, requiresToken, version }`
+- `GET /api/poller/status` — `{ enabled, running, source, lastReadingAt, lastError, tickCount }` (always public for visibility)
 
 Bearer-protected:
 
+- `POST /api/poller/tick`     — force one poller fetch + persist (useful for testing)
 - `GET  /api/seed-logs`         — 48 h of synthetic telemetry for demos
 - `POST /api/analyze-performance` — run a Gemini diagnostic on the supplied logs
 - `GET  /api/logs`              — list persisted logs (`STORAGE_MODE=local` only)
@@ -76,7 +81,17 @@ In `STORAGE_MODE=firebase`, the four `/api/logs` routes return `501` with the me
 
 ## Hardware integration
 
-The full BOM, wiring diagrams, and ESP32 firmware sketches live in [`HARDWARE_INTEGRATION_GUIDE.md`](HARDWARE_INTEGRATION_GUIDE.md). That guide is the source of truth for *how to wire the physical hardware* — but until a polling client is added to `server.ts` or a sibling directory, the data on the dashboard comes from the seed endpoint or the manual form, not from an attached inverter.
+The full BOM, wiring diagrams, and ESP32 firmware sketches live in [`HARDWARE_INTEGRATION_GUIDE.md`](HARDWARE_INTEGRATION_GUIDE.md).
+
+**Server-side HTTP poller** (`server/poller.ts`) is the simplest path to live data:
+
+1. Flash the ESP32 with firmware that exposes a JSON endpoint like `http://esp32.local/inverter` returning partial LogEntry fields (`solarVolts`, `solarAmps`, etc.).
+2. On the server, set `POLLER_ENABLED=true POLLER_SOURCE=http POLLER_URL=http://esp32.local/inverter POLLER_INTERVAL_MS=10000` and restart.
+3. The poller fetches every N ms, persists via `/api/logs`. The dashboard updates from SQLite on its next refresh.
+
+See `server/poller.ts` for the source interface; `DummyInverterSource` is the no-hardware reference impl.
+
+**Modbus RTU over a USB-RS485 adapter** is intentionally not implemented — it's the wrong place to do it on a server. The recommended architecture is: ESP32 <-> inverter (Modbus RTU), ESP32 <-> LAN (HTTP JSON), Sunny Side Up poller <-> ESP32 (HTTP).
 
 ## Stack
 
@@ -84,7 +99,15 @@ The full BOM, wiring diagrams, and ESP32 firmware sketches live in [`HARDWARE_IN
 - **Backend:** Express + (Vite middleware in dev / static files in prod)
 - **Storage:** Firestore (default) **or** SQLite via `node:sqlite` (no native build)
 - **AI:** Google Gemini via `@google/genai`
-- **Desktop:** Tauri (optional)
+- **Desktop:** Tauri (optional). To build it against your self-hosted server (not the cloud default):
+
+  ```bash
+  # Tailscale/MagicDNS host or LAN IP of the box running server.ts
+  export TAILNET_BASE=kalikrazy1-1.tailXXXXXX.ts.net   # or e.g. 192.168.1.136
+  npm run tauri:build:local   # or tauri:dev:local
+  ```
+
+  The script sets `VITE_API_BASE=http://${TAILNET_BASE}:3000` at build time so the Tauri shell hits your backend instead of the Cloud Run fallback. Default fallback IP is `100.83.120.53` (current Tailscale IP of this host).
 
 ## License
 
