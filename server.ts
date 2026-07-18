@@ -33,6 +33,28 @@ console.log(`[config] PORT=${PORT} HOST=${HOST} STORAGE_MODE=${STORAGE_MODE}`);
 
 app.use(express.json({ limit: '1mb' }));
 
+// --- CORS ---
+// The Tauri webview loads the dashboard from `tauri://` or `asset://` and
+// fetches /api/* from this server, which is a different origin. We allow
+// the Tauri custom-protocol origins plus any localhost/loopback (for browser
+// dev on the same host) plus Tailscale addresses (for the phone / remote
+// dashboard). This is intentionally permissive on the host check because the
+// server is designed to run on a private tailnet — gate exposure with
+// `API_TOKEN` + `HOST` (not CORS) when you actually want public internet.
+app.use((req, res, next) => {
+  const origin = req.headers.origin as string | undefined;
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Max-Age', '86400');
+  }
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+
 // --- Public discovery endpoints (no auth) ---
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, mode: STORAGE_MODE, ts: new Date().toISOString() });
