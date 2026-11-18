@@ -181,35 +181,78 @@ ok "All unit tests passing"
 # 6. Install CLI launcher & Desktop Application Icon
 BIN_DIR="$HOME/.local/bin"
 LAUNCHER="$BIN_DIR/sunny-side-up"
+RESOLVED_NODE="$(command -v node)"
 mkdir -p "$BIN_DIR"
 
 cat > "$LAUNCHER" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 
+export PATH="/usr/local/bin:/usr/bin:/bin:\$HOME/.local/bin:\$PATH"
 APP_DIR="$INSTALL_DIR"
+NODE_BIN="$RESOLVED_NODE"
+
+# Fallback Node discovery if moved
+if [[ ! -x "\$NODE_BIN" ]]; then
+  if [[ -s "\$HOME/.nvm/nvm.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "\$HOME/.nvm/nvm.sh" >/dev/null 2>&1 || true
+  fi
+  NODE_BIN="\$(command -v node || true)"
+fi
+
+if [[ -z "\$NODE_BIN" || ! -x "\$NODE_BIN" ]]; then
+  command -v notify-send >/dev/null 2>&1 && notify-send "Sunny Side Up" "Node.js binary not found. Re-run install.sh." || true
+  echo "Error: Node.js binary not found." >&2
+  exit 1
+fi
+
 cd "\$APP_DIR"
 
-# Load nvm if present
-if [[ -s "\$HOME/.nvm/nvm.sh" ]]; then
-  # shellcheck disable=SC1091
-  source "\$HOME/.nvm/nvm.sh" >/dev/null 2>&1 || true
-fi
-
 APP_PORT="$PORT"
+APP_HOST="127.0.0.1"
 if [[ -f "\$APP_DIR/.env.local" ]]; then
   ENV_PORT="\$(grep -E '^PORT=' "\$APP_DIR/.env.local" | tail -n1 | cut -d'=' -f2 | tr -d '[:space:]' || true)"
+  ENV_HOST="\$(grep -E '^HOST=' "\$APP_DIR/.env.local" | tail -n1 | cut -d'=' -f2 | tr -d '[:space:]' || true)"
   [[ -n "\$ENV_PORT" ]] && APP_PORT="\$ENV_PORT"
+  [[ -n "\$ENV_HOST" ]] && APP_HOST="\$ENV_HOST"
 fi
 
-URL="http://localhost:\$APP_PORT"
+CHECK_HOST="127.0.0.1"
+[[ "\$APP_HOST" != "0.0.0.0" && "\$APP_HOST" != "::" && -n "\$APP_HOST" ]] && CHECK_HOST="\$APP_HOST"
+URL="http://\${CHECK_HOST}:\${APP_PORT}"
 LOG_FILE="\$APP_DIR/data/server.log"
 PID_FILE="\$APP_DIR/data/server.pid"
 mkdir -p "\$APP_DIR/data"
 
+check_health() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 2 "\$URL/api/health" >/dev/null 2>&1
+  else
+    "\$NODE_BIN" -e "fetch('\$URL/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" >/dev/null 2>&1
+  fi
+}
+
+spawn_detached() {
+  if command -v setsid >/dev/null 2>&1; then
+    setsid -f "\$@" </dev/null >/dev/null 2>&1
+  else
+    nohup "\$@" </dev/null >/dev/null 2>&1 &
+  fi
+}
+
 open_url() {
-  if command -v xdg-open >/dev/null 2>&1 && [[ -n "\${DISPLAY:-}\${WAYLAND_DISPLAY:-}" ]]; then
-    nohup xdg-open "\$URL" >/dev/null 2>&1 &
+  if [[ -n "\${DISPLAY:-}\${WAYLAND_DISPLAY:-}" ]]; then
+    # Prefer standalone frameless desktop app window in Chromium/Chrome/Edge/Brave
+    for browser in google-chrome google-chrome-stable chromium chromium-browser brave-browser microsoft-edge; do
+      if command -v "\$browser" >/dev/null 2>&1; then
+        spawn_detached "\$browser" --app="\$URL" --new-window
+        return 0
+      fi
+    done
+    if command -v xdg-open >/dev/null 2>&1; then
+      spawn_detached xdg-open "\$URL"
+    fi
   elif command -v open >/dev/null 2>&1; then
     open "\$URL" >/dev/null 2>&1 || true
   fi
@@ -225,15 +268,39 @@ if [[ "\${1:-}" == "stop" ]]; then
   exit 0
 fi
 
-if ! curl -fsS "\$URL/api/health" >/dev/null 2>&1; then
-  NODE_ENV=production nohup npm start --prefix "\$APP_DIR" > "\$LOG_FILE" 2>&1 &
-  echo \$! > "\$PID_FILE"
+if ! check_health; then
+  if [[ ! -f "\$APP_DIR/dist/server.cjs" ]]; then
+    NPM_BIN="\$(dirname "\$NODE_BIN")/npm"
+    [[ -x "\$NPM_BIN" ]] && "\$NPM_BIN" run build >> "\$LOG_FILE" 2>&1 || true
+  fi
+
+  if [[ -f "\$APP_DIR/dist/server.cjs" ]]; then
+    if command -v setsid >/dev/null 2>&1; then
+      NODE_ENV=production setsid -f "\$NODE_BIN" "\$APP_DIR/dist/server.cjs" </dev/null >"\$LOG_FILE" 2>&1
+    else
+      NODE_ENV=production nohup "\$NODE_BIN" "\$APP_DIR/dist/server.cjs" </dev/null >"\$LOG_FILE" 2>&1 &
+    fi
+    sleep 0.3
+    SERVER_PID="\$(pgrep -nf "\$APP_DIR/dist/server.cjs" 2>/dev/null || true)"
+    [[ -n "\$SERVER_PID" ]] && echo "\$SERVER_PID" > "\$PID_FILE"
+  fi
+
+  READY=false
   for _ in \$(seq 1 25); do
-    if curl -fsS "\$URL/api/health" >/dev/null 2>&1; then
+    if check_health; then
+      READY=true
       break
     fi
     sleep 0.4
   done
+
+  if [[ "\$READY" != true ]]; then
+    MSG="Sunny Side Up failed to start on \$URL. Check \$LOG_FILE"
+    echo "\$MSG" >&2
+    command -v notify-send >/dev/null 2>&1 && notify-send "Sunny Side Up Launch Error" "\$MSG" || true
+    command -v zenity >/dev/null 2>&1 && zenity --error --text="\$MSG" 2>/dev/null || true
+    exit 1
+  fi
 fi
 
 echo "Sunny Side Up is running at \$URL"
@@ -263,14 +330,16 @@ Type=Application
 Name=Sunny Side Up
 GenericName=Solar Inverter Telemetry Monitor
 Comment=Monitor PowMr 24V 3000W & Hybrid Solar Inverters via USB, ESP32, or Local SQLite
-Exec=$LAUNCHER
+Exec=\"$LAUNCHER\"
+Path=$INSTALL_DIR
 Icon=$ICON_PATH
 Terminal=false
 Categories=Utility;Science;Engineering;
-StartupNotify=true
+StartupNotify=false
 "
   printf "%s" "$DESKTOP_CONTENT" > "$APPS_DIR/sunny-side-up.desktop"
   chmod +x "$APPS_DIR/sunny-side-up.desktop"
+  command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
   ok "Registered application menu shortcut: $APPS_DIR/sunny-side-up.desktop"
 
   DESKTOP_DIR=""
@@ -280,12 +349,17 @@ StartupNotify=true
   [[ -z "$DESKTOP_DIR" && -d "$HOME/Desktop" ]] && DESKTOP_DIR="$HOME/Desktop"
 
   if [[ -n "$DESKTOP_DIR" && -d "$DESKTOP_DIR" ]]; then
-    printf "%s" "$DESKTOP_CONTENT" > "$DESKTOP_DIR/SunnySideUp.desktop"
-    chmod +x "$DESKTOP_DIR/SunnySideUp.desktop"
+    DESKTOP_FILE="$DESKTOP_DIR/SunnySideUp.desktop"
+    printf "%s" "$DESKTOP_CONTENT" > "$DESKTOP_FILE"
+    chmod +x "$DESKTOP_FILE"
     if command -v gio >/dev/null 2>&1; then
-      gio set "$DESKTOP_DIR/SunnySideUp.desktop" metadata::trusted true 2>/dev/null || true
+      gio set "$DESKTOP_FILE" metadata::trusted true 2>/dev/null || true
+      if command -v sha256sum >/dev/null 2>&1; then
+        CHECKSUM="$(sha256sum "$DESKTOP_FILE" | awk '{print $1}')"
+        gio set -t string "$DESKTOP_FILE" metadata::xfce-exe-checksum "$CHECKSUM" 2>/dev/null || true
+      fi
     fi
-    ok "Created Desktop icon: $DESKTOP_DIR/SunnySideUp.desktop"
+    ok "Created Desktop icon: $DESKTOP_FILE"
   fi
 fi
 
@@ -298,7 +372,7 @@ if [[ "$(uname -s)" == "Linux" ]] && command -v id >/dev/null 2>&1; then
 fi
 
 # 8. Start server cleanly (unless --no-start)
-APP_URL="http://localhost:$PORT"
+APP_URL="http://127.0.0.1:$PORT"
 if [[ "$NO_START" == false ]]; then
   PID_FILE="$INSTALL_DIR/data/server.pid"
   LOG_FILE="$INSTALL_DIR/data/server.log"
@@ -312,11 +386,18 @@ if [[ "$NO_START" == false ]]; then
   if [[ "$DEV_MODE" == true ]]; then
     log "Starting development server on $APP_URL..."
     nohup npm run dev > "$LOG_FILE" 2>&1 &
+    echo $! > "$PID_FILE"
   else
     log "Starting Sunny Side Up server on $APP_URL..."
-    NODE_ENV=production nohup npm start > "$LOG_FILE" 2>&1 &
+    if command -v setsid >/dev/null 2>&1; then
+      NODE_ENV=production setsid -f "$RESOLVED_NODE" "$INSTALL_DIR/dist/server.cjs" </dev/null >"$LOG_FILE" 2>&1
+    else
+      NODE_ENV=production nohup "$RESOLVED_NODE" "$INSTALL_DIR/dist/server.cjs" </dev/null >"$LOG_FILE" 2>&1 &
+    fi
+    sleep 0.3
+    SERVER_PID="$(pgrep -nf "$INSTALL_DIR/dist/server.cjs" 2>/dev/null || true)"
+    [[ -n "$SERVER_PID" ]] && echo "$SERVER_PID" > "$PID_FILE"
   fi
-  echo $! > "$PID_FILE"
 
   READY=false
   for _ in $(seq 1 30); do
@@ -329,8 +410,10 @@ if [[ "$NO_START" == false ]]; then
 
   if [[ "$READY" == true ]]; then
     ok "Server verified healthy at $APP_URL"
-    if command -v xdg-open >/dev/null 2>&1 && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
-      nohup xdg-open "$APP_URL" >/dev/null 2>&1 &
+    if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+      if command -v xdg-open >/dev/null 2>&1; then
+        nohup xdg-open "$APP_URL" >/dev/null 2>&1 &
+      fi
     elif command -v open >/dev/null 2>&1; then
       open "$APP_URL" >/dev/null 2>&1 || true
     fi

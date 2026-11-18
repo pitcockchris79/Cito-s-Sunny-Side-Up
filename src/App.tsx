@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { jsPDF } from 'jspdf';
 import { LogEntry, InverterStats } from './types';
 import { MetricCard, EfficiencyGauge } from './components/MetricCard';
@@ -76,10 +76,31 @@ export default function App() {
   });
 
   const [simulatedBatterySoC, setSimulatedBatterySoC] = useState<number>(72);
+  const simulatedBatterySoCRef = useRef<number>(72);
   const [utilityRate, setUtilityRate] = useState<number>(() => {
     const saved = localStorage.getItem('solar_logger_utility_rate');
     return saved ? parseFloat(saved) : 0.16;
   });
+
+  const readLocalLogs = (): LogEntry[] => {
+    try {
+      const saved = localStorage.getItem('solar_logger_logs');
+      if (!saved) return [];
+      const parsed = JSON.parse(saved);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const writeLocalLogs = (entries: LogEntry[]) => {
+    try {
+      const capped = entries.length > 500 ? entries.slice(-500) : entries;
+      localStorage.setItem('solar_logger_logs', JSON.stringify(capped));
+    } catch {
+      // Ignore QuotaExceededError gracefully
+    }
+  };
 
   // Storage Mode Bootstrap & Auth initialization
   useEffect(() => {
@@ -108,9 +129,8 @@ export default function App() {
         }
       } catch (e) {
         console.warn("Could not load from /api/logs, falling back to localStorage", e);
-        const saved = localStorage.getItem('solar_logger_logs');
-        if (saved && isMounted) {
-          try { setLogs(JSON.parse(saved)); } catch {}
+        if (isMounted) {
+          setLogs(readLocalLogs());
         }
       }
     }
@@ -185,38 +205,33 @@ export default function App() {
               });
 
               // Perform automatic migration if Firestore has no logs but local storage has them
-              const localSavedLogs = localStorage.getItem('solar_logger_logs');
-              if (fbLogs.length === 0 && localSavedLogs) {
+              const localLogs = readLocalLogs();
+              if (fbLogs.length === 0 && localLogs.length > 0) {
                 try {
-                  const localLogs: LogEntry[] = JSON.parse(localSavedLogs);
-                  if (localLogs.length > 0) {
-                    const batch = writeBatch(db);
-                    localLogs.forEach((log) => {
-                      const logDocRef = doc(db, 'users', firebaseUser.uid, 'logs', log.id);
-                      const { id, ...logData } = log;
-                      const cleanedLogData: Record<string, any> = {};
-                      Object.entries(logData).forEach(([k, v]) => {
-                        if (v !== undefined) cleanedLogData[k] = v;
-                      });
-                      batch.set(logDocRef, {
-                        ...cleanedLogData,
-                        userId: firebaseUser.uid
-                      });
+                  const batch = writeBatch(db);
+                  localLogs.forEach((log) => {
+                    const logDocRef = doc(db, 'users', firebaseUser.uid, 'logs', log.id);
+                    const { id, ...logData } = log;
+                    const cleanedLogData: Record<string, any> = {};
+                    Object.entries(logData).forEach(([k, v]) => {
+                      if (v !== undefined) cleanedLogData[k] = v;
                     });
-                    await batch.commit();
+                    batch.set(logDocRef, {
+                      ...cleanedLogData,
+                      userId: firebaseUser.uid
+                    });
+                  });
+                  await batch.commit();
 
-                    const reloadedSnap = await getDocs(logsQuery);
-                    const reloadedLogs: LogEntry[] = [];
-                    reloadedSnap.forEach((d) => {
-                      reloadedLogs.push({
-                        ...(d.data() as Omit<LogEntry, 'id'>),
-                        id: d.id
-                      });
+                  const reloadedSnap = await getDocs(logsQuery);
+                  const reloadedLogs: LogEntry[] = [];
+                  reloadedSnap.forEach((d) => {
+                    reloadedLogs.push({
+                      ...(d.data() as Omit<LogEntry, 'id'>),
+                      id: d.id
                     });
-                    if (isMounted) setLogs(reloadedLogs);
-                  } else if (isMounted) {
-                    setLogs([]);
-                  }
+                  });
+                  if (isMounted) setLogs(reloadedLogs);
                 } catch (e) {
                   console.error("Migration notice: ", e);
                   if (isMounted) setLogs([]);
@@ -227,9 +242,8 @@ export default function App() {
             } catch (err: any) {
               console.warn("Firestore access error:", err);
               // Graceful fallback to cached logs without crashing
-              const saved = localStorage.getItem('solar_logger_logs');
-              if (saved && isMounted) {
-                try { setLogs(JSON.parse(saved)); } catch {}
+              if (isMounted) {
+                setLogs(readLocalLogs());
               }
               if (err?.code === 'permission-denied' && isMounted) {
                 setAuthError(
@@ -239,17 +253,8 @@ export default function App() {
             }
           } else {
             setCurrentUser(null);
-            // Fallback to offline cached local storage logs
-            const saved = localStorage.getItem('solar_logger_logs');
-            if (saved && isMounted) {
-              try {
-                setLogs(JSON.parse(saved));
-              } catch (e) {
-                console.error("Failed to load offline logs from local storage", e);
-                setLogs([]);
-              }
-            } else if (isMounted) {
-              setLogs([]);
+            if (isMounted) {
+              setLogs(readLocalLogs());
             }
           }
           if (isMounted) setAuthLoading(false);
@@ -321,10 +326,15 @@ export default function App() {
 
   // Sync simulated battery SoC with latest logs on load
   useEffect(() => {
+    simulatedBatterySoCRef.current = simulatedBatterySoC;
+  }, [simulatedBatterySoC]);
+
+  useEffect(() => {
     if (logs.length > 0) {
       const lastWithBatt = [...logs].reverse().find(l => l.batterySoC !== undefined);
       if (lastWithBatt && lastWithBatt.batterySoC !== undefined) {
         setSimulatedBatterySoC(lastWithBatt.batterySoC);
+        simulatedBatterySoCRef.current = lastWithBatt.batterySoC;
       }
     }
   }, [logs]);
@@ -365,24 +375,18 @@ export default function App() {
       let modeNotes = "";
 
       if (systemMode !== 'grid-tied') {
-        // Battery SoC simulation
-        setSimulatedBatterySoC((prev) => {
-          let change = 0;
-          if (solarWatts > 1200) {
-            // Charging state
-            change = 0.8 + (Math.random() * 0.4);
-          } else if (solarWatts < 400) {
-            // Discharging state (inverter is drawing power)
-            change = -0.5 - (Math.random() * 0.3);
-          } else {
-            // Idle or slow charge
-            change = 0.1 - (Math.random() * 0.1);
-          }
-          const nextVal = Math.min(100, Math.max(0, prev + change));
-          return Number(nextVal.toFixed(1));
-        });
-        
-        battSoC = Math.round(simulatedBatterySoC);
+        let change = 0;
+        if (solarWatts > 1200) {
+          change = 0.8 + (Math.random() * 0.4);
+        } else if (solarWatts < 400) {
+          change = -0.5 - (Math.random() * 0.3);
+        } else {
+          change = 0.1 - (Math.random() * 0.1);
+        }
+        const nextVal = Number(Math.min(100, Math.max(0, simulatedBatterySoCRef.current + change)).toFixed(1));
+        simulatedBatterySoCRef.current = nextVal;
+        setSimulatedBatterySoC(nextVal);
+        battSoC = Math.round(nextVal);
       }
 
       if (systemMode === 'off-grid') {
@@ -459,18 +463,18 @@ export default function App() {
         const updated = [...prev, newLiveLog].sort(
           (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
         );
-        localStorage.setItem('solar_logger_logs', JSON.stringify(updated));
+        writeLocalLogs(updated);
         return updated;
       });
     }, 5000); // 5 seconds polling rate
 
     return () => clearInterval(interval);
-  }, [autoRefresh, systemMode, simulatedBatterySoC, storageMode]);
+  }, [autoRefresh, systemMode, storageMode]);
 
   // Save logs to local storage whenever they change (serves as a robust offline fallback)
   const saveLogs = async (updatedLogs: LogEntry[]) => {
     setLogs(updatedLogs);
-    localStorage.setItem('solar_logger_logs', JSON.stringify(updatedLogs));
+    writeLocalLogs(updatedLogs);
   };
 
   // Add a new log entry
@@ -941,10 +945,10 @@ export default function App() {
     const totalInput = logs.reduce((sum, l) => sum + (Number(l.solarWatts) || 0), 0);
     const totalOutput = logs.reduce((sum, l) => sum + (Number(l.inverterWatts) || 0), 0);
     const avgEff = logs.reduce((sum, l) => sum + (Number(l.efficiency) || 0), 0) / logs.length;
-    const peakDC = Math.max(...logs.map(l => Number(l.solarWatts) || 0));
-    const peakAC = Math.max(...logs.map(l => Number(l.inverterWatts) || 0));
-    const peakDCAmps = Math.max(...logs.map(l => Number(l.solarAmps) || 0));
-    const peakACAmps = Math.max(...logs.map(l => Number(l.inverterAmps) || 0));
+    const peakDC = logs.reduce((max, l) => Math.max(max, Number(l.solarWatts) || 0), 0);
+    const peakAC = logs.reduce((max, l) => Math.max(max, Number(l.inverterWatts) || 0), 0);
+    const peakDCAmps = logs.reduce((max, l) => Math.max(max, Number(l.solarAmps) || 0), 0);
+    const peakACAmps = logs.reduce((max, l) => Math.max(max, Number(l.inverterAmps) || 0), 0);
     const totalLoss = logs.reduce((sum, l) => sum + (Number(l.lossWatts) || 0), 0);
 
     return {
@@ -1597,7 +1601,7 @@ export default function App() {
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
           
           {/* Left Column: Log Form */}
-          <div className="lg:col-span-4 h-fit">
+          <div className="lg:col-span-4 min-w-0 h-fit">
             <InverterForm systemMode={systemMode} onAddLog={handleAddLog} />
             <div className="mt-6 p-4 bg-[#111318] border border-slate-800 flex items-start gap-2.5">
               <Info size={14} className="text-slate-500 mt-0.5 shrink-0" />
@@ -1611,7 +1615,7 @@ export default function App() {
           </div>
 
           {/* Right Column: Charts and AI diagnostic */}
-          <div className="lg:col-span-8 space-y-8">
+          <div className="lg:col-span-8 min-w-0 space-y-8">
             <AnalyticsCharts logs={logs} />
             <AIAnalyst logs={logs} systemCapacityW={systemCapacityW} />
           </div>

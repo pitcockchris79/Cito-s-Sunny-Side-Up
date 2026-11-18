@@ -1232,8 +1232,8 @@ void handleTelemetryRoute() {
               <div className="space-y-4">
                 {/* Visual SVG Diagram */}
                 <div className="relative">
-                  <div className="absolute top-2 right-2 flex items-center gap-1.5 bg-black/60 px-2 py-1 border border-slate-800/80 rounded backdrop-blur">
-                    <span className="w-1.5 h-1.5 rounded-full bg-yellow-500 animate-ping"></span>
+                  <div className="absolute top-2 right-2 flex items-center gap-1.5 bg-[#0A0B0D]/95 px-2 py-1 border border-slate-800/80 rounded">
+                    <span className="w-1.5 h-1.5 rounded-full bg-yellow-500"></span>
                     <span className="text-[8px] text-slate-400 font-bold uppercase tracking-wider">Interactive Pinouts</span>
                   </div>
                   

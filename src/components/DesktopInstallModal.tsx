@@ -195,6 +195,15 @@ export const DesktopInstallModal: React.FC<DesktopInstallModalProps> = ({ isOpen
                     <strong>Result:</strong> A golden "Sunny Side Up" desktop shortcut is created. Clicking it launches the telemetry logger in its own distraction-free native desktop window without browser navigation buttons.
                   </span>
                 </div>
+
+                <div className="bg-[#0A0B0E] p-3 border border-yellow-500/20 text-[11px] text-slate-300 space-y-1.5">
+                  <div className="font-mono font-bold text-yellow-400 uppercase text-[10px]">
+                    Linux Desktop Icon (Auto-Starts Local Server)
+                  </div>
+                  <p className="text-slate-400">
+                    If running locally on Linux (Ubuntu/Debian/Kali XFCE), run <code className="text-yellow-300">bash install.sh</code> once. It installs <code className="text-yellow-300">SunnySideUp.desktop</code> on your Desktop &amp; App Menu, auto-starts the backend server on click, and opens Chrome in standalone app window mode.
+                  </p>
+                </div>
               </div>
             )}
 

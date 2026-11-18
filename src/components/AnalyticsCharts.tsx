@@ -19,24 +19,31 @@ interface AnalyticsChartsProps {
 }
 
 export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({ logs }) => {
-  // Format logs for display in the charts (sort chronological first)
+  // Format logs for display in the charts (sort chronological first, cap points for 60fps Chrome performance)
   const chartData = React.useMemo(() => {
-    return [...logs]
-      .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime())
-      .map(log => {
-        const d = new Date(log.timestamp);
-        return {
-          ...log,
-          // Hourly formatted label
-          label: d.toLocaleDateString([], { month: 'short', day: '2-digit' }) + ' ' + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          shortTime: d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          // Enforce raw numbers safely
-          "Solar Input (DC W)": log.solarWatts ?? 0,
-          "Inverter Output (AC W)": log.inverterWatts ?? 0,
-          "Efficiency (%)": Number((log.efficiency ?? 0).toFixed(1)),
-          "Panel Temp (°C)": log.panelTemp || 0,
-        };
-      });
+    const sorted = [...logs]
+      .filter((log) => log && log.timestamp)
+      .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+
+    const maxPoints = 160;
+    const step = sorted.length > maxPoints ? Math.ceil(sorted.length / maxPoints) : 1;
+    const sampled = step > 1 ? sorted.filter((_, idx) => idx % step === 0 || idx === sorted.length - 1) : sorted;
+
+    return sampled.map(log => {
+      const d = new Date(log.timestamp);
+      const validDate = !Number.isNaN(d.getTime());
+      return {
+        ...log,
+        label: validDate
+          ? d.toLocaleDateString([], { month: 'short', day: '2-digit' }) + ' ' + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          : String(log.timestamp),
+        shortTime: validDate ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '--:--',
+        "Solar Input (DC W)": Number(log.solarWatts) || 0,
+        "Inverter Output (AC W)": Number(log.inverterWatts) || 0,
+        "Efficiency (%)": Number((Number(log.efficiency) || 0).toFixed(1)),
+        "Panel Temp (°C)": Number(log.panelTemp) || 0,
+      };
+    });
   }, [logs]);
 
   if (logs.length === 0) {
@@ -69,8 +76,8 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({ logs }) => {
           </div>
         </div>
 
-        <div className="w-full h-80 mt-2">
-          <ResponsiveContainer width="100%" height="100%">
+        <div className="w-full h-80 mt-2 min-w-0">
+          <ResponsiveContainer width="100%" height={320} debounce={50}>
             <AreaChart data={chartData} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
               <defs>
                 <linearGradient id="colorSolar" x1="0" y1="0" x2="0" y2="1">
@@ -115,7 +122,8 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({ logs }) => {
                 stroke="#eab308" 
                 strokeWidth={2}
                 fillOpacity={1} 
-                fill="url(#colorSolar)" 
+                fill="url(#colorSolar)"
+                isAnimationActive={false}
               />
               <Area 
                 type="monotone" 
@@ -123,7 +131,8 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({ logs }) => {
                 stroke="#10b981" 
                 strokeWidth={2}
                 fillOpacity={1} 
-                fill="url(#colorInverter)" 
+                fill="url(#colorInverter)"
+                isAnimationActive={false}
               />
             </AreaChart>
           </ResponsiveContainer>
@@ -144,8 +153,8 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({ logs }) => {
           </div>
         </div>
 
-        <div className="w-full h-80 mt-2">
-          <ResponsiveContainer width="100%" height="100%">
+        <div className="w-full h-80 mt-2 min-w-0">
+          <ResponsiveContainer width="100%" height={320} debounce={50}>
             <LineChart data={chartData} margin={{ top: 10, right: -10, left: -20, bottom: 0 }}>
               <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" strokeOpacity={0.4} />
               <XAxis 
@@ -194,8 +203,9 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({ logs }) => {
                 dataKey="Efficiency (%)" 
                 stroke="#10b981" 
                 strokeWidth={2}
-                dot={{ r: 2 }}
+                dot={chartData.length <= 48 ? { r: 2 } : false}
                 activeDot={{ r: 4 }}
+                isAnimationActive={false}
               />
               <Line 
                 yAxisId="right"
@@ -204,7 +214,8 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({ logs }) => {
                 stroke="#f43f5e" 
                 strokeWidth={1.5}
                 strokeDasharray="3 3"
-                dot={{ r: 1 }}
+                dot={false}
+                isAnimationActive={false}
               />
             </LineChart>
           </ResponsiveContainer>

@@ -75,6 +75,9 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
 
 async function testConnection() {
   try {
+    if (typeof window !== 'undefined' && window.localStorage?.getItem('solar_logger_storage_mode') === 'local') {
+      return;
+    }
     await getDocFromServer(doc(db, 'test', 'connection'));
     console.log("Firestore connection verified successfully.");
   } catch (error) {
