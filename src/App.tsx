@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { jsPDF } from 'jspdf';
 import { LogEntry, InverterStats } from './types';
 import { MetricCard, EfficiencyGauge } from './components/MetricCard';
@@ -7,19 +7,20 @@ import { LogTable } from './components/LogTable';
 import { AnalyticsCharts } from './components/AnalyticsCharts';
 import { AIAnalyst } from './components/AIAnalyst';
 import { HardwareIntegration } from './components/HardwareIntegration';
-import {
-  Sun,
-  Zap,
-  TrendingUp,
-  Gauge,
-  Settings,
-  RefreshCw,
-  ShieldCheck,
+import { DesktopInstallModal } from './components/DesktopInstallModal';
+import { ConnectionMethodsModal } from './components/ConnectionMethodsModal';
+import { 
+  Sun, 
+  Zap, 
+  TrendingUp, 
+  Gauge, 
+  Settings, 
+  RefreshCw, 
+  ShieldCheck, 
   Info,
   Database,
   Download,
   Upload,
-  Trash2,
   DollarSign,
   Leaf,
   FileText,
@@ -28,66 +29,36 @@ import {
   LogOut,
   Lock,
   AlertTriangle,
-  Server,
+  Monitor,
+  Radio
 } from 'lucide-react';
 
-// Firebase Auth — still imported directly for the auth UI controls; the data
-// layer (./lib/storage) wraps the firestore *data* operations.
-import {
-  onAuthStateChanged,
-  signInWithPopup,
-  signInAnonymously,
-  signOut,
-  User as FirebaseUser,
+// Firebase core modules and references
+import { 
+  onAuthStateChanged, 
+  signInWithPopup, 
+  signInAnonymously, 
+  signOut, 
+  User as FirebaseUser 
 } from 'firebase/auth';
-import { auth, googleProvider } from './lib/firebase';
-
-import {
-  createDataLayer,
-  detectMode,
-  type DataLayer,
-  type StorageMode,
-} from './lib/storage';
-import { apiFetch } from './lib/api';
-import {
-  aggregateStats,
-  totalKWh as computeTotalKWh,
-  efficiency as calcEff,
-  lossWatts as calcLoss,
-  isBatteryAssisted,
-} from './lib/metrics';
+import { doc, getDoc, setDoc, collection, deleteDoc, getDocs, writeBatch, query, orderBy } from 'firebase/firestore';
+import { auth, db, googleProvider, OperationType, handleFirestoreError } from './lib/firebase';
+import { getApiUrl } from './lib/api';
 
 export default function App() {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [systemCapacityW, setSystemCapacityW] = useState<number>(4000);
-  // Nominal AC mains voltage — drives the inverter form's default voltage
-  // input, the seed generator's nominal, and the poller dummy source.
-  // Persisted in localStorage so a refresh doesn't reset to the US 240 V
-  // default for users on 110/120/220 V grids.
-  const [acNominalVolts, setAcNominalVolts] = useState<number>(() => {
-    const saved = localStorage.getItem('solar_logger_ac_nominal_volts');
-    return saved ? parseInt(saved, 10) : 240;
-  });
-  // Nominal AC mains frequency — 50 Hz (EU/Asia/JP-east) or 60 Hz
-  // (US/JP-west/most-of-Americas). Defaults the grid freq field in the form.
-  const [acNominalHz, setAcNominalHz] = useState<number>(() => {
-    const saved = localStorage.getItem('solar_logger_ac_nominal_hz');
-    return saved ? parseInt(saved, 10) : 60;
-  });
   const [showConfig, setShowConfig] = useState<boolean>(false);
   const [seeding, setSeeding] = useState<boolean>(false);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
-
-  // Storage layer + selected mode (driven by /api/bootstrap on boot)
-  const [dataLayer, setDataLayer] = useState<DataLayer | null>(null);
-  const [storageMode, setStorageMode] = useState<StorageMode | null>(null);
-  const [storageReady, setStorageReady] = useState<boolean>(false);
-
-  // Firebase Auth UI state — only meaningful in firebase mode
+  const [showInstallModal, setShowInstallModal] = useState<boolean>(false);
+  const [showConnectionMethodsModal, setShowConnectionMethodsModal] = useState<boolean>(false);
+  
+  // Firebase Auth states
   const [currentUser, setCurrentUser] = useState<FirebaseUser | null>(null);
   const [authLoading, setAuthLoading] = useState<boolean>(true);
-
+  
   const [systemMode, setSystemMode] = useState<'grid-tied' | 'hybrid' | 'off-grid'>(() => {
     const saved = localStorage.getItem('solar_logger_system_mode');
     return (saved as any) || 'hybrid';
@@ -99,275 +70,393 @@ export default function App() {
     return saved ? parseFloat(saved) : 0.16;
   });
 
-  // Bootstrap: detect mode, build the data layer, hydrate initial logs.
+  // Listen for Firebase Auth changes and load configuration & logs accordingly
   useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      const apiBase = '';
-      try {
-        const detected = await detectMode(apiBase);
-        if (cancelled) return;
-        const layer = await createDataLayer({ mode: detected.mode, apiBase });
-        if (cancelled) return;
-        setDataLayer(layer);
-        setStorageMode(detected.mode);
+    const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
+      setAuthLoading(true);
+      if (firebaseUser) {
+        setCurrentUser(firebaseUser);
+        
+        // Load user settings from Firestore
+        const userDocRef = doc(db, 'users', firebaseUser.uid);
+        try {
+          const userDocSnap = await getDoc(userDocRef);
+          
+          if (userDocSnap.exists()) {
+            const userData = userDocSnap.data();
+            const loadedMode = userData.systemMode || 'hybrid';
+            const loadedRate = userData.utilityRate !== undefined ? userData.utilityRate : 0.16;
+            const loadedCapacity = userData.systemCapacityW !== undefined ? userData.systemCapacityW : 4000;
+            
+            setSystemMode(loadedMode);
+            setUtilityRate(loadedRate);
+            setSystemCapacityW(loadedCapacity);
+          } else {
+            // Document doesn't exist, seed default profile
+            await setDoc(userDocRef, {
+              uid: firebaseUser.uid,
+              email: firebaseUser.email || 'guest@sunnyside.local',
+              displayName: firebaseUser.displayName || 'Solar Analyst',
+              photoURL: firebaseUser.photoURL || '',
+              systemMode,
+              utilityRate,
+              systemCapacityW,
+              updatedAt: new Date().toISOString()
+            });
+          }
 
-        const initial = await layer.listLogs();
-        if (cancelled) return;
-
-        const sortChrono = (xs: LogEntry[]) =>
-          [...xs].map((l) => normalizeLog(l)).sort(
-            (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
+          // Query user telemetry logs from Firestore
+          const logsQuery = query(
+            collection(db, 'users', firebaseUser.uid, 'logs'),
+            orderBy('timestamp', 'asc')
           );
+          
+          const logsSnap = await getDocs(logsQuery);
+          const fbLogs: LogEntry[] = [];
+          logsSnap.forEach((d) => {
+            fbLogs.push({
+              ...(d.data() as Omit<LogEntry, 'id'>),
+              id: d.id
+            });
+          });
 
-        // Firebase-only migration: if firestore is empty but localStorage has
-        // logs, push them up so cloud-signed users keep their history.
-        if (detected.mode === 'firebase' && initial.length === 0) {
-          const localSaved = localStorage.getItem('solar_logger_logs');
-          if (localSaved) {
+          // Perform seamless automatic migration if Firestore has no logs but local storage has them
+          const localSavedLogs = localStorage.getItem('solar_logger_logs');
+          if (fbLogs.length === 0 && localSavedLogs) {
             try {
-              const localLogs: LogEntry[] = JSON.parse(localSaved);
+              const localLogs: LogEntry[] = JSON.parse(localSavedLogs);
               if (localLogs.length > 0) {
-                console.log('[migration] pushing', localLogs.length, 'local logs to firestore');
-                await layer.upsertLogs(localLogs);
-                const refetched = await layer.listLogs();
-                if (cancelled) return;
-                setLogs(sortChrono(refetched));
+                console.log("Migrating local telemetry logs to Firestore database...", firebaseUser.uid);
+                const batch = writeBatch(db);
+                localLogs.forEach((log) => {
+                  const logDocRef = doc(db, 'users', firebaseUser.uid, 'logs', log.id);
+                  const { id, ...logData } = log;
+                  const cleanedLogData: Record<string, any> = {};
+                  Object.entries(logData).forEach(([key, val]) => {
+                    if (val !== undefined) {
+                      cleanedLogData[key] = val;
+                    }
+                  });
+                  batch.set(logDocRef, {
+                    ...cleanedLogData,
+                    userId: firebaseUser.uid
+                  });
+                });
+                await batch.commit();
+
+                // Reload from Firestore
+                const reloadedSnap = await getDocs(logsQuery);
+                const reloadedLogs: LogEntry[] = [];
+                reloadedSnap.forEach((d) => {
+                  reloadedLogs.push({
+                    ...(d.data() as Omit<LogEntry, 'id'>),
+                    id: d.id
+                  });
+                });
+                setLogs(reloadedLogs);
               } else {
                 setLogs([]);
               }
             } catch (e) {
-              console.error('migration failed:', e);
+              console.error("Migration error: ", e);
               setLogs([]);
             }
           } else {
+            setLogs(fbLogs);
+          }
+        } catch (err) {
+          console.error("Firestore loading error: ", err);
+          handleFirestoreError(err, OperationType.GET, `users/${firebaseUser.uid}`);
+        }
+      } else {
+        setCurrentUser(null);
+        // Fallback to offline cached local storage logs
+        const saved = localStorage.getItem('solar_logger_logs');
+        if (saved) {
+          try {
+            setLogs(JSON.parse(saved));
+          } catch (e) {
+            console.error("Failed to load offline logs from local storage", e);
             setLogs([]);
           }
         } else {
-          setLogs(sortChrono(initial));
+          setLogs([]);
         }
-      } catch (e) {
-        console.error('[bootstrap]', e);
-        if (!cancelled) setAuthError(`Storage init failed: ${(e as Error).message}`);
-        // best-effort fallback to localStorage so the UI isn't blank
-        try {
-          const saved = localStorage.getItem('solar_logger_logs');
-          if (saved) {
-            const parsed: LogEntry[] = JSON.parse(saved);
-            setLogs(parsed.map((l) => normalizeLog(l)));
-          }
-        } catch {}
-      } finally {
-        if (!cancelled) setStorageReady(true);
       }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  // Firebase auth state — only subscribe in firebase mode.
-  useEffect(() => {
-    if (storageMode !== 'firebase') {
-      setAuthLoading(false);
-      setCurrentUser(null);
-      return;
-    }
-    const unsub = onAuthStateChanged(auth, (u) => {
-      setCurrentUser(u);
       setAuthLoading(false);
     });
-    return () => unsub();
-  }, [storageMode]);
+    
+    return () => unsubscribe();
+  }, []);
 
-  // Re-fetch logs when the firebase user changes (sign-in / sign-out after boot).
-  useEffect(() => {
-    if (storageMode !== 'firebase' || !dataLayer) return;
-    let cancelled = false;
-    (async () => {
-      try {
-        const next = await dataLayer.listLogs();
-        if (cancelled) return;
-        setLogs(
-          [...next].map((l) => normalizeLog(l)).sort(
-            (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
-          )
-        );
-      } catch (e) {
-        if (!cancelled) console.error('re-fetch logs failed:', e);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [currentUser?.uid, dataLayer, storageMode]);
-
-  // --- Settings (localStorage always; firestore optional in firebase mode) ---
-  const writeSettings = async (patch: Partial<{
-    systemMode: 'grid-tied' | 'hybrid' | 'off-grid';
-    utilityRate: number;
-    systemCapacityW: number;
-    acNominalVolts: number;
-    acNominalHz: number;
-  }>) => {
-    // Local persist
-    if (patch.systemMode) localStorage.setItem('solar_logger_system_mode', patch.systemMode);
-    if (patch.utilityRate !== undefined) localStorage.setItem('solar_logger_utility_rate', String(patch.utilityRate));
-    if (patch.acNominalVolts !== undefined) localStorage.setItem('solar_logger_ac_nominal_volts', String(patch.acNominalVolts));
-    if (patch.acNominalHz !== undefined) localStorage.setItem('solar_logger_ac_nominal_hz', String(patch.acNominalHz));
-    // Firestore is gated on firebase mode + signed-in user. In local mode we
-    // don't have a server-side settings endpoint, so localStorage is the only
-    // canonical store — which is fine because the dashboard runs on one machine.
-    if (storageMode === 'firebase' && currentUser && dataLayer) {
-      try {
-        await dataLayer.upsertLogs([]); // touch to confirm layer is alive
-      } catch {
-        // no-op: settings persistence is best-effort in firebase mode
-      }
-    }
-  };
-
+  // Save settings on changes
   const updateSystemMode = async (mode: 'grid-tied' | 'hybrid' | 'off-grid') => {
     setSystemMode(mode);
-    await writeSettings({ systemMode: mode });
+    localStorage.setItem('solar_logger_system_mode', mode);
+    if (auth.currentUser) {
+      try {
+        await setDoc(doc(db, 'users', auth.currentUser.uid), {
+          systemMode: mode,
+          utilityRate,
+          systemCapacityW,
+          updatedAt: new Date().toISOString()
+        }, { merge: true });
+      } catch (err) {
+        console.error("Failed to update system mode in Firestore", err);
+        handleFirestoreError(err, OperationType.UPDATE, `users/${auth.currentUser.uid}`);
+      }
+    }
   };
 
   const updateUtilityRate = async (rate: number) => {
     setUtilityRate(rate);
-    await writeSettings({ utilityRate: rate });
+    localStorage.setItem('solar_logger_utility_rate', rate.toString());
+    if (auth.currentUser) {
+      try {
+        await setDoc(doc(db, 'users', auth.currentUser.uid), {
+          systemMode,
+          utilityRate: rate,
+          systemCapacityW,
+          updatedAt: new Date().toISOString()
+        }, { merge: true });
+      } catch (err) {
+        console.error("Failed to update utility rate in Firestore", err);
+        handleFirestoreError(err, OperationType.UPDATE, `users/${auth.currentUser.uid}`);
+      }
+    }
   };
 
   const updateSystemCapacity = async (capacity: number) => {
     setSystemCapacityW(capacity);
-    await writeSettings({ systemCapacityW: capacity });
-  };
-
-  const updateAcNominalVolts = async (volts: number) => {
-    setAcNominalVolts(volts);
-    await writeSettings({ acNominalVolts: volts });
-  };
-
-  const updateAcNominalHz = async (hz: number) => {
-    setAcNominalHz(hz);
-    await writeSettings({ acNominalHz: hz });
+    if (auth.currentUser) {
+      try {
+        await setDoc(doc(db, 'users', auth.currentUser.uid), {
+          systemMode,
+          utilityRate,
+          systemCapacityW: capacity,
+          updatedAt: new Date().toISOString()
+        }, { merge: true });
+      } catch (err) {
+        console.error("Failed to update array capacity in Firestore", err);
+        handleFirestoreError(err, OperationType.UPDATE, `users/${auth.currentUser.uid}`);
+      }
+    }
   };
 
   // Sync simulated battery SoC with latest logs on load
   useEffect(() => {
     if (logs.length > 0) {
-      const lastWithBatt = [...logs].reverse().find((l) => l.batterySoC !== undefined);
+      const lastWithBatt = [...logs].reverse().find(l => l.batterySoC !== undefined);
       if (lastWithBatt && lastWithBatt.batterySoC !== undefined) {
         setSimulatedBatterySoC(lastWithBatt.batterySoC);
       }
     }
   }, [logs]);
 
-  // Real-time telemetry: when `autoRefresh` is on, poll the server's poller
-  // every 2s and merge the latest reading into local state. The server's
-  // `InverterPoller` is the source of truth (whether it's the dummy source,
-  // an ESP32 HTTP bridge, or a future SSE feed). No client-side synthetic
-  // data — what you see is what's in storage.
-  const logsRef = useRef<LogEntry[]>([]);
-  useEffect(() => {
-    logsRef.current = logs;
-  }, [logs]);
-
+  // Auto-refresh / Simulated live telemetry feed
   useEffect(() => {
     if (!autoRefresh) return;
 
-    const tick = async () => {
-      try {
-        const res = await apiFetch('/api/logs/latest');
-        if (!res.ok) return; // 404 = no logs yet, 501 = firebase mode, etc.
-        const data = await res.json();
-        if (!data?.log) return;
-        const incoming: LogEntry = data.log;
-        // Skip rows the bootstrap already pulled in.
-        const latestLocal = logsRef.current[logsRef.current.length - 1];
-        if (latestLocal && incoming.timestamp <= latestLocal.timestamp) return;
+    const interval = setInterval(() => {
+      const now = new Date();
+      const hour = now.getHours();
+      
+      // Solar curve calculation
+      const hourOffset = hour - 13; // Peak at 13:00 (1 PM)
+      const solarFactor = Math.max(0, Math.exp(-Math.pow(hourOffset, 2) / 14));
+      
+      // Calculate realistic metrics
+      const voltageFluc = (Math.sin(hour / 2) * 15) + (Math.random() * 5);
+      const solarVolts = solarFactor > 0 ? Math.round(320 + voltageFluc) : 0;
+      
+      const maxAmps = 10.5;
+      const baseAmps = maxAmps * solarFactor;
+      const ampsFluc = (Math.random() * 0.4) - 0.2;
+      const solarAmps = solarFactor > 0 ? Math.max(0.1, Math.round((baseAmps + ampsFluc) * 100) / 100) : 0;
+      
+      const solarWatts = Math.round(solarVolts * solarAmps);
+      const baseEff = 96.2;
+      const tempFactor = hour >= 11 && hour <= 15 ? 1.5 : 0.5;
+      const efficiency = solarFactor > 0 
+        ? Number((baseEff - tempFactor - (Math.random() * 0.8)).toFixed(1))
+        : 0;
+        
+      let inverterWatts = Math.round(solarWatts * (efficiency / 100));
+      
+      // Mode-specific modifications
+      let battSoC: number | undefined = undefined;
+      let gridFreq: number | undefined = Number((59.95 + (Math.random() * 0.1)).toFixed(2));
+      let modeNotes = "";
 
-        const normalized = normalizeLog(incoming);
-        setLogs((prev) => {
-          const existingIdx = prev.findIndex((l) => l.id === normalized.id);
-          const next = existingIdx >= 0
-            ? prev.map((l, i) => (i === existingIdx ? normalized : l))
-            : [...prev, normalized];
-          next.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
-          localStorage.setItem('solar_logger_logs', JSON.stringify(next));
-          return next;
+      if (systemMode !== 'grid-tied') {
+        // Battery SoC simulation
+        setSimulatedBatterySoC((prev) => {
+          let change = 0;
+          if (solarWatts > 1200) {
+            // Charging state
+            change = 0.8 + (Math.random() * 0.4);
+          } else if (solarWatts < 400) {
+            // Discharging state (inverter is drawing power)
+            change = -0.5 - (Math.random() * 0.3);
+          } else {
+            // Idle or slow charge
+            change = 0.1 - (Math.random() * 0.1);
+          }
+          const nextVal = Math.min(100, Math.max(0, prev + change));
+          return Number(nextVal.toFixed(1));
         });
-      } catch (e) {
-        console.warn('[live poll]', (e as Error).message);
+        
+        battSoC = Math.round(simulatedBatterySoC);
       }
-    };
 
-    tick();
-    const id = setInterval(tick, 2000);
-    return () => clearInterval(id);
-  }, [autoRefresh, dataLayer]);
+      if (systemMode === 'off-grid') {
+        gridFreq = undefined; // No utility grid synchronization
+        if (battSoC !== undefined && battSoC <= 10) {
+          // Force inverter standby if battery too low
+          inverterWatts = 0;
+          modeNotes = `Off-grid telemetry. CRITICAL LOW BATTERY (${battSoC}%). Inverter load disconnected to preserve battery bank.`;
+        } else {
+          // Off-grid load is limited by solar + battery inverter output capability (max 3000W)
+          inverterWatts = Math.min(3000, Math.round(inverterWatts + (solarWatts > 1000 ? 200 : -100)));
+          modeNotes = `Off-grid telemetry stream. Isolated standalone inverter mode. Battery SoC: ${battSoC}%.`;
+        }
+      } else if (systemMode === 'hybrid') {
+        if (battSoC !== undefined && battSoC <= 20) {
+          // Supplemental utility bypass active
+          modeNotes = `Hybrid telemetry stream. Low Battery (${battSoC}%), drawing supplemental bypass current from grid to cover home load.`;
+        } else {
+          modeNotes = `Hybrid telemetry stream. Smart storage and net-metered load balancing active. Battery SoC: ${battSoC}%.`;
+        }
+      } else {
+        // grid-tied
+        modeNotes = `Grid-tied telemetry stream. Active net-metered feedback to public utility grid. Dynamic phase synchronization locked.`;
+      }
 
-  // Save logs to local storage whenever they change (offline fallback)
+      const inverterVolts = Math.round(240 + (Math.sin(hour / 4) * 3) + (Math.random() * 1.5));
+      const inverterAmps = inverterWatts > 0 ? Math.max(0.1, Math.round((inverterWatts / inverterVolts) * 100) / 100) : 0;
+      
+      const ambientTemp = 18 + Math.sin((hour - 8) / 3) * 8;
+      const panelTemp = Math.round(ambientTemp + (solarFactor * 25));
+      
+      const newLiveLog: LogEntry = {
+        id: `live-${Date.now()}`,
+        timestamp: now.toISOString(),
+        solarVolts,
+        solarAmps,
+        solarWatts,
+        inverterVolts,
+        inverterAmps,
+        inverterWatts,
+        efficiency,
+        lossWatts: Math.max(0, solarWatts - inverterWatts),
+        panelTemp,
+        gridFreq,
+        batterySoC: battSoC,
+        systemMode,
+        weather: solarFactor > 0.6 ? 'sunny' : (solarFactor > 0.2 ? 'cloudy' : 'overcast'),
+        notes: modeNotes
+      };
+      
+      if (auth.currentUser) {
+        const { id, ...logData } = newLiveLog;
+        const cleanedLogData: Record<string, any> = {};
+        Object.entries(logData).forEach(([key, val]) => {
+          if (val !== undefined) {
+            cleanedLogData[key] = val;
+          }
+        });
+        setDoc(doc(db, 'users', auth.currentUser.uid, 'logs', newLiveLog.id), {
+          ...cleanedLogData,
+          userId: auth.currentUser.uid
+        }).catch(err => {
+          console.error("Error saving live log to Firestore:", err);
+          handleFirestoreError(err, OperationType.WRITE, `users/${auth.currentUser?.uid}/logs/${newLiveLog.id}`);
+        });
+      }
+
+      setLogs((prev) => {
+        const updated = [...prev, newLiveLog].sort(
+          (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
+        );
+        localStorage.setItem('solar_logger_logs', JSON.stringify(updated));
+        return updated;
+      });
+    }, 5000); // 5 seconds polling rate
+
+    return () => clearInterval(interval);
+  }, [autoRefresh, systemMode, simulatedBatterySoC]);
+
+  // Save logs to local storage whenever they change (serves as a robust offline fallback)
   const saveLogs = async (updatedLogs: LogEntry[]) => {
     setLogs(updatedLogs);
     localStorage.setItem('solar_logger_logs', JSON.stringify(updatedLogs));
   };
 
-  // Add a new log entry. Derived fields are *always* recomputed here from
-  // the raw watts before the log is persisted, regardless of which path
-  // (form, seed, manual, import) produced the entry. No drift.
+  // Add a new log entry
   const handleAddLog = async (newEntry: Omit<LogEntry, 'id' | 'timestamp'> & { timestamp?: string }) => {
     const logId = `log-${Date.now()}`;
-    const sw = Number.isFinite(newEntry.solarWatts) ? newEntry.solarWatts : 0;
-    const iw = Number.isFinite(newEntry.inverterWatts) ? newEntry.inverterWatts : 0;
     const log: LogEntry = {
       ...newEntry,
       id: logId,
-      timestamp: newEntry.timestamp || new Date().toISOString(),
-      efficiency: calcEff({ solarWatts: sw, inverterWatts: iw }),
-      lossWatts: calcLoss({ solarWatts: sw, inverterWatts: iw }),
+      timestamp: newEntry.timestamp || new Date().toISOString()
     };
-
+    
+    // Insert and sort chronologically
     const updated = [...logs, log].sort(
       (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
     );
     await saveLogs(updated);
 
-    if (dataLayer) {
+    if (auth.currentUser) {
       try {
-        await dataLayer.upsertLogs([log]);
+        const { id, ...logData } = log;
+        const cleanedLogData: Record<string, any> = {};
+        Object.entries(logData).forEach(([key, val]) => {
+          if (val !== undefined) {
+            cleanedLogData[key] = val;
+          }
+        });
+        await setDoc(doc(db, 'users', auth.currentUser.uid, 'logs', logId), {
+          ...cleanedLogData,
+          userId: auth.currentUser.uid
+        });
       } catch (err) {
-        console.error('failed to persist log:', err);
+        console.error("Failed to add log to Firestore:", err);
+        handleFirestoreError(err, OperationType.CREATE, `users/${auth.currentUser.uid}/logs/${logId}`);
       }
     }
   };
 
   // Delete a log entry
   const handleDeleteLog = async (id: string) => {
-    const filtered = logs.filter((log) => log.id !== id);
+    const filtered = logs.filter(log => log.id !== id);
     await saveLogs(filtered);
 
-    if (dataLayer) {
+    if (auth.currentUser) {
       try {
-        await dataLayer.deleteLog(id);
+        await deleteDoc(doc(db, 'users', auth.currentUser.uid, 'logs', id));
       } catch (err) {
-        console.error('failed to delete log:', err);
+        console.error("Failed to delete log from Firestore:", err);
+        handleFirestoreError(err, OperationType.DELETE, `users/${auth.currentUser.uid}/logs/${id}`);
       }
     }
   };
 
-  // Clear all logs. Stops the live poll so the user doesn't see a new
-  // entry appear 2s after clearing (the server poller keeps writing in
-  // the background; the user can re-enable auto-refresh when ready).
+  // Clear all logs
   const handleClearLogs = async () => {
-    setAutoRefresh(false);
     await saveLogs([]);
-    logsRef.current = [];
 
-    if (dataLayer) {
+    if (auth.currentUser) {
       try {
-        await dataLayer.deleteAllLogs();
+        const logsSnap = await getDocs(collection(db, 'users', auth.currentUser.uid, 'logs'));
+        const batch = writeBatch(db);
+        logsSnap.forEach((d) => {
+          batch.delete(doc(db, 'users', auth.currentUser.uid, 'logs', d.id));
+        });
+        await batch.commit();
       } catch (err) {
-        console.error('failed to clear logs:', err);
+        console.error("Failed to clear logs from Firestore:", err);
+        handleFirestoreError(err, OperationType.DELETE, `users/${auth.currentUser.uid}/logs`);
       }
     }
   };
@@ -376,19 +465,35 @@ export default function App() {
   const handleImportSeedLogs = async () => {
     setSeeding(true);
     try {
-      const res = await apiFetch("/api/seed-logs");
+      const res = await fetch(getApiUrl("/api/seed-logs"));
       if (!res.ok) {
         throw new Error("Server failed to generate seed logs.");
       }
       const data = await res.json();
-      const seededLogs = (data.logs as LogEntry[]).map((l) => normalizeLog(l));
+      const seededLogs = data.logs as LogEntry[];
       await saveLogs(seededLogs);
 
-      if (dataLayer) {
+      if (auth.currentUser) {
+        console.log("Seeding telemetry logs to Firestore for user:", auth.currentUser.uid);
+        const batch = writeBatch(db);
+        seededLogs.forEach((log) => {
+          const logDocRef = doc(db, 'users', auth.currentUser!.uid, 'logs', log.id);
+          const { id, ...logData } = log;
+          const cleanedLogData: Record<string, any> = {};
+          Object.entries(logData).forEach(([key, val]) => {
+            if (val !== undefined) {
+              cleanedLogData[key] = val;
+            }
+          });
+          batch.set(logDocRef, {
+            ...cleanedLogData,
+            userId: auth.currentUser!.uid
+          });
+        });
         try {
-          await dataLayer.upsertLogs(seededLogs);
+          await batch.commit();
         } catch (err) {
-          console.error('failed to seed logs into storage:', err);
+          handleFirestoreError(err, OperationType.WRITE, `users/${auth.currentUser.uid}/logs`);
         }
       }
     } catch (e) {
@@ -397,18 +502,6 @@ export default function App() {
     } finally {
       setSeeding(false);
     }
-  };
-
-  // Recompute derived fields from raw watts; never trust stored efficiency/loss.
-  // Single source of truth = `metrics.ts`.
-  const normalizeLog = (l: LogEntry): LogEntry => {
-    const sw = Number.isFinite(l.solarWatts) ? l.solarWatts : 0;
-    const iw = Number.isFinite(l.inverterWatts) ? l.inverterWatts : 0;
-    return {
-      ...l,
-      efficiency: calcEff({ solarWatts: sw, inverterWatts: iw }),
-      lossWatts: calcLoss({ solarWatts: sw, inverterWatts: iw }),
-    };
   };
 
   // Export logs to JSON
@@ -431,17 +524,21 @@ export default function App() {
     const pageWidth = doc.internal.pageSize.width || 210;
     const pageHeight = doc.internal.pageSize.height || 297;
 
-    const primaryColor = [17, 19, 24];
-    const accentColor = [234, 179, 8];
-    const textDark = [30, 41, 59];
-    const textMuted = [100, 116, 139];
+    // Brand color constants
+    const primaryColor = [17, 19, 24]; // Dark slate background header
+    const accentColor = [234, 179, 8];  // yellow-500
+    const textDark = [30, 41, 59];      // slate-800
+    const textMuted = [100, 116, 139];   // slate-500
 
+    // Draw header box
     doc.setFillColor(17, 19, 24);
     doc.rect(0, 0, pageWidth, 42, 'F');
 
+    // Draw accent line
     doc.setFillColor(234, 179, 8);
     doc.rect(0, 42, pageWidth, 2.5, 'F');
 
+    // Header Content
     doc.setFont("Helvetica", "bold");
     doc.setTextColor(255, 255, 255);
     doc.setFontSize(22);
@@ -452,6 +549,7 @@ export default function App() {
     doc.setTextColor(150, 150, 150);
     doc.text("PHOTOVOLTAIC ARRAY & GRID INVERTER TELEMETRY INDEX", 14, 25);
 
+    // Metadata on the right
     doc.setFont("Helvetica", "bold");
     doc.setTextColor(234, 179, 8);
     doc.setFontSize(10);
@@ -463,18 +561,21 @@ export default function App() {
     doc.text(`REPORT GENERATED: ${new Date().toLocaleString()}`, pageWidth - 14, 25, { align: "right" });
     doc.text(`SYSTEM TOPOLOGY: ${systemMode.toUpperCase()}`, pageWidth - 14, 31, { align: "right" });
 
+    // 1. Executive Summary Section
     let y = 56;
     doc.setFont("Helvetica", "bold");
     doc.setFontSize(12);
     doc.setTextColor(17, 19, 24);
     doc.text("1. SYSTEM OVERVIEW & PERFORMANCE SUMMARY", 14, y);
 
+    // Section underline
     doc.setDrawColor(226, 232, 240);
     doc.setLineWidth(0.5);
     doc.line(14, y + 2, pageWidth - 14, y + 2);
 
     y += 8;
-    doc.setFillColor(248, 250, 252);
+    // Overview Box
+    doc.setFillColor(248, 250, 252); // soft grey
     doc.rect(14, y, pageWidth - 28, 24, 'F');
     doc.setDrawColor(226, 232, 240);
     doc.rect(14, y, pageWidth - 28, 24, 'S');
@@ -496,6 +597,7 @@ export default function App() {
     doc.setFont("Helvetica", "normal");
     doc.text(`${systemCapacityW}W Rated Peak DC Capacity`, 48, y + 16);
 
+    // 2. Financial & Environmental Impact
     y += 33;
     doc.setFont("Helvetica", "bold");
     doc.setFontSize(12);
@@ -504,13 +606,15 @@ export default function App() {
     doc.line(14, y + 2, pageWidth - 14, y + 2);
 
     y += 8;
+    // Two columns for savings and carbon offset
     const boxWidth = (pageWidth - 34) / 2;
 
+    // Column 1: Financial Savings Realized
     doc.setFillColor(248, 250, 252);
     doc.rect(14, y, boxWidth, 38, 'F');
-    doc.setDrawColor(16, 185, 129);
+    doc.setDrawColor(16, 185, 129); // emerald green
     doc.setLineWidth(1);
-    doc.line(14, y, 14, y + 38);
+    doc.line(14, y, 14, y + 38); // Left colored border
     doc.setDrawColor(226, 232, 240);
     doc.setLineWidth(0.5);
     doc.rect(14, y, boxWidth, 38, 'S');
@@ -532,19 +636,20 @@ export default function App() {
     doc.text(`Net-Metered Yield: ${totalKWh.toLocaleString()} kWh`, 18, y + 26);
     doc.text(`Utility Rate: $${utilityRate.toFixed(2)}/kWh`, 18, y + 31);
 
+    // Column 2: Carbon Mass Deflection
     const col2X = 14 + boxWidth + 6;
     doc.setFillColor(248, 250, 252);
     doc.rect(col2X, y, boxWidth, 38, 'F');
-    doc.setDrawColor(234, 179, 8);
+    doc.setDrawColor(234, 179, 8); // yellow-500
     doc.setLineWidth(1);
-    doc.line(col2X, y, col2X, y + 38);
+    doc.line(col2X, y, col2X, y + 38); // Left colored border
     doc.setDrawColor(226, 232, 240);
     doc.setLineWidth(0.5);
     doc.rect(col2X, y, boxWidth, 38, 'S');
 
     doc.setFont("Helvetica", "bold");
     doc.setFontSize(9);
-    doc.setTextColor(202, 138, 4);
+    doc.setTextColor(202, 138, 4); // darker yellow
     doc.text("CARBON OFFSET REDUCTION", col2X + 4, y + 6);
 
     const co2Val = `${(totalKWh * 0.39).toLocaleString(undefined, { maximumFractionDigits: 1 })} kg CO2`;
@@ -560,6 +665,7 @@ export default function App() {
     doc.text(`Atmospheric avoidance: ${(totalKWh * 0.39 * 2.20462).toLocaleString(undefined, { maximumFractionDigits: 1 })} lbs`, col2X + 4, y + 26);
     doc.text(`Equivalent Trees Sequestration: ${treesVal} trees`, col2X + 4, y + 31);
 
+    // 3. Technical Performance Metrics Section
     y += 48;
     doc.setFont("Helvetica", "bold");
     doc.setFontSize(12);
@@ -568,8 +674,10 @@ export default function App() {
     doc.line(14, y + 2, pageWidth - 14, y + 2);
 
     y += 8;
+    // Metrics 3 columns
     const colW = (pageWidth - 34) / 3;
 
+    // Card A: Peak Solar Production
     doc.setFillColor(248, 250, 252);
     doc.rect(14, y, colW, 20, 'F');
     doc.rect(14, y, colW, 20, 'S');
@@ -585,6 +693,7 @@ export default function App() {
     doc.setFontSize(7);
     doc.text(`Max Current: ${stats.peakSolarAmps}A`, 18, y + 17);
 
+    // Card B: Peak Inverter Output
     doc.setFillColor(248, 250, 252);
     doc.rect(14 + colW + 3, y, colW, 20, 'F');
     doc.rect(14 + colW + 3, y, colW, 20, 'S');
@@ -600,6 +709,7 @@ export default function App() {
     doc.setFontSize(7);
     doc.text(`Max Output Current: ${stats.peakInverterAmps}A`, 14 + colW + 7, y + 17);
 
+    // Card C: Average Efficiency
     doc.setFillColor(248, 250, 252);
     doc.rect(14 + (colW * 2) + 6, y, colW, 20, 'F');
     doc.rect(14 + (colW * 2) + 6, y, colW, 20, 'S');
@@ -615,6 +725,7 @@ export default function App() {
     doc.setFontSize(7);
     doc.text(`Cumulative Loss: ${stats.totalLossWatts.toLocaleString()} W`, 14 + (colW * 2) + 10, y + 17);
 
+    // 4. Historical Telemetry Log Table (last 10 entries)
     y += 30;
     doc.setFont("Helvetica", "bold");
     doc.setFontSize(12);
@@ -623,6 +734,7 @@ export default function App() {
     doc.line(14, y + 2, pageWidth - 14, y + 2);
 
     y += 8;
+    // Table Header
     doc.setFillColor(17, 19, 24);
     doc.rect(14, y, pageWidth - 28, 6, 'F');
     doc.setFont("Helvetica", "bold");
@@ -641,9 +753,10 @@ export default function App() {
 
     const tableLogs = [...logs]
       .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
-      .slice(0, 15);
+      .slice(0, 15); // Show up to last 15 logs
 
     tableLogs.forEach((log, index) => {
+      // Alternating row colors
       if (index % 2 === 0) {
         doc.setFillColor(248, 250, 252);
         doc.rect(14, y, pageWidth - 28, 6, 'F');
@@ -660,12 +773,11 @@ export default function App() {
       y += 6;
     });
 
+    // Save PDF file
     doc.save(`sunny_side_up_report_${new Date().toISOString().split('T')[0]}.pdf`);
   };
 
-  // Import logs from JSON upload. Any imported entry has its derived fields
-  // recomputed via `normalizeLog` so mismatches from older backups can't
-  // leak into the dashboard.
+  // Import logs from JSON upload
   const handleImportJSON = (e: React.ChangeEvent<HTMLInputElement>) => {
     const fileReader = new FileReader();
     if (e.target.files && e.target.files[0]) {
@@ -673,16 +785,12 @@ export default function App() {
       fileReader.onload = (event) => {
         try {
           const parsed = JSON.parse(event.target?.result as string);
-          if (Array.isArray(parsed) && parsed.every((item) => item.solarWatts !== undefined && item.inverterWatts !== undefined)) {
-            const normalized = parsed.map((item: LogEntry) => normalizeLog(item));
-            const merged = [...logs, ...normalized].filter((item, index, self) =>
+          if (Array.isArray(parsed) && parsed.every(item => item.solarWatts !== undefined && item.inverterWatts !== undefined)) {
+            const merged = [...logs, ...parsed].filter((item, index, self) => 
               index === self.findIndex((t) => t.id === item.id)
             ).sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
             saveLogs(merged);
-            if (dataLayer) {
-              dataLayer.upsertLogs(normalized).catch((err) => console.error('import persistence failed:', err));
-            }
-            alert(`Imported ${normalized.length} log records successfully.`);
+            alert(`Imported ${parsed.length} log records successfully.`);
           } else {
             alert("Invalid log backup format. Missing required conversion metrics.");
           }
@@ -693,12 +801,76 @@ export default function App() {
     }
   };
 
-  // Calculate stats based on logs (delegates to tested metrics module)
-  const stats = useMemo(() => aggregateStats(logs), [logs]);
+  // Calculate stats based on logs
+  const stats = useMemo<InverterStats>(() => {
+    if (logs.length === 0) {
+      return {
+        totalLogs: 0,
+        avgSolarWatts: 0,
+        avgInverterWatts: 0,
+        avgEfficiency: 0,
+        peakSolarWatts: 0,
+        peakInverterWatts: 0,
+        peakSolarAmps: 0,
+        peakInverterAmps: 0,
+        totalLossWatts: 0
+      };
+    }
 
-  // Calculate cumulative energy yield in kWh
-  const totalKWh = useMemo(() => computeTotalKWh(logs), [logs]);
+    const totalInput = logs.reduce((sum, l) => sum + l.solarWatts, 0);
+    const totalOutput = logs.reduce((sum, l) => sum + l.inverterWatts, 0);
+    const avgEff = logs.reduce((sum, l) => sum + l.efficiency, 0) / logs.length;
+    const peakDC = Math.max(...logs.map(l => l.solarWatts));
+    const peakAC = Math.max(...logs.map(l => l.inverterWatts));
+    const peakDCAmps = Math.max(...logs.map(l => l.solarAmps));
+    const peakACAmps = Math.max(...logs.map(l => l.inverterAmps));
+    const totalLoss = logs.reduce((sum, l) => sum + l.lossWatts, 0);
 
+    return {
+      totalLogs: logs.length,
+      avgSolarWatts: Math.round(totalInput / logs.length),
+      avgInverterWatts: Math.round(totalOutput / logs.length),
+      avgEfficiency: Number(avgEff.toFixed(1)),
+      peakSolarWatts: peakDC,
+      peakInverterWatts: peakAC,
+      peakSolarAmps: peakDCAmps,
+      peakInverterAmps: peakACAmps,
+      totalLossWatts: totalLoss
+    };
+  }, [logs]);
+
+  // Calculate cumulative energy yield in kWh from chronologically ordered logs using trapezoidal rule
+  const totalKWh = useMemo(() => {
+    if (logs.length === 0) return 0;
+    if (logs.length === 1) {
+      // If there is only one log, assume it has been active for an hour to show some immediate feedback
+      return Number(((logs[0].inverterWatts * 1) / 1000).toFixed(2));
+    }
+    
+    // Sort chronologically
+    const sorted = [...logs].sort(
+      (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
+    );
+    
+    let sumKWh = 0;
+    for (let i = 1; i < sorted.length; i++) {
+      const prev = sorted[i - 1];
+      const curr = sorted[i];
+      const prevTime = new Date(prev.timestamp).getTime();
+      const currTime = new Date(curr.timestamp).getTime();
+      const timeDiffMs = currTime - prevTime;
+      const hours = timeDiffMs / 3600000;
+      
+      // Safety threshold: filter out massive chronological gaps (e.g., > 24 hours) or negative times
+      if (hours > 0 && hours < 24) {
+        const avgWatts = (prev.inverterWatts + curr.inverterWatts) / 2;
+        sumKWh += (avgWatts * hours) / 1000;
+      }
+    }
+    return Number(sumKWh.toFixed(2));
+  }, [logs]);
+
+  // Current latest reading
   const latestLog = useMemo<LogEntry | null>(() => {
     if (logs.length === 0) return null;
     return logs[logs.length - 1];
@@ -709,14 +881,14 @@ export default function App() {
       {/* Top Professional Header */}
       <header className="sticky top-0 z-50 bg-[#111318] border-b border-slate-800/80 px-6 py-4">
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-
+          
           <div className="flex items-center gap-3">
             <div className="p-2.5 bg-[#1A1C20] border border-slate-800 text-yellow-500">
               <Sun size={20} className="animate-spin-slow" />
             </div>
             <div>
               <h1 className="text-sm font-bold tracking-widest text-white uppercase flex items-center gap-2">
-                Sunny Side Up <span className="text-[9px] bg-yellow-500/10 border border-yellow-500/20 px-2 py-0.5 text-yellow-500 tracking-widest font-bold">V2.2 LOCAL</span>
+                Sunny Side Up <span className="text-[9px] bg-yellow-500/10 border border-yellow-500/20 px-2 py-0.5 text-yellow-500 tracking-widest font-bold">V2.1 PRO</span>
               </h1>
               <p className="text-[9px] text-slate-500 uppercase tracking-widest font-bold mt-0.5">Photovoltaic Array & Grid Inverter Telemetry Index</p>
             </div>
@@ -727,8 +899,8 @@ export default function App() {
             <button
               onClick={() => setAutoRefresh(!autoRefresh)}
               className={`text-[10px] font-mono font-bold px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer border ${
-                autoRefresh
-                  ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/40"
+                autoRefresh 
+                  ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/40" 
                   : "bg-[#1A1C20] text-slate-300 border-slate-800 hover:bg-[#252830]"
               }`}
             >
@@ -741,161 +913,141 @@ export default function App() {
               className="text-[10px] font-mono font-bold text-slate-300 bg-[#1A1C20] hover:bg-slate-800 border border-slate-800 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer"
             >
               <Settings size={12} />
-              Array: {systemCapacityW}W
-            </button>
-            <button
-              onClick={() => setShowConfig(!showConfig)}
-              title="User-selected AC mains (V / Hz) — persisted in localStorage"
-              className="text-[10px] font-mono font-bold text-slate-300 bg-[#1A1C20] hover:bg-slate-800 border border-slate-800 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer"
-            >
-              <Zap size={12} className="text-yellow-500" />
-              Mains: {acNominalVolts}V · {acNominalHz}Hz
+              Array Limit: {systemCapacityW}W
             </button>
 
             <button
-              onClick={handleImportSeedLogs}
-              disabled={seeding}
-              className="text-[10px] font-mono font-bold text-slate-950 bg-yellow-500 hover:bg-yellow-400 border border-yellow-600 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer disabled:opacity-55"
+              onClick={() => setShowConnectionMethodsModal(true)}
+              className="text-[10px] font-mono font-bold text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/40 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer"
+              title="View all 10 supported hardware, network, and cloud connection methods"
             >
-              <Database size={12} className={seeding ? "animate-spin" : ""} />
-              {seeding ? "LOADING..." : "SEED"}
+              <Radio size={12} className="text-amber-400" />
+              CONNECTIONS
             </button>
-            <button
-              onClick={handleDownloadPDFReport}
-              disabled={logs.length === 0}
-              className="text-[10px] font-mono font-bold text-slate-950 bg-yellow-500 hover:bg-yellow-400 border border-yellow-600 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
-              title="Download PDF Telemetry Report"
-            >
-              <FileText size={12} />
-              REPORT
-            </button>
-            <button
-              onClick={handleExportJSON}
-              disabled={logs.length === 0}
-              className="text-[10px] font-mono font-bold text-slate-300 bg-[#1A1C20] hover:bg-slate-800 border border-slate-800 px-3 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
-              title="Export records to JSON file"
-            >
-              <Download size={12} />
-              EXPORT
-            </button>
-            <button
-              onClick={() => {
-                const count = logs.length;
-                if (count === 0) {
-                  handleClearLogs();
-                  return;
-                }
-                if (window.confirm(`Delete all ${count} logged readings? This cannot be undone. Live poll will pause.`)) {
-                  handleClearLogs();
-                }
-              }}
-              className="text-[10px] font-mono font-bold text-rose-400 hover:text-rose-300 bg-rose-950/10 hover:bg-rose-950/30 border border-rose-900/50 px-3 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer"
-              title="Purge all logged readings from storage"
-            >
-              <Trash2 size={12} />
-              CLEAR LOGS
-            </button>
-            <label className="text-[10px] font-mono font-bold text-slate-300 bg-[#1A1C20] hover:bg-slate-800 border border-slate-800 px-3 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer relative">
-              <Upload size={12} />
-              IMPORT
-              <input
-                type="file"
-                accept=".json"
-                onChange={handleImportJSON}
-                className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
-              />
-            </label>
 
-            {/* Storage mode badge — local | firebase */}
-            {storageMode === 'local' ? (
-              <div className="flex items-center gap-2 border-l border-slate-800/80 pl-2 ml-1">
-                <div className="flex items-center gap-1.5 bg-[#1A1C20] border border-emerald-500/40 px-2.5 py-1.5">
-                  <Server size={11} className="text-emerald-400" />
-                  <div className="flex flex-col text-left">
-                    <span className="text-[8px] font-bold text-white uppercase tracking-wider">
-                      LOCAL MODE
-                    </span>
-                    <span className="text-[7px] text-emerald-400 font-bold uppercase tracking-widest mt-[-2px]">
-                      ● SERVER SQLITE
-                    </span>
-                  </div>
-                </div>
-              </div>
+            <button
+              onClick={() => setShowInstallModal(true)}
+              className="text-[10px] font-mono font-bold text-yellow-300 bg-yellow-500/10 hover:bg-yellow-500/20 border border-yellow-500/50 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer shadow-sm shadow-yellow-500/10"
+              title="Install as a Standalone Desktop Application with Desktop Icon"
+            >
+              <Monitor size={12} className="text-yellow-400" />
+              INSTALL APP
+            </button>
+
+            {logs.length === 0 ? (
+              <button
+                onClick={handleImportSeedLogs}
+                disabled={seeding}
+                className="text-[10px] font-mono font-bold text-slate-950 bg-yellow-500 hover:bg-yellow-400 border border-yellow-600 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer disabled:opacity-55"
+              >
+                <Database size={12} className={seeding ? "animate-spin" : ""} />
+                {seeding ? "LOADING INDEX..." : "SEED TELEMETRY"}
+              </button>
             ) : (
-              <div className="flex items-center gap-2 border-l border-slate-800/80 pl-2 ml-1">
-                {authLoading ? (
-                  <div className="h-8 w-24 bg-[#1A1C20] border border-slate-800 animate-pulse flex items-center justify-center">
-                    <span className="text-[8px] text-slate-500 font-bold uppercase tracking-wider">SYNCING...</span>
-                  </div>
-                ) : currentUser ? (
-                  <div className="flex items-center gap-2">
-                    <div className="flex items-center gap-1.5 bg-[#1A1C20] border border-slate-800 px-2.5 py-1.5">
-                      {currentUser.photoURL ? (
-                        <img src={currentUser.photoURL} alt="User Avatar" className="w-4 h-4 rounded-full" referrerPolicy="no-referrer" />
-                      ) : (
-                        <div className="w-4 h-4 rounded-full bg-yellow-500 flex items-center justify-center text-[10px] font-bold text-slate-950 uppercase">
-                          {currentUser.displayName ? currentUser.displayName[0] : (currentUser.isAnonymous ? 'G' : 'U')}
-                        </div>
-                      )}
-                      <div className="hidden md:flex flex-col text-left">
-                        <span className="text-[8px] font-bold text-white uppercase tracking-wider max-w-[100px] truncate">
-                          {currentUser.displayName || (currentUser.isAnonymous ? 'Guest Analyst' : 'Cloud Analyst')}
-                        </span>
-                        <span className="text-[7px] text-emerald-400 font-bold uppercase tracking-widest mt-[-2px]">
-                          ● CLOUD SYNCED
-                        </span>
-                      </div>
-                    </div>
-                    <button
-                      onClick={() => signOut(auth)}
-                      className="text-[10px] font-mono font-bold text-slate-400 hover:text-white bg-[#1A1C20] hover:bg-slate-800 border border-slate-800 px-2.5 py-2 flex items-center gap-1 transition-all uppercase cursor-pointer"
-                      title="Sign Out of Cloud Session"
-                    >
-                      <LogOut size={11} />
-                      <span className="hidden sm:inline">DISCONNECT</span>
-                    </button>
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-1">
-                    <button
-                      onClick={() => {
-                        setAuthError(null);
-                        signInWithPopup(auth, googleProvider)
-                          .catch((err) => {
-                            console.log("Google Sign-In blocked/failed. Falling back to anonymous login.", err);
-                            signInAnonymously(auth).catch((anonErr) => {
-                              console.error("Anonymous Sign-In failed too:", anonErr);
-                              setAuthError(
-                                "Google Sign-In failed/blocked. Automatic Guest fallback also failed because the Anonymous Sign-In provider is disabled in your Firebase Console configuration."
-                              );
-                            });
-                          });
-                      }}
-                      className="text-[10px] font-mono font-bold text-slate-950 bg-emerald-500 hover:bg-emerald-400 border border-emerald-600 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer"
-                      title="Sync Telemetry index with secure Google Cloud account"
-                    >
-                      <LogIn size={12} />
-                      CLOUD SYNC
-                    </button>
-                    <button
-                      onClick={() => {
-                        setAuthError(null);
-                        signInAnonymously(auth).catch((err) => {
-                          console.error("Anonymous Sign-In failed:", err);
-                          setAuthError(
-                            "Guest/Anonymous login failed because the 'Anonymous' provider is disabled in your Firebase Authentication settings."
-                          );
-                        });
-                      }}
-                      className="text-[9px] font-mono font-bold text-slate-400 hover:text-white bg-[#1A1C20] hover:bg-slate-800 border border-slate-800 px-2 py-2 transition-all uppercase cursor-pointer"
-                      title="Log in anonymously as a Guest Analyst"
-                    >
-                      GUEST
-                    </button>
-                  </div>
-                )}
-              </div>
+              <>
+                <button
+                  onClick={handleDownloadPDFReport}
+                  className="text-[10px] font-mono font-bold text-slate-950 bg-yellow-500 hover:bg-yellow-400 border border-yellow-600 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer"
+                  title="Download PDF Telemetry Report"
+                >
+                  <FileText size={12} />
+                  DOWNLOAD REPORT
+                </button>
+                <button
+                  onClick={handleExportJSON}
+                  className="text-[10px] font-mono font-bold text-slate-300 bg-[#1A1C20] hover:bg-slate-800 border border-slate-800 px-3 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer"
+                  title="Export records to JSON file"
+                >
+                  <Download size={12} />
+                  EXPORT
+                </button>
+                <label className="text-[10px] font-mono font-bold text-slate-300 bg-[#1A1C20] hover:bg-slate-800 border border-slate-800 px-3 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer relative">
+                  <Upload size={12} />
+                  IMPORT
+                  <input
+                    type="file"
+                    accept=".json"
+                    onChange={handleImportJSON}
+                    className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
+                  />
+                </label>
+              </>
             )}
+
+            {/* Firebase Auth Controls */}
+            <div className="flex items-center gap-2 border-l border-slate-800/80 pl-2 ml-1">
+              {authLoading ? (
+                <div className="h-8 w-24 bg-[#1A1C20] border border-slate-800 animate-pulse flex items-center justify-center">
+                  <span className="text-[8px] text-slate-500 font-bold uppercase tracking-wider">SYNCING...</span>
+                </div>
+              ) : currentUser ? (
+                <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5 bg-[#1A1C20] border border-slate-800 px-2.5 py-1.5">
+                    {currentUser.photoURL ? (
+                      <img src={currentUser.photoURL} alt="User Avatar" className="w-4 h-4 rounded-full" referrerPolicy="no-referrer" />
+                    ) : (
+                      <div className="w-4 h-4 rounded-full bg-yellow-500 flex items-center justify-center text-[10px] font-bold text-slate-950 uppercase">
+                        {currentUser.displayName ? currentUser.displayName[0] : (currentUser.isAnonymous ? 'G' : 'U')}
+                      </div>
+                    )}
+                    <div className="hidden md:flex flex-col text-left">
+                      <span className="text-[8px] font-bold text-white uppercase tracking-wider max-w-[100px] truncate">
+                        {currentUser.displayName || (currentUser.isAnonymous ? 'Guest Analyst' : 'Cloud Analyst')}
+                      </span>
+                      <span className="text-[7px] text-emerald-400 font-bold uppercase tracking-widest mt-[-2px]">
+                        ● CLOUD SYNCED
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => signOut(auth)}
+                    className="text-[10px] font-mono font-bold text-slate-400 hover:text-white bg-[#1A1C20] hover:bg-slate-800 border border-slate-800 px-2.5 py-2 flex items-center gap-1 transition-all uppercase cursor-pointer"
+                    title="Sign Out of Cloud Session"
+                  >
+                    <LogOut size={11} />
+                    <span className="hidden sm:inline">DISCONNECT</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1">
+                  <button
+                    onClick={() => {
+                      setAuthError(null);
+                      signInWithPopup(auth, googleProvider)
+                        .catch((err) => {
+                          console.log("Google Sign-In blocked/failed. Falling back to anonymous login.", err);
+                          signInAnonymously(auth).catch((anonErr) => {
+                            console.error("Anonymous Sign-In failed too:", anonErr);
+                            setAuthError(
+                              "Google Sign-In failed/blocked. Automatic Guest fallback also failed because the Anonymous Sign-In provider is disabled in your Firebase Console configuration."
+                            );
+                          });
+                        });
+                    }}
+                    className="text-[10px] font-mono font-bold text-slate-950 bg-emerald-500 hover:bg-emerald-400 border border-emerald-600 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer"
+                    title="Sync Telemetry index with secure Google Cloud account"
+                  >
+                    <LogIn size={12} />
+                    CLOUD SYNC
+                  </button>
+                  <button
+                    onClick={() => {
+                      setAuthError(null);
+                      signInAnonymously(auth).catch((err) => {
+                        console.error("Anonymous Sign-In failed:", err);
+                        setAuthError(
+                          "Guest/Anonymous login failed because the 'Anonymous' provider is disabled in your Firebase Authentication settings."
+                        );
+                      });
+                    }}
+                    className="text-[9px] font-mono font-bold text-slate-400 hover:text-white bg-[#1A1C20] hover:bg-slate-800 border border-slate-800 px-2 py-2 transition-all uppercase cursor-pointer"
+                    title="Log in anonymously as a Guest Analyst"
+                  >
+                    GUEST
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </header>
@@ -907,10 +1059,21 @@ export default function App() {
             <div className="flex gap-2">
               <AlertTriangle size={16} className="shrink-0 mt-0.5 text-red-500" />
               <div>
-                <p className="font-bold uppercase tracking-wider text-[10px]">Storage Layer Notice</p>
+                <p className="font-bold uppercase tracking-wider text-[10px]">Database Authentication Constraint</p>
                 <p className="mt-1 leading-relaxed text-slate-300">
                   {authError}
                 </p>
+                <div className="mt-2 text-[9px] text-slate-500 leading-relaxed font-sans max-w-4xl space-y-1">
+                  <p><strong>Recommended Next Steps:</strong></p>
+                  <ul className="list-disc pl-4 space-y-0.5">
+                    <li>
+                      <strong>Enable Anonymous Sign-In:</strong> Go to your <a href={`https://console.firebase.google.com/project/${auth.app.options.projectId}/authentication/providers`} target="_blank" rel="noopener noreferrer" className="text-yellow-500 hover:underline font-bold">Firebase Console &rarr; Authentication &rarr; Sign-in method</a> and enable the <strong>Anonymous</strong> provider.
+                    </li>
+                    <li>
+                      <strong>Google Sign-In Popup Support:</strong> Browsers block third-party popups inside iframes. To use Google Account sync, click the <strong>Open in New Tab</strong> button at the top-right corner of the screen and try again.
+                    </li>
+                  </ul>
+                </div>
               </div>
             </div>
             <button
@@ -925,24 +1088,7 @@ export default function App() {
 
       {/* Main Container */}
       <main className="max-w-7xl mx-auto px-6 mt-8 space-y-8">
-
-        {/* Storage mode banner (only show once we know the mode) */}
-        {storageMode && (
-          <div className="bg-[#111318] border border-slate-800 p-3 flex items-center gap-3">
-            <span className={`text-[9px] font-bold uppercase tracking-widest px-2 py-0.5 border ${storageMode === 'local' ? 'text-emerald-400 bg-emerald-500/10 border-emerald-500/20' : 'text-yellow-500 bg-yellow-500/10 border-yellow-500/20'}`}>
-              storage: {storageMode}
-            </span>
-            <span className="text-[10px] text-slate-400">
-              {storageMode === 'local'
-                ? `Logs persisted to server-side SQLite (${dataLayer?.userId() || 'local'})`
-                : `Logs persisted to Firestore (${dataLayer?.userId() || 'cloud'})`}
-            </span>
-            <span className="text-[9px] text-slate-600 ml-auto">
-              set STORAGE_MODE in server .env to switch
-            </span>
-          </div>
-        )}
-
+        
         {/* Topology Mode Banner */}
         <div className="bg-[#111318] border border-slate-800 p-5 flex flex-col md:flex-row md:items-center justify-between gap-5">
           <div className="space-y-1">
@@ -955,8 +1101,8 @@ export default function App() {
               </span>
             </div>
             <p className="text-[11px] text-slate-400 font-sans leading-normal">
-              {systemMode === 'grid-tied'
-                ? 'Solar power feeds directly into the household grid. Excess generation is exported back to the utility network. Phase-locked to utility line voltage.'
+              {systemMode === 'grid-tied' 
+                ? 'Solar power feeds directly into the household grid. Excess generation is exported back to the utility network. Phase-locked to utility line voltage.' 
                 : systemMode === 'hybrid'
                 ? 'Intelligent load matching with solar battery storage. Offsets household draw, charges batteries, and utilizes utility backup power dynamically.'
                 : 'Completely isolated off-grid microgrid. Operates independently of utility operators. Matches local AC loads purely from solar generation and battery bank.'}
@@ -989,90 +1135,43 @@ export default function App() {
 
         {/* Capacity configuration block */}
         {showConfig && (
-          <div className="p-5 bg-[#111318] border border-slate-800 flex flex-col gap-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-              <div className="flex items-start gap-3">
-                <div className="p-2 bg-[#1A1C20] border border-slate-800 text-slate-400 mt-1">
-                  <ShieldCheck size={14} />
-                </div>
-                <div>
-                  <h3 className="text-xs font-bold text-white uppercase tracking-wider">HARDWARE MATRIX RATING</h3>
-                  <p className="text-[10px] text-slate-500 uppercase mt-0.5">PV array peak and AC mains nominal — both persisted in localStorage</p>
-                </div>
+          <div className="p-5 bg-[#111318] border border-slate-800 flex flex-col sm:flex-row items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2 bg-[#1A1C20] border border-slate-800 text-slate-400 mt-1">
+                <ShieldCheck size={14} />
+              </div>
+              <div>
+                <h3 className="text-xs font-bold text-white uppercase tracking-wider">HARDWARE MATRIX RATING</h3>
+                <p className="text-[10px] text-slate-500 uppercase mt-0.5">Configure PV panel rating limits for efficiency index scaling</p>
+              </div>
+            </div>
+            <div className="flex items-center gap-3 w-full sm:w-auto">
+              <label className="text-[10px] font-bold text-slate-400 uppercase whitespace-nowrap">Capacity Limit:</label>
+              <div className="relative w-36">
+                <input
+                  type="number"
+                  value={systemCapacityW}
+                  onChange={(e) => updateSystemCapacity(Math.max(100, parseInt(e.target.value) || 0))}
+                  className="w-full text-xs font-mono font-bold bg-[#1A1C20] text-white border border-slate-800 pl-3 pr-10 py-2 focus:outline-none focus:border-yellow-500"
+                />
+                <span className="absolute right-3 top-2.5 text-[9px] font-bold text-slate-500">W</span>
               </div>
               <button
                 onClick={() => setShowConfig(false)}
-                className="text-[10px] font-bold bg-yellow-500 hover:bg-yellow-400 text-slate-950 px-4 py-2 transition-all uppercase self-start sm:self-auto"
+                className="text-[10px] font-bold bg-yellow-500 hover:bg-yellow-400 text-slate-950 px-4 py-2 transition-all uppercase"
               >
-                CLOSE
+                COMMIT
               </button>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="flex items-center gap-3 p-4 bg-[#1A1C20] border border-slate-800">
-                <div className="flex-1">
-                  <label className="text-[10px] font-bold text-slate-400 uppercase block">PV Array Capacity Limit</label>
-                  <p className="text-[9px] text-slate-500 uppercase mt-1 leading-relaxed">Peak DC watts the panel can produce at STC</p>
-                </div>
-                <div className="relative w-28">
-                  <input
-                    type="number"
-                    min="100"
-                    step="100"
-                    value={systemCapacityW}
-                    onChange={(e) => updateSystemCapacity(Math.max(100, parseInt(e.target.value) || 0))}
-                    className="w-full text-xs font-mono font-bold bg-[#111318] text-white border border-slate-800 pl-3 pr-10 py-2 focus:outline-none focus:border-yellow-500"
-                  />
-                  <span className="absolute right-3 top-2.5 text-[9px] font-bold text-slate-500">W</span>
-                </div>
-              </div>
-              <div className="flex items-center gap-3 p-4 bg-[#1A1C20] border border-slate-800">
-                <div className="flex-1">
-                  <label className="text-[10px] font-bold text-slate-400 uppercase block">AC Mains Nominal Voltage</label>
-                  <p className="text-[9px] text-slate-500 uppercase mt-1 leading-relaxed">110 / 120 / 220 / 230 / 240 — defaults the inverter form</p>
-                </div>
-                <select
-                  value={acNominalVolts}
-                  onChange={(e) => updateAcNominalVolts(parseInt(e.target.value, 10))}
-                  className="text-xs font-mono font-bold bg-[#111318] text-white border border-slate-800 pl-3 pr-8 py-2 focus:outline-none focus:border-yellow-500"
-                >
-                  <option value={110}>110 V</option>
-                  <option value={120}>120 V</option>
-                  <option value={220}>220 V</option>
-                  <option value={230}>230 V</option>
-                  <option value={240}>240 V</option>
-                </select>
-              </div>
-              <div className="flex items-center gap-3 p-4 bg-[#1A1C20] border border-slate-800 sm:col-span-2">
-                <div className="flex-1">
-                  <label className="text-[10px] font-bold text-slate-400 uppercase block">AC Mains Nominal Frequency</label>
-                  <p className="text-[9px] text-slate-500 uppercase mt-1 leading-relaxed">50 Hz (EU/Asia/JP-east) or 60 Hz (US/JP-west/Americas) — defaults the grid-freq field</p>
-                </div>
-                <div className="flex gap-1 bg-[#111318] border border-slate-800 p-0.5">
-                  {[50, 60].map((hz) => (
-                    <button
-                      key={hz}
-                      type="button"
-                      onClick={() => updateAcNominalHz(hz)}
-                      className={`text-xs font-mono font-bold px-3 py-1.5 transition-all uppercase cursor-pointer ${
-                        acNominalHz === hz
-                          ? 'bg-yellow-500 text-slate-950'
-                          : 'text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      {hz} Hz
-                    </button>
-                  ))}
-                </div>
-              </div>
             </div>
           </div>
         )}
 
         {/* Dashboard Grid - Gauges and Summaries */}
         <div className={`grid grid-cols-1 ${systemMode === 'grid-tied' ? 'md:grid-cols-3' : 'sm:grid-cols-2 lg:grid-cols-4'} gap-6`}>
+          {/* Gauge 1: Solar input */}
           <MetricCard
             title="Solar panel production (DC)"
-            value={latestLog ? Math.max(0, latestLog.solarWatts).toLocaleString() : "0"}
+            value={latestLog ? latestLog.solarWatts.toLocaleString() : "0"}
             unit="W"
             icon={Sun}
             iconColor="text-yellow-500"
@@ -1089,16 +1188,15 @@ export default function App() {
             </div>
           </MetricCard>
 
+          {/* Gauge 2: Inverter Output */}
           <MetricCard
             title={systemMode === 'grid-tied' ? "Inverter Grid Output (AC)" : "Inverter Load Output (AC)"}
-            value={latestLog ? Math.max(0, latestLog.inverterWatts).toLocaleString() : "0"}
+            value={latestLog ? latestLog.inverterWatts.toLocaleString() : "0"}
             unit="W"
             icon={Zap}
-            iconColor={latestLog && latestLog.inverterWatts < 0 ? "text-rose-400" : "text-emerald-400"}
-            iconBg={latestLog && latestLog.inverterWatts < 0 ? "bg-rose-500/10" : "bg-emerald-500/10"}
-            description={latestLog
-              ? `V: ${latestLog.inverterVolts.toFixed(1)}V  ·  A: ${Math.abs(latestLog.inverterAmps).toFixed(2)}A${latestLog.inverterWatts < 0 ? '  ·  EXPORTING' : ''}`
-              : "NO READINGS REGISTERED"}
+            iconColor="text-emerald-400"
+            iconBg="bg-emerald-500/10"
+            description={latestLog ? `V: ${latestLog.inverterVolts.toFixed(1)}V  ·  A: ${latestLog.inverterAmps.toFixed(2)}A` : "NO READINGS REGISTERED"}
           >
             <div className="flex justify-between items-center text-[10px] text-slate-500">
               <span className="uppercase">PEAK AC LOAD:</span>
@@ -1106,23 +1204,18 @@ export default function App() {
             </div>
             <div className="flex justify-between items-center text-[10px] text-slate-500 mt-1.5">
               <span className="uppercase">AVERAGE AC LOAD:</span>
-              <span className="font-bold text-slate-200">{Math.max(0, stats.avgInverterWatts).toLocaleString()} W</span>
+              <span className="font-bold text-slate-200">{stats.avgInverterWatts.toLocaleString()} W</span>
             </div>
-            {latestLog && latestLog.inverterWatts < 0 && (
-              <div className="flex justify-between items-center text-[10px] text-rose-400 mt-1.5">
-                <span className="uppercase">⚡ GRID EXPORT:</span>
-                <span className="font-bold">{Math.abs(latestLog.inverterWatts).toLocaleString()} W</span>
-              </div>
-            )}
           </MetricCard>
 
+          {/* Gauge 3: Efficiency Circular Gauge */}
           <EfficiencyGauge
             title="Inverter Conversion Efficiency"
-            value={latestLog ? calcEff({ solarWatts: latestLog.solarWatts, inverterWatts: latestLog.inverterWatts }) : stats.avgEfficiency}
-            lossW={latestLog ? calcLoss({ solarWatts: latestLog.solarWatts, inverterWatts: latestLog.inverterWatts }) : (logs.length > 0 ? Math.round(stats.totalLossWatts / logs.length) : 0)}
-            batteryAssisted={latestLog ? isBatteryAssisted({ solarWatts: latestLog.solarWatts, inverterWatts: latestLog.inverterWatts }) : false}
+            value={latestLog ? latestLog.efficiency : stats.avgEfficiency}
+            lossW={latestLog ? latestLog.lossWatts : (logs.length > 0 ? Math.round(stats.totalLossWatts / logs.length) : 0)}
           />
 
+          {/* Gauge 4: Battery Storage (Conditional for Hybrid/Off-Grid) */}
           {systemMode !== 'grid-tied' && (
             <MetricCard
               title="Battery Storage (LFP Bank)"
@@ -1132,13 +1225,13 @@ export default function App() {
               iconColor="text-yellow-500"
               iconBg="bg-yellow-500/10"
               description={
-                latestLog
+                latestLog 
                   ? `BANK STATUS: ${latestLog.solarWatts > (latestLog.inverterWatts + 150) ? 'CHARGING' : latestLog.solarWatts < latestLog.inverterWatts ? 'DRAINING' : 'STANDBY'}`
                   : 'INTEGRATED 51.2V 100AH LiFePO4'
               }
             >
               <div className="w-full bg-slate-900 h-2 border border-slate-800 p-0.5 mt-2">
-                <div
+                <div 
                   className="bg-yellow-500 h-full transition-all duration-500"
                   style={{ width: `${latestLog?.batterySoC !== undefined ? latestLog.batterySoC : 72}%` }}
                 />
@@ -1169,6 +1262,7 @@ export default function App() {
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            {/* Financial Savings Card */}
             <div className="bg-[#0A0B0D] border border-slate-800 p-5 flex flex-col justify-between h-full relative overflow-hidden">
               <div className="space-y-4">
                 <div className="flex justify-between items-center">
@@ -1177,7 +1271,7 @@ export default function App() {
                     <DollarSign size={13} />
                   </div>
                 </div>
-
+                
                 <div className="border-l-2 border-emerald-500 pl-4 py-1">
                   <p className="text-4xl sm:text-5xl font-mono font-light text-white tracking-tighter">
                     <span className="text-slate-500 text-2xl sm:text-3xl font-sans mr-0.5">$</span>
@@ -1211,6 +1305,7 @@ export default function App() {
               </div>
             </div>
 
+            {/* Carbon Offset Card */}
             <div className="bg-[#0A0B0D] border border-slate-800 p-5 flex flex-col justify-between h-full relative overflow-hidden">
               <div className="space-y-4">
                 <div className="flex justify-between items-center">
@@ -1219,7 +1314,7 @@ export default function App() {
                     <Leaf size={13} />
                   </div>
                 </div>
-
+                
                 <div className="border-l-2 border-yellow-500 pl-4 py-1">
                   <p className="text-4xl sm:text-5xl font-mono font-light text-white tracking-tighter">
                     {(totalKWh * 0.39).toLocaleString(undefined, { maximumFractionDigits: 2 })}
@@ -1273,9 +1368,10 @@ export default function App() {
 
         {/* Dynamic Section Layout */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-
+          
+          {/* Left Column: Log Form */}
           <div className="lg:col-span-4 h-fit">
-            <InverterForm systemMode={systemMode} onAddLog={handleAddLog} defaultAcVolts={acNominalVolts} defaultAcHz={acNominalHz} />
+            <InverterForm systemMode={systemMode} onAddLog={handleAddLog} />
             <div className="mt-6 p-4 bg-[#111318] border border-slate-800 flex items-start gap-2.5">
               <Info size={14} className="text-slate-500 mt-0.5 shrink-0" />
               <div>
@@ -1287,6 +1383,7 @@ export default function App() {
             </div>
           </div>
 
+          {/* Right Column: Charts and AI diagnostic */}
           <div className="lg:col-span-8 space-y-8">
             <AnalyticsCharts logs={logs} />
             <AIAnalyst logs={logs} systemCapacityW={systemCapacityW} />
@@ -1295,20 +1392,32 @@ export default function App() {
         </div>
 
         {/* ESP32 Hardware Specs and Firmware Console Section */}
-        <div className="w-full">
+        <div id="hardware-section" className="w-full scroll-mt-24">
           <HardwareIntegration />
         </div>
 
         {/* Logs Registry Table - Full Width */}
         <div className="w-full">
-          <LogTable
-            logs={logs}
-            onDeleteLog={handleDeleteLog}
-            onClearLogs={handleClearLogs}
+          <LogTable 
+            logs={logs} 
+            onDeleteLog={handleDeleteLog} 
+            onClearLogs={handleClearLogs} 
           />
         </div>
 
       </main>
+
+      {/* Desktop App Installation Modal */}
+      <DesktopInstallModal 
+        isOpen={showInstallModal} 
+        onClose={() => setShowInstallModal(false)} 
+      />
+
+      {/* Supported Connection Methods Explorer Modal */}
+      <ConnectionMethodsModal 
+        isOpen={showConnectionMethodsModal} 
+        onClose={() => setShowConnectionMethodsModal(false)} 
+      />
     </div>
   );
 }

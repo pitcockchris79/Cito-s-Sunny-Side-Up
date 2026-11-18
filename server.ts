@@ -3,92 +3,13 @@ import path from "path";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
-import { createStorage, type LogEntry } from "./server/storage.js";
-import {
-  buildSource,
-  InverterPoller,
-  pollerConfigFromEnv,
-} from "./server/poller.js";
-import { efficiency as calcEff, lossWatts as calcLoss } from "./src/lib/metrics.js";
 
 dotenv.config();
 
 const app = express();
+const PORT = 3000;
 
-// --- Server config (env-driven, secure-by-default) ---
-const PORT = parseInt(process.env.PORT || '3100', 10);
-const API_TOKEN = process.env.API_TOKEN || '';
-const STORAGE_MODE = (process.env.STORAGE_MODE || 'firebase').toLowerCase();
-// If API_TOKEN is unset, default-bind to loopback so the unauthenticated server
-// is at least reachable only from this machine. Setting API_TOKEN implies the
-// operator chose LAN exposure with token-based auth, so HOST defaults to 0.0.0.0.
-const HOST = process.env.HOST || (API_TOKEN ? '0.0.0.0' : '127.0.0.1');
-
-if (API_TOKEN) {
-  console.log(`[auth] API_TOKEN set; /api/* (except /api/health + /api/bootstrap) requires Bearer token`);
-} else {
-  console.warn(`[auth] API_TOKEN UNSET; binding to ${HOST} and accepting unauthenticated /api/*. Set API_TOKEN in .env before any LAN/Tailnet exposure.`);
-}
-console.log(`[config] PORT=${PORT} HOST=${HOST} STORAGE_MODE=${STORAGE_MODE}`);
-
-app.use(express.json({ limit: '1mb' }));
-
-// --- CORS ---
-// The Tauri webview loads the dashboard from `tauri://` or `asset://` and
-// fetches /api/* from this server, which is a different origin. We allow
-// the Tauri custom-protocol origins plus any localhost/loopback (for browser
-// dev on the same host) plus Tailscale addresses (for the phone / remote
-// dashboard). This is intentionally permissive on the host check because the
-// server is designed to run on a private tailnet — gate exposure with
-// `API_TOKEN` + `HOST` (not CORS) when you actually want public internet.
-app.use((req, res, next) => {
-  const origin = req.headers.origin as string | undefined;
-  if (origin) {
-    res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Vary', 'Origin');
-    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-    res.setHeader('Access-Control-Allow-Credentials', 'true');
-    res.setHeader('Access-Control-Max-Age', '86400');
-  }
-  if (req.method === 'OPTIONS') return res.sendStatus(204);
-  next();
-});
-
-// --- Public discovery endpoints (no auth) ---
-app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, mode: STORAGE_MODE, ts: new Date().toISOString() });
-});
-app.get('/api/bootstrap', (_req, res) => {
-  res.json({
-    mode: STORAGE_MODE,
-    apiBase: '',
-    requiresToken: !!API_TOKEN,
-    version: '0.2.0',
-  });
-});
-
-// --- Bearer-token middleware (opt-in, scoped to /api/*) ---
-const requireAuth = (req: any, res: any, next: any) => {
-  if (!API_TOKEN) return next();
-  const auth = req.get('Authorization') || '';
-  const m = auth.match(/^Bearer\s+(.+)$/);
-  if (!m || m[1] !== API_TOKEN) {
-    return res.status(401).json({ error: 'invalid or missing bearer token' });
-  }
-  next();
-};
-
-// Public poller status (operator-visibility, no secrets).
-app.get('/api/poller/status', (_req, res) => {
-  if (!inverterPoller) return res.json({ enabled: false, running: false });
-  res.json({ enabled: true, ...inverterPoller.status() });
-});
-
-// Scope auth to /api/* only — the SPA HTML and static assets must stay
-// reachable so the frontend can boot, fetch /api/bootstrap, then send
-// Bearer headers on subsequent /api/* calls.
-app.use('/api', requireAuth);
+app.use(express.json());
 
 // Initialize Gemini SDK with telemetry header
 const ai = process.env.GEMINI_API_KEY 
@@ -156,7 +77,7 @@ const generateSeedData = () => {
       const efficiency = Number((baseEff - tempFactor - (Math.random() * 0.8)).toFixed(1));
 
       const inverterWatts = Math.round(solarWatts * (efficiency / 100));
-
+      
       // Inverter AC output usually regulated to standard utility volts (e.g., 240V split-phase AC)
       const inverterVolts = Math.round(240 + (Math.sin(hour / 4) * 3) + (Math.random() * 1.5));
       const inverterAmps = Math.max(0.1, Math.round((inverterWatts / inverterVolts) * 100) / 100);
@@ -175,10 +96,8 @@ const generateSeedData = () => {
         inverterVolts,
         inverterAmps,
         inverterWatts,
-        // Derived fields use the same pure functions as the frontend so
-        // server-seeded and manually-entered logs are bit-for-bit consistent.
-        efficiency: calcEff({ solarWatts, inverterWatts }),
-        lossWatts: calcLoss({ solarWatts, inverterWatts }),
+        efficiency,
+        lossWatts: solarWatts - inverterWatts,
         panelTemp,
         gridFreq,
         weather: weatherType,
@@ -207,105 +126,6 @@ app.get("/api/seed-logs", (req, res) => {
   } catch (err: any) {
     res.status(500).json({ error: err.message || "Failed to generate seed logs." });
   }
-});
-
-// --- Storage-backed logs (only registered in STORAGE_MODE=local) ---
-const storage = createStorage({ mode: STORAGE_MODE, sqlitePath: process.env.SQLITE_PATH });
-if (STORAGE_MODE === 'local') {
-  const dbFile = process.env.SQLITE_PATH || path.join(process.cwd(), 'data', 'sunny.db');
-  console.log(`[storage] SQLite at ${dbFile}`);
-
-  app.get('/api/logs', (req, res) => {
-    try {
-      // ?limit=N trims the response to the newest N rows. Real-time pollers
-      // hit this with limit=1 every couple seconds — keeps the wire tiny
-      // even after months of accumulated telemetry.
-      const rawLimit = req.query.limit;
-      const limit = rawLimit != null ? Math.max(0, parseInt(String(rawLimit), 10) || 0) : undefined;
-      const logs = storage.listLogs(limit && limit > 0 ? limit : undefined);
-      res.json({ logs, mode: 'local' });
-    } catch (e: any) {
-      res.status(500).json({ error: e?.message || 'failed to list logs' });
-    }
-  });
-
-  // Lightweight "give me the latest" alias for pollers.
-  app.get('/api/logs/latest', (_req, res) => {
-    try {
-      const [latest] = storage.listLogs(1);
-      if (!latest) return res.status(404).json({ error: 'no logs yet' });
-      res.json({ log: latest });
-    } catch (e: any) {
-      res.status(500).json({ error: e?.message || 'failed to fetch latest log' });
-    }
-  });
-
-  app.post('/api/logs', (req, res) => {
-    try {
-      const body = req.body;
-      if (!body || !Array.isArray(body.logs)) {
-        return res.status(400).json({ error: 'expected { logs: LogEntry[] }' });
-      }
-      storage.upsertLogs(body.logs as LogEntry[]);
-      res.json({ ok: true, count: body.logs.length });
-    } catch (e: any) {
-      res.status(500).json({ error: e?.message || 'failed to upsert logs' });
-    }
-  });
-
-  app.delete('/api/logs/:id', (req, res) => {
-    try {
-      storage.deleteLog(req.params.id);
-      res.json({ ok: true });
-    } catch (e: any) {
-      res.status(500).json({ error: e?.message || 'failed to delete log' });
-    }
-  });
-
-  app.delete('/api/logs', (_req, res) => {
-    try {
-      storage.deleteAllLogs();
-      res.json({ ok: true });
-    } catch (e: any) {
-      res.status(500).json({ error: e?.message || 'failed to clear logs' });
-    }
-  });
-} else {
-  // In firebase mode the frontend talks to Firestore directly. These endpoints
-  // return 501 with a clear message instead of pretending they exist.
-  const notImpl = (_req: any, res: any) => res.status(501).json({
-    error: 'STORAGE_MODE=firebase; logs are managed by Firestore on the client. Set STORAGE_MODE=local to use server-side SQLite.',
-  });
-  app.get('/api/logs', notImpl);
-  app.post('/api/logs', notImpl);
-  app.delete('/api/logs', notImpl);
-  app.delete('/api/logs/:id', notImpl);
-}
-
-// --- Inverter poller (only when STORAGE_MODE=local + POLLER_ENABLED=true) ---
-const POLLER_CONFIG = pollerConfigFromEnv();
-let inverterPoller: InverterPoller | null = null;
-
-if (POLLER_CONFIG.enabled) {
-  if (STORAGE_MODE !== 'local') {
-    console.warn('[poller] POLLER_ENABLED=true ignored: requires STORAGE_MODE=local (no server-side storage adapter in firebase mode).');
-  } else {
-    try {
-      const source = buildSource(POLLER_CONFIG);
-      inverterPoller = new InverterPoller(source, storage as any, POLLER_CONFIG.intervalMs);
-      inverterPoller.start();
-      console.log(`[poller] started: source=${source.name} interval=${POLLER_CONFIG.intervalMs}ms`);
-      if (source.name === 'http') console.log(`[poller] http target: ${POLLER_CONFIG.url}`);
-    } catch (e: any) {
-      console.error('[poller] failed to start:', e?.message);
-    }
-  }
-}
-
-app.post('/api/poller/tick', async (_req, res) => {
-  if (!inverterPoller) return res.status(503).json({ error: 'poller not running' });
-  const result = await inverterPoller.tickOnce();
-  res.json(result);
 });
 
 // AI analysis endpoint using Gemini
@@ -446,20 +266,9 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, HOST, () => {
-    console.log(`Solar Logger Server running on http://${HOST}:${PORT}/  (storage=${STORAGE_MODE})`);
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`Solar Logger Server running on port ${PORT}`);
   });
-
-  // Graceful shutdown: stop the poller if it's running.
-  const shutdown = () => {
-    if (inverterPoller) {
-      inverterPoller.stop();
-      console.log('[poller] stopped');
-    }
-    process.exit(0);
-  };
-  process.on('SIGTERM', shutdown);
-  process.on('SIGINT', shutdown);
 }
 
 startServer();

@@ -32,15 +32,9 @@ export interface InverterStats {
   avgInverterWatts: number;
   avgEfficiency: number;
   peakSolarWatts: number;
-  /** Highest *forward* AC load seen (inverterWatts > 0). */
   peakInverterWatts: number;
-  /** Most-negative AC flow seen (regen / grid export). Zero when none. */
-  peakReverseInverterWatts: number;
   peakSolarAmps: number;
-  /** Highest forward AC current seen (inverterAmps > 0). */
   peakInverterAmps: number;
-  /** Most-negative AC current seen. Zero when none. */
-  peakReverseInverterAmps: number;
   totalLossWatts: number;
 }
 

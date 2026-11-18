@@ -1,28 +1,24 @@
 import React, { useState, useEffect } from 'react';
 import { LogEntry } from '../types';
-import { efficiency as calcEff, lossWatts as calcLoss, isBatteryAssisted } from '../lib/metrics';
 import { Zap, Sun, PlusCircle, RefreshCw, Thermometer, Info } from 'lucide-react';
 
 interface InverterFormProps {
   systemMode: 'grid-tied' | 'hybrid' | 'off-grid';
   onAddLog: (log: Omit<LogEntry, 'id' | 'timestamp'> & { timestamp?: string }) => void;
-  defaultAcVolts?: number;
-  defaultAcHz?: number;
 }
 
-export const InverterForm: React.FC<InverterFormProps> = ({ systemMode, onAddLog, defaultAcVolts = 240, defaultAcHz = 60 }) => {
+export const InverterForm: React.FC<InverterFormProps> = ({ systemMode, onAddLog }) => {
   // Solar Input DC
   const [solarVolts, setSolarVolts] = useState<string>('320');
   const [solarAmps, setSolarAmps] = useState<string>('8.2');
-
-  // Inverter Output AC — defaults follow the persisted AC nominal voltage
-  // so a user on 110/120/220 V doesn't have to edit it every refresh.
-  const [inverterVolts, setInverterVolts] = useState<string>(String(defaultAcVolts));
+  
+  // Inverter Output AC
+  const [inverterVolts, setInverterVolts] = useState<string>('240');
   const [inverterAmps, setInverterAmps] = useState<string>('10.5');
 
   // Additional Fields
   const [panelTemp, setPanelTemp] = useState<string>('32');
-  const [gridFreq, setGridFreq] = useState<string>(defaultAcHz.toFixed(1));
+  const [gridFreq, setGridFreq] = useState<string>('60.0');
   const [batterySoC, setBatterySoC] = useState<string>('80');
   const [weather, setWeather] = useState<LogEntry['weather']>('sunny');
   const [notes, setNotes] = useState<string>('');
@@ -34,9 +30,7 @@ export const InverterForm: React.FC<InverterFormProps> = ({ systemMode, onAddLog
   const [efficiency, setEfficiency] = useState<number>(0);
   const [lossWatts, setLossWatts] = useState<number>(0);
 
-  // Auto-recalculate metrics on change — uses the same clamped pure
-  // functions as the dashboard, so what you see in the form is what
-  // ends up on the gauge (and what gets stored on the log).
+  // Auto-recalculate metrics on change
   useEffect(() => {
     const sv = parseFloat(solarVolts) || 0;
     const sa = parseFloat(solarAmps) || 0;
@@ -45,8 +39,8 @@ export const InverterForm: React.FC<InverterFormProps> = ({ systemMode, onAddLog
 
     const sW = Math.round(sv * sa);
     const iW = Math.round(iv * ia);
-    const eff = calcEff({ solarWatts: sW, inverterWatts: iW });
-    const loss = calcLoss({ solarWatts: sW, inverterWatts: iW });
+    const eff = sW > 0 ? Number(((iW / sW) * 100).toFixed(1)) : 0;
+    const loss = sW - iW;
 
     setSolarWatts(sW);
     setInverterWatts(iW);
@@ -60,40 +54,40 @@ export const InverterForm: React.FC<InverterFormProps> = ({ systemMode, onAddLog
       case 'midday':
         setSolarVolts('335');
         setSolarAmps('9.6');
-        setInverterVolts(String(defaultAcVolts));
+        setInverterVolts('241');
         setInverterAmps('12.8');
         setPanelTemp('45');
-        setGridFreq((defaultAcHz - 0.02).toFixed(2));
+        setGridFreq('59.98');
         setWeather('sunny');
         setNotes('Peak solar performance, clean panels.');
         break;
       case 'cloudy':
         setSolarVolts('310');
         setSolarAmps('2.8');
-        setInverterVolts(String(Math.max(110, defaultAcVolts - 1)));
+        setInverterVolts('239');
         setInverterAmps('3.4');
         setPanelTemp('22');
-        setGridFreq((defaultAcHz + 0.01).toFixed(2));
+        setGridFreq('60.01');
         setWeather('cloudy');
         setNotes('Passing altocumulus clouds.');
         break;
       case 'evening':
         setSolarVolts('120');
         setSolarAmps('0.5');
-        setInverterVolts(String(defaultAcVolts));
+        setInverterVolts('240');
         setInverterAmps('0.2');
         setPanelTemp('16');
-        setGridFreq(defaultAcHz.toFixed(2));
+        setGridFreq('60.00');
         setWeather('overcast');
         setNotes('Sunset decline, standby current.');
         break;
       case 'battery_discharge':
         setSolarVolts('315');
         setSolarAmps('4.2');
-        setInverterVolts(String(defaultAcVolts));
+        setInverterVolts('240');
         setInverterAmps('9.8');
         setPanelTemp('28');
-        setGridFreq((defaultAcHz - 0.04).toFixed(2));
+        setGridFreq('59.96');
         setWeather('shaded');
         setNotes('Hybrid inverter drawing battery backup to meet grid load.');
         break;
@@ -276,19 +270,19 @@ export const InverterForm: React.FC<InverterFormProps> = ({ systemMode, onAddLog
         <div className="grid grid-cols-2 gap-3 p-3 bg-[#1A1C20] border border-slate-800 font-mono">
           <div>
             <span className="text-[8px] font-bold text-slate-500 block uppercase">Conversion Ratio</span>
-            <span className={`text-sm font-bold ${efficiency >= 100 ? 'text-blue-400' : efficiency > 90 ? 'text-emerald-400' : 'text-yellow-500'}`}>
+            <span className={`text-sm font-bold ${efficiency > 90 ? 'text-emerald-400' : 'text-yellow-500'}`}>
               {efficiency.toFixed(1)}%
             </span>
           </div>
           <div>
             <span className="text-[8px] font-bold text-slate-500 block uppercase">Thermal Loss</span>
             <span className="text-sm font-bold text-rose-400">
-              {lossWatts.toLocaleString()} W
+              {lossWatts > 0 ? `${lossWatts} W` : '0 W'}
             </span>
           </div>
-          {isBatteryAssisted({ solarWatts, inverterWatts }) && (
-            <div className="col-span-2 text-[9px] font-bold text-blue-300 bg-blue-950/40 border border-blue-900/60 px-2.5 py-1 flex items-center gap-1.5 mt-1">
-              <Info size={11} /> LFP BANK IS ASSISTING INVERTER (AC &gt; DC)
+          {lossWatts < 0 && (
+            <div className="col-span-2 text-[9px] font-bold text-emerald-400 bg-emerald-950/40 border border-emerald-900/60 px-2.5 py-1 flex items-center gap-1.5 mt-1">
+              <Info size={11} /> BATTERY CHARGE OR DISCHARGE DETECTED
             </div>
           )}
         </div>

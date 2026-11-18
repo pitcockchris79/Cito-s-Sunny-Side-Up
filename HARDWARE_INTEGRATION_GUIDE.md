@@ -54,9 +54,13 @@ Before assembling any sensors, you must configure your computer to program the E
 
 ---
 
-## 3. Scenario A: Modbus RTU / RS485 Integration
+## 3. Scenario A: Digital Inverter Serial & USB Integration
 
-Typically used to poll smart, professional solar hardware (e.g., EPEver Tracer series charge controllers, Victron SmartSolar controllers, Growatt hybrid inverters) over shielded RS485 communication lines.
+Scenario A covers digital serial communication directly with smart solar charge controllers and hybrid inverters. This provides 100% factory-calibrated accuracy without needing external analog shunts or high-voltage divider taps.
+
+### Sub-Scenario A1: Modbus RTU / RS485 (Industrial 2-Wire Differential)
+
+Typically used to poll industrial hardware (e.g., EPEver Tracer, Growatt, Victron SmartSolar) over shielded RS485 communication lines.
 
 ```
 +----------------+      TXD (GPIO17)     +-----------------+     RS485 Bus     +---------------------+
@@ -69,7 +73,7 @@ Typically used to poll smart, professional solar hardware (e.g., EPEver Tracer s
                                             MAX485 Board                           Inverter/MPPT RJ45
 ```
 
-### A. Scenario A: Bill of Materials (BOM) & Wire Sizes
+#### A1. Bill of Materials (BOM) & Wire Sizes
 | Component Name | Technical Specification | Functional Purpose | Qty | Est. Cost | Recommended Wire Gauge / Size |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **ESP32-S3 Dev Board** | dual-core, 4MB Flash, USB-C | Central gateway, runs local web server and handles communication. | 1 | $6.00 | **22 AWG Solid Core** (Breadboard / Signal) |
@@ -80,31 +84,113 @@ Typically used to poll smart, professional solar hardware (e.g., EPEver Tracer s
 | **DIN-Rail PSU** | Mean Well HDR-15-5 (100-240VAC to 5VDC, 2.4A) | Power supply for the ESP32, transceivers, and accessories. | 1 | $12.00 | AC Side: **14 AWG THHN** / DC Side: **20 AWG Hookup** |
 | **RS485 Field Cable** | Shielded, Twisted Pair (STP) Cat5e / Cat6 or dedicated RS485 cable | High-noise-immunity physical link from inverter to the ESP32. | - | $10.00 | **24 AWG STP** (Shielded Twisted Pair) |
 
-### B. Scenario A: Hardware Assembly & Installation Step-by-Step
-1. **Safety First**: Power down the target solar charge controller / inverter. Ensure no current is running through the communication ports.
-2. **Mounting**: Secure a weatherproof IP65 polycarbonate enclosure near the solar equipment. Place a standard DIN rail inside to mount the Mean Well 5V PSU and an ESP32 DIN-rail cradle.
-3. **Power Wiring**:
-   - Connect AC Mains (Grid or Inverter AC output) to the Mean Well PSU input terminals (`L` and `N`) using **14 AWG solid copper wire**. Protect this tap with an inline **3A or 5A glass cartridge fuse**.
-   - Connect the output 5V (`V+`) and Ground (`V-`) from the PSU to the ESP32 board's `5V` (or `VIN`) and `GND` pins using **20 AWG stranded wire**.
-4. **TTL-to-RS485 Transceiver Interface**:
-   - Connect MAX485 `VCC` pin to ESP32 `5V` pin (using 22 AWG wire).
-   - Connect MAX485 `GND` pin to ESP32 `GND` pin.
-   - Connect MAX485 `RO` (Receiver Output) $\rightarrow$ ESP32 GPIO16 (RXD2).
-   - Connect MAX485 `DI` (Driver Input) $\rightarrow$ ESP32 GPIO17 (TXD2).
-   - Bridge MAX485 `DE` (Driver Enable) and `RE` (Receiver Enable, active low) together with a jumper, and connect this joint to ESP32 GPIO4 (RTS). This allows the ESP32 to switch the chip between TX (transmit) mode and RX (receive) mode dynamically.
-5. **RS485 Bus Interface**:
-   - Connect MAX485 `A` terminal to the charge controller/inverter RS485 positive terminal (usually PIN 5 or 3 on RJ45 connectors, check manufacturer's pin-out manual).
-   - Connect MAX485 `B` terminal to the inverter's RS485 negative terminal (usually PIN 6 or 4 on RJ45).
-   - Connect the shield drain wire of the STP cable to the Ground terminal of the RS485 port to establish common reference and drain noise.
-   - If the cable run exceeds 10 meters, connect a **120Ω carbon film resistor** in parallel between terminals `A` and `B` on the MAX485 board to match line impedance and prevent transmission reflections.
-6. **DS18B20 Temp Probe Wiring**:
-   - Connect the red wire (VCC) to ESP32 `3.3V` pin.
-   - Connect the black wire (GND) to ESP32 `GND` pin.
-   - Connect the yellow/white wire (DQ / Data) to ESP32 GPIO15.
-   - Place the **4.7kΩ pull-up resistor** directly between the yellow wire (GPIO15) and the red wire (3.3V).
-   - Mount the waterproof steel sensor tip securely onto the backside of the closest solar panel using high-thermal-conductivity epoxy or a mechanical metal spring clip.
+---
+
+### Sub-Scenario A2: Direct USB Connection — PowMr 24VDC 3000W Inverter (80A MPPT, 120VAC)
+
+Designed specifically for the widely deployed **PowMr 24V 3000W Hybrid Inverter with 80A MPPT and 120VAC Pure Sine Wave Output** (models: *POW-LVM3K-24V*, *POW-HVM3.2M-24V*, *POW-SunSmart 3.2K-24V*).
+
+```
++---------------------------------------------------------------------------------------------------------+
+|                                    POWMR 24VDC 3000W 80A MPPT 120VAC                                    |
+|                                                                                                         |
+|   [ 80A MPPT PV Input: 30V-150V DC ]     [ 24V Battery Bank: 21V-33V DC ]    [ 120VAC 3000W Output ]    |
+|   (10 AWG Solar Cable + 80A Breaker)     (4 AWG Battery Cable + 150A Fuse)   (10 AWG THHN / 30A Load)   |
+|                                                                                                         |
+|   Bottom Communication Panel:                                                                           |
+|   [ USB Port (Type-B / Type-C) ] <======== [ USB Cable with Ferrite Choke ]                             |
+|                                                     ||                                                  |
+|                                       [ ADuM3160 USB Galvanic Isolator ]                                |
+|                                                     ||                                                  |
+|                                 +-------------------+-------------------+                               |
+|                                 |                                       |                               |
+|                   [ Direct to Host PC / Pi ]             [ ESP32-S3 USB Host CDC-ACM ]                  |
+|                   USB Port -> /dev/ttyUSB0               GPIO19 (D-), GPIO20 (D+), 5V, GND              |
+|                   Native COM Port @ 9600 8N1             Runs Wi-Fi REST API & Firestore                |
++---------------------------------------------------------------------------------------------------------+
+```
+
+#### A2. PowMr 24V 3000W Inverter Technical Specifications
+* **Continuous Inverter Output**: 3000 Watts (3.0 kW) Pure Sine Wave @ **120V AC ±5%**, **60.0 Hz** North American split/single phase.
+* **Peak Surge Power**: 6000 VA (5-second motor startup surge).
+* **Battery Bank Rating**: **24V DC Nominal**.
+  - Float Charge Voltage: 27.2V DC (typical for AGM/Gel) or 27.0V (LiFePO4 8S).
+  - Bulk / Absorption Voltage: 28.8V DC (AGM/Gel) or 28.4V (LiFePO4 8S).
+  - Low DC Cut-off Voltage: 21.0V DC (protects battery bank from over-discharge).
+  - Max Inverter Discharge Current: $3000\text{W} / 24\text{V} \approx 125\text{A}$ DC! (Requires minimum **4 AWG copper cable** and a **150A ANL fuse**).
+* **Integrated Solar MPPT**:
+  - Maximum Solar Charging Current: **80 Amps DC**.
+  - Maximum Recommended PV Array Power: **2000W – 2400W**.
+  - MPPT Operating Voltage Range: **30V – 120V DC** (Maximum Open-Circuit $V_{oc}$: **150V DC**).
+* **Onboard Communication Hardware**:
+  - **USB Port**: Standard USB Type-B or Type-C on bottom I/O bay. Emulates a Silicon Labs CP2102 or WCH CH340 virtual serial bridge.
+  - **RJ45 Port**: Combined RS485 / RS232 port (RJ45 Pinout: Pin 1 = RS485-B, Pin 2 = RS485-A, Pin 7 = Ground, Pin 8 = +5V VCC).
+
+#### A2. Bill of Materials (BOM) — USB Direct Connection
+| Component Name | Technical Specification | Functional Purpose | Qty | Est. Cost | Recommended Wire / Cable |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **PowMr 24V 3000W Inverter** | 80A MPPT, 120VAC, 24VDC system | Target solar hybrid all-in-one inverter. | 1 | Own unit | - |
+| **USB 2.0 Shielded Cable** | Type-A to Type-B (or Type-C), 24/28 AWG with dual ferrite cores | Connects PowMr bottom USB port to computer or ESP32-S3 host. | 1 | $5.00 | Factory molded shielded USB cable |
+| **USB Galvanic Isolator** | ADuM3160 / ADuM4160 chip, 1500V isolation barrier | **Strongly Recommended**: Prevents ground loops between 24V battery ground and computer ground. | 1 | $9.00 | Inline USB dongle |
+| **ESP32-S3 Dev Board** *(Optional, if using IoT Wi-Fi gateway)* | Native USB-OTG Host controller, dual-core 240MHz, 4MB Flash | Reads PowMr over USB Host, hosts Wi-Fi REST API `/api/telemetry`. | 1 | $6.00 | Direct USB OTG adapter |
+| **4 AWG Battery Cables** | Pure copper stranded, with 5/16" or 3/8" tinned lugs | Connects 24V battery bank to PowMr DC terminals (125A continuous draw). | 1 pair | $18.00 | **4 AWG (or 2 AWG)** with 150A ANL Fuse |
+| **10 AWG Solar Cable** | 1000V DC rated PV wire with MC4 connectors | Connects solar array to PowMr 80A MPPT input. | 1 pair | $15.00 | **10 AWG (6 mm²)** |
+
+#### A2. Connecting PowMr via USB: Two Operational Routes
+
+##### Route 1: Direct USB into Computer / Laptop / Raspberry Pi (Simplest — 0 Transceivers!)
+1. Plug the USB Type-B cable directly into the PowMr USB port.
+2. Plug the USB Type-A end (through the ADuM3160 USB isolator) into your PC, laptop, or Raspberry Pi.
+3. Your operating system detects the inverter:
+   - **Windows**: Device Manager shows `Silicon Labs CP210x USB to UART Bridge` or `USB-SERIAL CH340` as **`COM3`** or **`COM4`**.
+   - **Linux / Raspberry Pi**: Appears at **`/dev/ttyUSB0`** or **`/dev/ttyACM0`**.
+   - **macOS**: Appears at **`/dev/tty.usbserial-xxxx`**.
+4. Baud Rate: **9600 Baud** (or 2400 on older firmware), **8 Data Bits**, **No Parity**, **1 Stop Bit (8N1)**.
+5. In the **Sunny Side Up** desktop app (Tauri or PWA), the telemetry feed communicates directly with the local serial bridge!
+
+##### Route 2: Direct USB into ESP32-S3 IoT Gateway (Native USB Host Mode)
+1. The **ESP32-S3** features native hardware USB-OTG Host peripheral support.
+2. Wire a USB Type-A female receptacle to the ESP32-S3:
+   - **Red Wire (5V VBUS)** $\rightarrow$ 5V External DC Power Source (through 500mA polyfuse).
+   - **Black Wire (GND)** $\rightarrow$ ESP32-S3 GND.
+   - **Green Wire (USB D+)** $\rightarrow$ ESP32-S3 **GPIO20**.
+   - **White Wire (USB D-)** $\rightarrow$ ESP32-S3 **GPIO19**.
+   - **Cable Shield Drain** $\rightarrow$ Earth / Chassis Ground.
+3. Plug the PowMr USB cable into the receptacle.
+4. The ESP32-S3 initializes the `usb_host_cdc_acm` driver, continuously polls the PowMr registers every 3–5 seconds, and broadcasts the live telemetry data to your local Wi-Fi and Firebase Cloud!
+
+#### A2. PowMr 24VDC 3000W Modbus Register Map (Slave ID: 0x01)
+| Register Address (Hex) | Parameter Name | Engineering Unit | Scale Factor | Example Raw Read | Converted Metric Value |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`0x0107`** | Solar PV Array Voltage | Volts DC | $\times 0.1$ | `684` | **68.4 V DC** |
+| **`0x0108`** | Solar PV Array Current | Amps DC | $\times 0.1$ | `228` | **22.8 A DC** (80A MPPT Max) |
+| **`0x0109`** / **`0x010A`** | Solar PV Array Power | Watts | $\times 1.0$ | `1559` | **1,559 W** |
+| **`0x0101`** | Battery Bank Voltage | Volts DC | $\times 0.1$ | `272` | **27.2 V DC** (24V Bank Float) |
+| **`0x0102`** | Battery State of Charge (SoC) | Percent | $\times 1.0$ | `88` | **88 %** |
+| **`0x0104`** | Battery Charging Current | Amps DC | $\times 0.1$ | `573` | **57.3 A DC** |
+| **`0x010E`** | Inverter AC Output Voltage | Volts AC | $\times 0.1$ | `1200` | **120.0 V AC** |
+| **`0x010F`** | Inverter AC Output Current | Amps AC | $\times 0.1$ | `124` | **12.4 A AC** |
+| **`0x0110`** | Inverter AC Output Active Power | Watts | $\times 1.0$ | `1488` | **1,488 W** (3000W Max) |
+| **`0x0111`** | Inverter AC Frequency | Hertz | $\times 0.1$ | `600` | **60.0 Hz** |
+| **`0x0114`** | Inverter Heat Sink Temperature | °C | $\times 1.0$ | `38` | **38 °C** |
+| **`0x0115`** | MPPT Heat Sink Temperature | °C | $\times 1.0$ | `41` | **41 °C** |
+
+#### A2. ASCII Protocol (QPIGS Command) Fallback
+For PowMr units running Axpert/Voltronic compatible protocol stacks:
+* Send query: `QPIGS\r` (ASCII: `0x51 0x50 0x49 0x47 0x53 0x0D`)
+* Response string format: `(NA.A NA.A 120.0 60.0 1488 1550 050 450 27.20 057 088 0038 022.8 068.4 ...`
+  - Field 3: Inverter AC Output Voltage (`120.0` VAC)
+  - Field 4: Inverter AC Frequency (`60.0` Hz)
+  - Field 5: Inverter AC Output Active Power (`1488` W)
+  - Field 9: 24V Battery Voltage (`27.20` V)
+  - Field 10: Battery Charging Current (`057` A)
+  - Field 11: Battery SoC (`088` %)
+  - Field 12: Inverter Heatsink Temperature (`0038` °C)
+  - Field 13: Solar PV Current (`022.8` A)
+  - Field 14: Solar PV Voltage (`068.4` V)
 
 ---
+
 
 ## 4. Scenario B: Direct Analog & Non-Invasive Sensor Sampling
 

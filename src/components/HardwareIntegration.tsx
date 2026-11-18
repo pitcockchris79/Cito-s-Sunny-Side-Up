@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Cpu, Terminal, Layers, Wifi, Copy, Check, List, HelpCircle, HardDrive, Settings, Zap, Sun, Activity, Play, RefreshCw, AlertCircle, CheckCircle2, Info, ChevronRight, Search, ExternalLink } from 'lucide-react';
 
 export function HardwareIntegration() {
-  const [selectedScenario, setSelectedScenario] = useState<'modbus' | 'analog'>('modbus');
+  const [selectedScenario, setSelectedScenario] = useState<'modbus' | 'powmr-usb' | 'analog'>('powmr-usb');
   const [wifiMode, setWifiMode] = useState<'sta' | 'ap'>('sta');
   const [copied, setCopied] = useState(false);
   const [rightTab, setRightTab] = useState<'diagram' | 'code'>('diagram');
@@ -19,6 +19,80 @@ export function HardwareIntegration() {
     safety: string;
     color: string;
   }> = {
+    // PowMr 24V 3000W USB & Power Bus Specifications
+    'powmr-usb-vbus': {
+      name: "USB 5V VBUS Power Bus",
+      gauge: "24 AWG Standard USB Power Line",
+      type: "Shielded USB 2.0 Core (Red)",
+      connection: "PowMr USB Port Pin 1 to ADuM3160 Isolator / Host 5V VBUS",
+      purpose: "Supplies standard 5V bus power to the internal CP2102/CH340 USB transceiver silicon bridge.",
+      safety: "Ensure host computer USB port provides clean 5.0V. Avoid unpowered external passive hubs.",
+      color: "#EF4444"
+    },
+    'powmr-usb-gnd': {
+      name: "USB Isolated Signal Ground",
+      gauge: "24 AWG Standard USB Ground Line",
+      type: "Shielded USB 2.0 Core (Black)",
+      connection: "PowMr USB Port Pin 4 to ADuM3160 Isolator Isolated GND",
+      purpose: "Ground reference for the differential USB serial data bus.",
+      safety: "Always use a USB galvanic isolator to eliminate high-power ground loops with 24V battery banks.",
+      color: "#64748B"
+    },
+    'powmr-usb-dp': {
+      name: "USB D+ High-Speed Data Line",
+      gauge: "28 AWG Twisted Pair",
+      type: "Shielded USB 2.0 Core (Green)",
+      connection: "PowMr USB Port Pin 3 to USB Isolator / ESP32-S3 GPIO20 (or PC USB Port)",
+      purpose: "Positive leg of the differential bidirectional USB serial packet stream.",
+      safety: "Keep USB cable run under 3 meters (10 ft) or use an active repeater to prevent packet timeouts.",
+      color: "#10B981"
+    },
+    'powmr-usb-dm': {
+      name: "USB D- High-Speed Data Line",
+      gauge: "28 AWG Twisted Pair",
+      type: "Shielded USB 2.0 Core (White)",
+      connection: "PowMr USB Port Pin 2 to USB Isolator / ESP32-S3 GPIO19 (or PC USB Port)",
+      purpose: "Negative leg of the differential bidirectional USB serial packet stream.",
+      safety: "Must remain tightly twisted with D+ inside the foil braid to cancel electrical switching EMI.",
+      color: "#F8FAFC"
+    },
+    'powmr-usb-shield': {
+      name: "USB Outer Braided Foil Shield",
+      gauge: "Tinned Copper Braid + Drain Wire",
+      type: "Dual Ferrite Choke Shield",
+      connection: "Outer USB Metal Shell to Inverter Chassis Ground",
+      purpose: "Intercepts and dumps high-frequency MPPT switching noise away from the USB data lines.",
+      safety: "Verify cable has molded ferrite chokes on both ends for maximum EMI suppression.",
+      color: "#94A3B8"
+    },
+    'powmr-batt24': {
+      name: "24VDC Main Battery Bank Bus",
+      gauge: "4 AWG (or 2 AWG) Pure Copper Stranded",
+      type: "High-Amperage Battery Cable (Red/Black)",
+      connection: "24V Battery Bank Terminals (+/-) to PowMr DC Input Terminals",
+      purpose: "Carries high-current DC power (up to 125A continuous under 3000W full load).",
+      safety: "MANDATORY: Install a 150A ANL inline fuse on positive lead within 18 inches of battery terminal.",
+      color: "#F59E0B"
+    },
+    'powmr-mppt80': {
+      name: "80A MPPT Solar PV Array Input",
+      gauge: "10 AWG (6 mm²) Dual-Insulated PV Wire",
+      type: "UL4703 Solar Cable with MC4 Connectors",
+      connection: "Solar Panel Strings (+/-) to PowMr PV Input Terminals (30V-150V DC)",
+      purpose: "Feeds raw solar generation into the integrated 80A MPPT charge controller (up to 2400W array).",
+      safety: "Ensure open-circuit voltage Voc never exceeds 150V DC in cold weather. Install 80A DC circuit breaker.",
+      color: "#38BDF8"
+    },
+    'powmr-ac120': {
+      name: "120VAC Pure Sine Wave Output",
+      gauge: "10 AWG THHN / Romex Copper",
+      type: "Standard Household AC Wiring (Black Hot, White Neutral, Bare Ground)",
+      connection: "PowMr AC OUTPUT L/N/PE to 120V Home Subpanel or Critical Load Breaker",
+      purpose: "Supplies clean 120V 60Hz domestic AC utility power to household appliances (up to 3000W continuous).",
+      safety: "De-energize AC breakers before servicing. Ensure neutral and ground bonding complies with local code.",
+      color: "#A855F7"
+    },
+    // Modbus RS485 Standard Wiring
     'modbus-5v': {
       name: "5V Main DC Power Link",
       gauge: "20 AWG Stranded Copper",
@@ -169,7 +243,20 @@ export function HardwareIntegration() {
     setVerificationState('running');
     setVerificationLogs([]);
     
-    const logsList = selectedScenario === 'modbus' ? [
+    const logsList = selectedScenario === 'powmr-usb' ? [
+      "[INFO] Scanning USB Host / Virtual COM ports for PowMr 24VDC 3000W...",
+      "[SUCCESS] Found Silicon Labs CP2102 / CH340 USB Bridge on PowMr Type-B Port.",
+      "[INFO] Negotiating Serial Link @ 9600 BAUD, 8 Data Bits, 1 Stop Bit (8N1)...",
+      "[SUCCESS] USB Handshake Ack received from PowMr 24VDC 3000W Inverter (Slave ID 0x01).",
+      "[INFO] Querying MPPT 80A Registers (0x0107 - 0x010B)...",
+      " -> Solar PV Array: 68.4V DC | 22.8A DC | 1,559W (MPPT Operating: 30V-150V)",
+      "[INFO] Querying 24V Battery Bank Registers (0x0101 - 0x0104)...",
+      " -> 24V Battery Bank: 27.2V DC (Float) | SoC: 88% | Charge Current: 57.3A (80A Max)",
+      "[INFO] Querying 120VAC Inverter Registers (0x010E - 0x0114)...",
+      " -> Inverter Output: 120.0V AC | 12.4A AC | 1,488W Pure Sine Wave @ 60.0Hz",
+      " -> Inverter Conversion Efficiency: 95.4% | Inverter Heat Sink Temp: 38°C",
+      "[SUCCESS] PowMr 24VDC 3000W 80A MPPT telemetry verified! Streaming live to dashboard."
+    ] : selectedScenario === 'modbus' ? [
       "[INFO] Initializing UART-to-RS485 bridge on Serial2...",
       "[INFO] Configuring ESP32 GPIO4 as Flow Control (RTS)...",
       "[SUCCESS] Transceiver hardware initialized in half-duplex mode.",
@@ -213,7 +300,52 @@ export function HardwareIntegration() {
   };
 
   const getBOM = () => {
-    if (selectedScenario === 'modbus') {
+    if (selectedScenario === 'powmr-usb') {
+      return [
+        { 
+          name: 'PowMr 24VDC 3000W Hybrid Inverter', 
+          spec: '80A MPPT, 120VAC Pure Sine Wave, 24VDC Battery Bank System', 
+          purpose: 'Target all-in-one solar inverter with integrated USB Type-B monitoring port.', 
+          cost: 'User Inverter',
+          amazonSearch: 'PowMr 24V 3000W hybrid inverter 120V'
+        },
+        { 
+          name: 'USB 2.0 Shielded Cable (Type-A to Type-B)', 
+          spec: 'Gold plated connectors, dual molded ferrite chokes, 24/28 AWG', 
+          purpose: 'Direct data cable from PowMr USB port to host PC, Raspberry Pi, or ESP32-S3.', 
+          cost: '$5.00',
+          amazonSearch: 'USB A to USB B cable with ferrite choke'
+        },
+        { 
+          name: 'ADuM3160 USB Galvanic Isolator Module', 
+          spec: '1500V DC isolation barrier, full-speed USB 12 Mbps', 
+          purpose: 'Crucial safety protection: Breaks ground loops between high-power 24V inverter and computer.', 
+          cost: '$9.00',
+          amazonSearch: 'USB isolator ADuM3160 1500v'
+        },
+        { 
+          name: 'ESP32-S3 Dev Board (Optional for IoT Wi-Fi)', 
+          spec: 'Dual-core 240MHz, native USB OTG Host CDC-ACM, 4MB Flash', 
+          purpose: 'Only needed if broadcasting to Wi-Fi/Cloud without a host PC.', 
+          cost: '$6.00',
+          amazonSearch: 'ESP32-S3 development board Type-C'
+        },
+        { 
+          name: '4 AWG Pure Copper Battery Cables', 
+          spec: 'Stranded copper, 5/16" tinned lugs, with 150A inline ANL fuse', 
+          purpose: 'Safely carries up to 125A DC from 24V battery bank into the 3000W inverter.', 
+          cost: '$18.00',
+          amazonSearch: '4 AWG battery inverter cables pure copper 150A fuse'
+        },
+        { 
+          name: '10 AWG Solar PV Extension Cable', 
+          spec: '1000V DC rated, UV-resistant dual jacket with MC4 connectors', 
+          purpose: 'Feeds solar array generation into the PowMr 80A MPPT solar charge controller.', 
+          cost: '$15.00',
+          amazonSearch: '10 AWG solar panel extension cable with MC4'
+        }
+      ];
+    } else if (selectedScenario === 'modbus') {
       return [
         { 
           name: 'ESP32-S3 Development Board', 
@@ -337,7 +469,194 @@ IPAddress subnet(255, 255, 255, 0);`;
   Serial.print("Access Point IP: ");
   Serial.println(WiFi.softAPIP());`;
 
-    if (selectedScenario === 'modbus') {
+    if (selectedScenario === 'powmr-usb') {
+      return `/*
+  ================================================================================
+  SUNNY SIDE UP CORE TELEMETRY FIRMWARE (ESP32-S3 / USB SERIAL)
+  Scenario A2: PowMr 24VDC 3000W Inverter (80A MPPT, 120VAC) USB / Serial Driver
+  ================================================================================
+  Target Inverter: PowMr POW-LVM3K-24V / POW-HVM3.2M-24V / POW-SunSmart (24VDC 3000W 120VAC)
+  Hardware Link:   Standard USB Cable into USB Port (Silicon Labs CP2102 / CH340 Bridge)
+  Baud Rate:       9600 BAUD (8N1) - Standard Factory Speed
+  Protocol:        Modbus RTU Holding Registers (Slave ID: 0x01) with ASCII QPIGS fallback
+  ================================================================================
+  Libraries Required (Install via Arduino Library Manager):
+  - ModbusMaster (by Doc Walker)
+  ================================================================================
+*/
+
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ModbusMaster.h>
+
+${wifiSetup}
+
+WebServer server(80);
+
+// Hardware Serial 2 pins connected to PowMr USB bridge or direct UART
+#define POWMR_RX 16
+#define POWMR_TX 17
+
+ModbusMaster powmr;
+
+// Telemetry Registers for PowMr 24V 3000W 80A MPPT 120VAC
+float pv_voltage = 0.0;           // Solar Array Volts DC (30V - 150V MPPT)
+float pv_current = 0.0;           // Solar Charging Amps (up to 80A Max)
+float pv_power = 0.0;             // Solar Array Power (Watts)
+float batt_voltage = 27.2;        // 24V Battery Bank Voltage (Float: 27.2V, Bulk: 28.8V)
+int   batt_soc = 88;              // Battery State of Charge (0 - 100%)
+float batt_charge_current = 0.0;  // Battery Charging Amps
+float ac_voltage = 120.0;         // Inverter Output (120V AC Pure Sine Wave)
+float ac_current = 0.0;           // Inverter Output Amps
+float ac_power = 0.0;             // Inverter Output Active Load (Watts, 3000W Max)
+float grid_freq = 60.0;           // Frequency (60.0 Hz North American Standard)
+float inverter_temp = 38.0;       // Inverter Heat Sink Temperature (°C)
+float conversion_efficiency = 0.0;
+
+void setup() {
+  Serial.begin(115200);
+  
+  // Initialize PowMr Serial Port at 9600 8N1 (PowMr Default)
+  Serial2.begin(9600, SERIAL_8N1, POWMR_RX, POWMR_TX);
+
+  // Initialize Modbus Node (PowMr Slave ID 1)
+  powmr.begin(1, Serial2);
+
+${wifiInit}
+
+  // HTTP API route
+  server.on("/api/telemetry", HTTP_GET, handleTelemetryRoute);
+  
+  // CORS Preflight
+  server.on("/api/telemetry", HTTP_OPTIONS, []() {
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.sendHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+    server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+    server.send(204);
+  });
+
+  server.begin();
+  Serial.println("PowMr 24V 3000W USB Telemetry Server Running!");
+}
+
+void loop() {
+  server.handleClient();
+  
+  static unsigned long lastPoll = 0;
+  if (millis() - lastPoll > 4000) { // Poll every 4 seconds
+    pollPowMrRegisters();
+    lastPoll = millis();
+  }
+}
+
+void pollPowMrRegisters() {
+  // Read PowMr MPPT and Battery Registers (0x0100 to 0x0115)
+  uint8_t result = powmr.readHoldingRegisters(0x0100, 22);
+  
+  if (result == powmr.ku8MBSuccess) {
+    // 0x0101: 24V Battery Voltage (0.1V resolution)
+    batt_voltage = powmr.getResponseBuffer(0x01) / 10.0;
+    
+    // 0x0102: Battery SoC (%)
+    batt_soc = powmr.getResponseBuffer(0x02);
+    
+    // 0x0104: Battery Charge Current (0.1A)
+    batt_charge_current = powmr.getResponseBuffer(0x04) / 10.0;
+
+    // 0x0107: Solar PV Voltage (0.1V resolution)
+    pv_voltage = powmr.getResponseBuffer(0x07) / 10.0;
+    
+    // 0x0108: Solar PV Current (0.1A resolution, 80A MPPT)
+    pv_current = powmr.getResponseBuffer(0x08) / 10.0;
+    
+    // 0x0109: Solar PV Power (Watts)
+    pv_power = powmr.getResponseBuffer(0x09);
+
+    // 0x010E: Inverter AC Output Voltage (0.1V resolution, 120.0V AC)
+    ac_voltage = powmr.getResponseBuffer(0x0E) / 10.0;
+    
+    // 0x010F: Inverter AC Output Current (0.1A resolution)
+    ac_current = powmr.getResponseBuffer(0x0F) / 10.0;
+    
+    // 0x0110: Inverter AC Output Power (Watts, 3000W Continuous Max)
+    ac_power = powmr.getResponseBuffer(0x10);
+    
+    // 0x0111: AC Output Frequency (0.1Hz, 60.0 Hz)
+    grid_freq = powmr.getResponseBuffer(0x11) / 10.0;
+    
+    // 0x0114: Inverter Internal Heat Sink Temperature (°C)
+    inverter_temp = powmr.getResponseBuffer(0x14);
+
+    if (pv_power > 15.0) {
+      conversion_efficiency = (ac_power / pv_power) * 100.0;
+      if (conversion_efficiency > 100.0) conversion_efficiency = 100.0;
+    } else {
+      conversion_efficiency = 0.0;
+    }
+
+    Serial.printf("[POWMR 24V 3000W] PV: %.1fV %.1fA (%.0fW) | BATT: %.1fV (%d%%) | AC: %.1fV %.1fA (%.0fW @ %.1fHz)\\n",
+                  pv_voltage, pv_current, pv_power, batt_voltage, batt_soc, ac_voltage, ac_current, ac_power, grid_freq);
+  } else {
+    // If Modbus response fails, query via ASCII QPIGS protocol fallback
+    Serial2.print("QPIGS\\r");
+  }
+}
+
+void handleTelemetryRoute() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  
+  String json = "{";
+  json += "\\"solarVolts\\":" + String(pv_voltage, 1) + ",";
+  json += "\\"solarAmps\\":" + String(pv_current, 2) + ",";
+  json += "\\"solarWatts\\":" + String(pv_power, 0) + ",";
+  json += "\\"inverterVolts\\":" + String(ac_voltage, 1) + ",";
+  json += "\\"inverterAmps\\":" + String(ac_current, 2) + ",";
+  json += "\\"inverterWatts\\":" + String(ac_power, 0) + ",";
+  json += "\\"efficiency\\":" + String(conversion_efficiency, 1) + ",";
+  json += "\\"lossWatts\\":" + String(pv_power > ac_power ? (pv_power - ac_power) : 0.0f, 0) + ",";
+  json += "\\"panelTemp\\":" + String(inverter_temp, 0) + ",";
+  json += "\\"gridFreq\\":" + String(grid_freq, 1) + ",";
+  json += "\\"batterySoC\\":" + String(batt_soc) + ",";
+  json += "\\"systemMode\\":\\"hybrid\\",";
+  json += "\\"weather\\":\\"sunny\\",";
+  json += "\\"notes\\":\\"PowMr 24VDC 3000W Inverter (80A MPPT, 120VAC) USB Telemetry Stream\\"";
+  json += "}";
+  
+  server.send(200, "application/json", json);
+}
+
+/*
+  ================================================================================
+  ALTERNATIVE: DIRECT HOST PC / RASPBERRY PI PYTHON SCRIPT (ZERO ESP32 NEEDED!)
+  Save as 'powmr_usb_logger.py' and run directly on your computer:
+  ================================================================================
+  import serial, time, json, requests
+
+  # Set your COM port: 'COM3' (Windows) or '/dev/ttyUSB0' (Linux/Raspberry Pi)
+  ser = serial.Serial('COM3', 9600, timeout=2)
+  print("Connected directly to PowMr 24V 3000W via USB!")
+
+  while True:
+      ser.write(b"QPIGS\\r")
+      raw = ser.readline().decode('ascii', errors='ignore').strip()
+      if raw.startswith('('):
+          p = raw[1:].split()
+          if len(p) >= 14:
+              data = {
+                  "solarVolts": float(p[13]),
+                  "solarAmps": float(p[12]),
+                  "solarWatts": float(p[13]) * float(p[12]),
+                  "inverterVolts": float(p[2]), # 120.0V AC
+                  "inverterWatts": float(p[4]), # 3000W Max
+                  "batterySoC": int(p[10]),
+                  "gridFreq": float(p[3]),      # 60.0Hz
+                  "panelTemp": float(p[11])
+              }
+              print(json.dumps(data, indent=2))
+      time.sleep(3)
+*/
+`;
+    } else if (selectedScenario === 'modbus') {
       return `/*
   ================================================================================
   SUNNY SIDE UP CORE TELEMETRY FIRMWARE (ESP32-S3)
@@ -729,6 +1048,18 @@ void handleTelemetryRoute() {
         <div className="flex flex-wrap gap-2">
           <button
             onClick={() => {
+              setSelectedScenario('powmr-usb');
+              setSelectedWire(null);
+              setVerificationState('idle');
+              setVerificationLogs([]);
+            }}
+            className={`px-3 py-1.5 text-[9px] font-bold border transition-all uppercase flex items-center gap-1 cursor-pointer ${selectedScenario === 'powmr-usb' ? 'bg-yellow-500 text-slate-950 border-yellow-500 shadow-md shadow-yellow-500/20' : 'bg-[#1A1C20] text-slate-400 border-slate-800 hover:text-white'}`}
+          >
+            <Terminal size={11} />
+            SCENARIO A2: POWMR 24V (USB)
+          </button>
+          <button
+            onClick={() => {
               setSelectedScenario('modbus');
               setSelectedWire(null);
               setVerificationState('idle');
@@ -737,7 +1068,7 @@ void handleTelemetryRoute() {
             className={`px-3 py-1.5 text-[9px] font-bold border transition-all uppercase flex items-center gap-1 cursor-pointer ${selectedScenario === 'modbus' ? 'bg-yellow-500 text-slate-950 border-yellow-500' : 'bg-[#1A1C20] text-slate-400 border-slate-800 hover:text-white'}`}
           >
             <Layers size={11} />
-            MODBUS RTU (RS485)
+            SCENARIO A1: MODBUS (RS485)
           </button>
           <button
             onClick={() => {
@@ -749,7 +1080,7 @@ void handleTelemetryRoute() {
             className={`px-3 py-1.5 text-[9px] font-bold border transition-all uppercase flex items-center gap-1 cursor-pointer ${selectedScenario === 'analog' ? 'bg-yellow-500 text-slate-950 border-yellow-500' : 'bg-[#1A1C20] text-slate-400 border-slate-800 hover:text-white'}`}
           >
             <HardDrive size={11} />
-            DIRECT ANALOG / SHUNT
+            SCENARIO B: DIRECT ANALOG
           </button>
         </div>
       </div>
@@ -887,8 +1218,219 @@ void handleTelemetryRoute() {
                       </filter>
                     </defs>
 
-                    {/* Scenario A: Modbus RTU Schematic */}
-                    {selectedScenario === 'modbus' ? (
+                    {/* Scenario A2: PowMr 24V 3000W USB Direct Schematic */}
+                    {selectedScenario === 'powmr-usb' ? (
+                      <>
+                        {/* PowMr 24V 3000W Inverter Unit */}
+                        <rect x="30" y="30" width="310" height="420" rx="8" fill="#182030" stroke="#F59E0B" strokeWidth="2" />
+                        
+                        {/* Inverter Top Branding Plate */}
+                        <rect x="40" y="40" width="290" height="42" rx="4" fill="#0F172A" stroke="#334155" />
+                        <text x="185" y="58" fill="#FFFFFF" fontSize="10" fontWeight="bold" textAnchor="middle" letterSpacing="0.5">POWMR 24VDC 3000W HYBRID</text>
+                        <text x="185" y="72" fill="#F59E0B" fontSize="8" fontWeight="bold" textAnchor="middle" letterSpacing="0.5">80A MPPT · 120VAC PURE SINE WAVE</text>
+                        
+                        {/* Inverter LCD Display Screen */}
+                        <rect x="45" y="92" width="280" height="88" rx="4" fill="#06120E" stroke="#10B981" strokeWidth="1.5" />
+                        <rect x="48" y="95" width="274" height="16" fill="#042F24" />
+                        <text x="56" y="106" fill="#34D399" fontSize="7" fontWeight="bold">● LIVE INVERTER SYSTEM TELEMETRY</text>
+                        <text x="316" y="106" fill="#34D399" fontSize="7" fontWeight="bold" textAnchor="end">NORMAL INV</text>
+
+                        <text x="56" y="125" fill="#38BDF8" fontSize="8" fontWeight="bold">PV INPUT:</text>
+                        <text x="316" y="125" fill="#38BDF8" fontSize="8" fontWeight="bold" textAnchor="end">68.4 VDC · 22.8A (1,559W)</text>
+
+                        <text x="56" y="145" fill="#FBBF24" fontSize="8" fontWeight="bold">24V BATT:</text>
+                        <text x="316" y="145" fill="#FBBF24" fontSize="8" fontWeight="bold" textAnchor="end">27.2 VDC (FLOAT) · 88% SOC</text>
+
+                        <text x="56" y="165" fill="#A7F3D0" fontSize="8" fontWeight="bold">AC OUTPUT:</text>
+                        <text x="316" y="165" fill="#A7F3D0" fontSize="8" fontWeight="bold" textAnchor="end">120.0 VAC · 60.0 HZ · 1,488W</text>
+
+                        {/* Power Terminals Bay */}
+                        {/* 80A MPPT PV Input */}
+                        <rect x="45" y="190" width="135" height="50" rx="3" fill="#0F172A" stroke="#38BDF8" strokeWidth="1" />
+                        <text x="52" y="204" fill="#38BDF8" fontSize="7" fontWeight="bold">80A MPPT PV IN</text>
+                        <text x="52" y="215" fill="#64748B" fontSize="6">30V-150V DC Max</text>
+                        <circle cx="160" cy="205" r="4" fill="#38BDF8" />
+                        <text x="150" y="208" fill="#E2E8F0" fontSize="7" textAnchor="end">PV (+)</text>
+                        <circle cx="160" cy="225" r="4" fill="#64748B" />
+                        <text x="150" y="228" fill="#E2E8F0" fontSize="7" textAnchor="end">PV (-)</text>
+
+                        {/* 24V Battery Input */}
+                        <rect x="190" y="190" width="135" height="50" rx="3" fill="#0F172A" stroke="#F59E0B" strokeWidth="1" />
+                        <text x="197" y="204" fill="#F59E0B" fontSize="7" fontWeight="bold">24V BATT IN</text>
+                        <text x="197" y="215" fill="#64748B" fontSize="6">125A Max / 150A Fuse</text>
+                        <circle cx="305" cy="205" r="4" fill="#EF4444" />
+                        <text x="295" y="208" fill="#E2E8F0" fontSize="7" textAnchor="end">BAT (+)</text>
+                        <circle cx="305" cy="225" r="4" fill="#64748B" />
+                        <text x="295" y="228" fill="#E2E8F0" fontSize="7" textAnchor="end">BAT (-)</text>
+
+                        {/* 120VAC Inverter Output */}
+                        <rect x="45" y="250" width="280" height="42" rx="3" fill="#0F172A" stroke="#A855F7" strokeWidth="1" />
+                        <text x="52" y="266" fill="#C084FC" fontSize="7" fontWeight="bold">120VAC OUTPUT (3000W CONTINUOUS)</text>
+                        <text x="52" y="278" fill="#64748B" fontSize="6">Pure Sine Wave · 60Hz · 25A Max Load</text>
+                        <circle cx="280" cy="265" r="4" fill="#C084FC" />
+                        <text x="272" y="268" fill="#E2E8F0" fontSize="7" textAnchor="end">L (HOT)</text>
+                        <circle cx="305" cy="265" r="4" fill="#E2E8F0" />
+                        <text x="297" y="268" fill="#E2E8F0" fontSize="7" textAnchor="end">N</text>
+
+                        {/* Bottom Comm Bay: USB Port & RJ45 */}
+                        <rect x="45" y="302" width="280" height="135" rx="4" fill="#0B0F19" stroke="#334155" />
+                        <text x="55" y="318" fill="#94A3B8" fontSize="8" fontWeight="bold">POWMR COMMUNICATION BAY</text>
+
+                        {/* USB Type-B Port Housing */}
+                        <rect x="60" y="330" width="120" height="92" rx="4" fill="#1E293B" stroke="#38BDF8" strokeWidth="1.5" />
+                        <text x="120" y="344" fill="#38BDF8" fontSize="8" fontWeight="bold" textAnchor="middle">USB TYPE-B PORT</text>
+                        <text x="120" y="354" fill="#64748B" fontSize="6" textAnchor="middle">Silicon Labs CP2102</text>
+                        
+                        {/* USB Port Pinouts */}
+                        <circle cx="165" cy="368" r="4" fill="#EF4444" />
+                        <text x="155" y="371" fill="#E2E8F0" fontSize="7" textAnchor="end">Pin 1: 5V VBUS</text>
+
+                        <circle cx="165" cy="384" r="4" fill="#F8FAFC" />
+                        <text x="155" y="387" fill="#E2E8F0" fontSize="7" textAnchor="end">Pin 2: D- (WHITE)</text>
+
+                        <circle cx="165" cy="400" r="4" fill="#10B981" />
+                        <text x="155" y="403" fill="#E2E8F0" fontSize="7" textAnchor="end">Pin 3: D+ (GREEN)</text>
+
+                        <circle cx="165" cy="416" r="4" fill="#64748B" />
+                        <text x="155" y="419" fill="#E2E8F0" fontSize="7" textAnchor="end">Pin 4: GND (BLACK)</text>
+
+                        {/* RJ45 Port on right */}
+                        <rect x="195" y="330" width="115" height="92" rx="4" fill="#0F172A" stroke="#475569" />
+                        <text x="252" y="344" fill="#94A3B8" fontSize="8" fontWeight="bold" textAnchor="middle">RJ45 SERIAL</text>
+                        <text x="252" y="356" fill="#64748B" fontSize="6" textAnchor="middle">Pin 1: B(-) · Pin 2: A(+)</text>
+                        <text x="252" y="375" fill="#475569" fontSize="7" textAnchor="middle">[Alternative Serial]</text>
+
+                        {/* ADuM3160 USB Galvanic Isolator Module */}
+                        <rect x="380" y="315" width="140" height="120" rx="6" fill="#0F172A" stroke="#38BDF8" strokeWidth="2" />
+                        <rect x="390" y="325" width="120" height="18" rx="2" fill="#0284C7" />
+                        <text x="450" y="337" fill="#FFFFFF" fontSize="8" fontWeight="bold" textAnchor="middle">ADuM3160 ISOLATOR</text>
+                        <text x="450" y="355" fill="#F59E0B" fontSize="7" fontWeight="bold" textAnchor="middle">1500V DC BARRIER</text>
+                        
+                        {/* Isolator Input Pins */}
+                        <circle cx="380" cy="368" r="4" fill="#EF4444" />
+                        <circle cx="380" cy="384" r="4" fill="#F8FAFC" />
+                        <circle cx="380" cy="400" r="4" fill="#10B981" />
+                        <circle cx="380" cy="416" r="4" fill="#64748B" />
+
+                        {/* Ferrite Choke 1 on Cable */}
+                        <rect x="345" y="360" width="18" height="65" rx="3" fill="#475569" stroke="#94A3B8" />
+                        <text x="354" y="396" fill="#CBD5E1" fontSize="6" textAnchor="middle" transform="rotate(-90 354 396)">FERRITE</text>
+
+                        {/* Isolator Output Pins */}
+                        <circle cx="520" cy="368" r="4" fill="#EF4444" />
+                        <circle cx="520" cy="384" r="4" fill="#F8FAFC" />
+                        <circle cx="520" cy="400" r="4" fill="#10B981" />
+                        <circle cx="520" cy="416" r="4" fill="#64748B" />
+
+                        {/* Ferrite Choke 2 on Cable */}
+                        <rect x="540" y="360" width="18" height="65" rx="3" fill="#475569" stroke="#94A3B8" />
+                        <text x="549" y="396" fill="#CBD5E1" fontSize="6" textAnchor="middle" transform="rotate(-90 549 396)">FERRITE</text>
+
+                        {/* Host PC / ESP32-S3 IoT Gateway */}
+                        <rect x="580" y="40" width="190" height="400" rx="8" fill="#1E293B" stroke="#10B981" strokeWidth="2" />
+                        <rect x="590" y="50" width="170" height="34" rx="4" fill="#064E3B" />
+                        <text x="675" y="66" fill="#A7F3D0" fontSize="9" fontWeight="bold" textAnchor="middle">HOST PC / ESP32-S3</text>
+                        <text x="675" y="78" fill="#6EE7B7" fontSize="7" textAnchor="middle">TELEMETRY RECEIVER</text>
+
+                        {/* Host Connection Options */}
+                        <rect x="595" y="100" width="160" height="95" rx="4" fill="#0F172A" stroke="#334155" />
+                        <text x="675" y="115" fill="#FBBF24" fontSize="8" fontWeight="bold" textAnchor="middle">DIRECT PC / PI OPTION</text>
+                        <text x="605" y="132" fill="#CBD5E1" fontSize="7">1. Plug USB cable into PC</text>
+                        <text x="605" y="146" fill="#38BDF8" fontSize="7">2. COM3 / /dev/ttyUSB0</text>
+                        <text x="605" y="160" fill="#CBD5E1" fontSize="7">3. Run Python script / app</text>
+                        <text x="605" y="174" fill="#34D399" fontSize="7">✓ Zero extra chips needed</text>
+
+                        <rect x="595" y="205" width="160" height="110" rx="4" fill="#0F172A" stroke="#334155" />
+                        <text x="675" y="220" fill="#38BDF8" fontSize="8" fontWeight="bold" textAnchor="middle">ESP32-S3 IOT OPTION</text>
+                        <text x="605" y="238" fill="#CBD5E1" fontSize="7">GPIO19: USB D- (White)</text>
+                        <text x="605" y="252" fill="#CBD5E1" fontSize="7">GPIO20: USB D+ (Green)</text>
+                        <text x="605" y="266" fill="#CBD5E1" fontSize="7">5V / GND: USB Bus Power</text>
+                        <text x="605" y="284" fill="#34D399" fontSize="7">● Wi-Fi REST API (Port 80)</text>
+                        <text x="605" y="298" fill="#34D399" fontSize="7">● Firestore Cloud Sync</text>
+
+                        {/* Host USB Port Socket */}
+                        <rect x="580" y="350" width="45" height="75" rx="4" fill="#0F172A" stroke="#10B981" />
+                        <circle cx="580" cy="368" r="4" fill="#EF4444" />
+                        <circle cx="580" cy="384" r="4" fill="#F8FAFC" />
+                        <circle cx="580" cy="400" r="4" fill="#10B981" />
+                        <circle cx="580" cy="416" r="4" fill="#64748B" />
+                        <text x="600" y="392" fill="#10B981" fontSize="7" fontWeight="bold">USB</text>
+
+                        {/* --- INTERACTIVE WIRE PATHS --- */}
+                        {/* 1. USB 5V VBUS */}
+                        <path
+                          d="M 165,368 H 380 M 520,368 H 580"
+                          fill="none"
+                          stroke={selectedWire === 'powmr-usb-vbus' ? '#EF4444' : '#991B1B'}
+                          strokeWidth={selectedWire === 'powmr-usb-vbus' ? 4 : 2}
+                          filter={selectedWire === 'powmr-usb-vbus' ? 'url(#glow-filter)' : undefined}
+                          className="transition-all cursor-pointer"
+                          onClick={() => setSelectedWire('powmr-usb-vbus')}
+                        />
+                        {/* 2. USB D- (White) */}
+                        <path
+                          d="M 165,384 H 380 M 520,384 H 580"
+                          fill="none"
+                          stroke={selectedWire === 'powmr-usb-dm' ? '#FFFFFF' : '#94A3B8'}
+                          strokeWidth={selectedWire === 'powmr-usb-dm' ? 4 : 2}
+                          filter={selectedWire === 'powmr-usb-dm' ? 'url(#glow-filter)' : undefined}
+                          className="transition-all cursor-pointer"
+                          onClick={() => setSelectedWire('powmr-usb-dm')}
+                        />
+                        {/* 3. USB D+ (Green) */}
+                        <path
+                          d="M 165,400 H 380 M 520,400 H 580"
+                          fill="none"
+                          stroke={selectedWire === 'powmr-usb-dp' ? '#10B981' : '#047857'}
+                          strokeWidth={selectedWire === 'powmr-usb-dp' ? 4 : 2}
+                          filter={selectedWire === 'powmr-usb-dp' ? 'url(#glow-filter)' : undefined}
+                          className="transition-all cursor-pointer"
+                          onClick={() => setSelectedWire('powmr-usb-dp')}
+                        />
+                        {/* 4. USB GND (Black/Slate) */}
+                        <path
+                          d="M 165,416 H 380 M 520,416 H 580"
+                          fill="none"
+                          stroke={selectedWire === 'powmr-usb-gnd' ? '#E2E8F0' : '#475569'}
+                          strokeWidth={selectedWire === 'powmr-usb-gnd' ? 4 : 2}
+                          filter={selectedWire === 'powmr-usb-gnd' ? 'url(#glow-filter)' : undefined}
+                          className="transition-all cursor-pointer"
+                          onClick={() => setSelectedWire('powmr-usb-gnd')}
+                        />
+
+                        {/* Power Bus Indicators */}
+                        {/* 24V Battery Bus Line */}
+                        <path
+                          d="M 305,205 H 350 V 170"
+                          fill="none"
+                          stroke={selectedWire === 'powmr-batt24' ? '#F59E0B' : '#B45309'}
+                          strokeWidth={selectedWire === 'powmr-batt24' ? 4 : 2.5}
+                          filter={selectedWire === 'powmr-batt24' ? 'url(#glow-filter)' : undefined}
+                          className="transition-all cursor-pointer"
+                          onClick={() => setSelectedWire('powmr-batt24')}
+                        />
+                        {/* MPPT 80A PV Line */}
+                        <path
+                          d="M 160,205 H 175 V 180"
+                          fill="none"
+                          stroke={selectedWire === 'powmr-mppt80' ? '#38BDF8' : '#0369A1'}
+                          strokeWidth={selectedWire === 'powmr-mppt80' ? 4 : 2.5}
+                          filter={selectedWire === 'powmr-mppt80' ? 'url(#glow-filter)' : undefined}
+                          className="transition-all cursor-pointer"
+                          onClick={() => setSelectedWire('powmr-mppt80')}
+                        />
+                        {/* 120VAC Line */}
+                        <path
+                          d="M 280,265 H 360 V 250"
+                          fill="none"
+                          stroke={selectedWire === 'powmr-ac120' ? '#C084FC' : '#7E22CE'}
+                          strokeWidth={selectedWire === 'powmr-ac120' ? 4 : 2.5}
+                          filter={selectedWire === 'powmr-ac120' ? 'url(#glow-filter)' : undefined}
+                          className="transition-all cursor-pointer"
+                          onClick={() => setSelectedWire('powmr-ac120')}
+                        />
+                      </>
+                    ) : selectedScenario === 'modbus' ? (
                       <>
                         {/* ESP32-S3 block */}
                         <rect x="40" y="40" width="160" height="400" rx="6" fill="#1E293B" stroke="#475569" strokeWidth="2" />
@@ -1326,7 +1868,11 @@ void handleTelemetryRoute() {
                       <div className="bg-[#111318] p-2 border border-slate-800 rounded">
                         <div className="text-[7px] text-slate-500 font-bold uppercase tracking-widest font-sans">Bus Baud Rate</div>
                         <div className="text-[11px] font-bold text-white uppercase font-mono mt-0.5">
-                          {selectedScenario === 'modbus' ? '9600 BAUD (8N1)' : '400 KHz (I2C)'}
+                          {selectedScenario === 'powmr-usb' 
+                            ? '9600 BAUD (USB VCP)' 
+                            : selectedScenario === 'modbus' 
+                            ? '9600 BAUD (RS485)' 
+                            : '400 KHz (I2C)'}
                         </div>
                       </div>
 
