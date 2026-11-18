@@ -9,6 +9,7 @@ import { AIAnalyst } from './components/AIAnalyst';
 import { HardwareIntegration } from './components/HardwareIntegration';
 import { DesktopInstallModal } from './components/DesktopInstallModal';
 import { ConnectionMethodsModal } from './components/ConnectionMethodsModal';
+import { UsbInverterModal } from './components/UsbInverterModal';
 import { 
   Sun, 
   Zap, 
@@ -17,20 +18,21 @@ import {
   Settings, 
   RefreshCw, 
   ShieldCheck, 
-  Info,
-  Database,
-  Download,
-  Upload,
-  DollarSign,
-  Leaf,
-  FileText,
-  User,
-  LogIn,
-  LogOut,
-  Lock,
-  AlertTriangle,
-  Monitor,
-  Radio
+  Info, 
+  Database, 
+  Download, 
+  Upload, 
+  DollarSign, 
+  Leaf, 
+  FileText, 
+  User, 
+  LogIn, 
+  LogOut, 
+  Lock, 
+  AlertTriangle, 
+  Monitor, 
+  Radio,
+  Usb
 } from 'lucide-react';
 
 // Firebase core modules and references
@@ -54,6 +56,7 @@ export default function App() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [showInstallModal, setShowInstallModal] = useState<boolean>(false);
   const [showConnectionMethodsModal, setShowConnectionMethodsModal] = useState<boolean>(false);
+  const [showUsbModal, setShowUsbModal] = useState<boolean>(false);
   
   // Firebase Auth states
   const [currentUser, setCurrentUser] = useState<FirebaseUser | null>(null);
@@ -926,11 +929,20 @@ export default function App() {
             </button>
 
             <button
+              onClick={() => setShowUsbModal(true)}
+              className="text-[10px] font-mono font-bold text-yellow-300 bg-yellow-500/15 hover:bg-yellow-500/25 border border-yellow-500/50 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer shadow-sm shadow-yellow-500/15"
+              title="Direct Web Serial link for PowMr 24V 3000W Inverter via standard USB printer cable"
+            >
+              <Usb size={12} className="text-yellow-400 animate-pulse" />
+              USB DIRECT LINK
+            </button>
+
+            <button
               onClick={() => setShowInstallModal(true)}
-              className="text-[10px] font-mono font-bold text-yellow-300 bg-yellow-500/10 hover:bg-yellow-500/20 border border-yellow-500/50 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer shadow-sm shadow-yellow-500/10"
+              className="text-[10px] font-mono font-bold text-slate-300 bg-[#1A1C20] hover:bg-slate-800 border border-slate-700 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer"
               title="Install as a Standalone Desktop Application with Desktop Icon"
             >
-              <Monitor size={12} className="text-yellow-400" />
+              <Monitor size={12} className="text-slate-400" />
               INSTALL APP
             </button>
 
@@ -1393,7 +1405,7 @@ export default function App() {
 
         {/* ESP32 Hardware Specs and Firmware Console Section */}
         <div id="hardware-section" className="w-full scroll-mt-24">
-          <HardwareIntegration />
+          <HardwareIntegration onOpenUsbModal={() => setShowUsbModal(true)} />
         </div>
 
         {/* Logs Registry Table - Full Width */}
@@ -1417,6 +1429,15 @@ export default function App() {
       <ConnectionMethodsModal 
         isOpen={showConnectionMethodsModal} 
         onClose={() => setShowConnectionMethodsModal(false)} 
+        onOpenUsbModal={() => setShowUsbModal(true)}
+      />
+
+      {/* PowMr 24V 3000W Inverter USB Direct Link Console Modal */}
+      <UsbInverterModal
+        isOpen={showUsbModal}
+        onClose={() => setShowUsbModal(false)}
+        onNewLog={handleAddLog}
+        systemMode={systemMode}
       />
     </div>
   );

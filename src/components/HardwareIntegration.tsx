@@ -1,7 +1,11 @@
 import { useState } from 'react';
 import { Cpu, Terminal, Layers, Wifi, Copy, Check, List, HelpCircle, HardDrive, Settings, Zap, Sun, Activity, Play, RefreshCw, AlertCircle, CheckCircle2, Info, ChevronRight, Search, ExternalLink } from 'lucide-react';
 
-export function HardwareIntegration() {
+interface HardwareIntegrationProps {
+  onOpenUsbModal?: () => void;
+}
+
+export function HardwareIntegration({ onOpenUsbModal }: HardwareIntegrationProps = {}) {
   const [selectedScenario, setSelectedScenario] = useState<'modbus' | 'powmr-usb' | 'analog'>('powmr-usb');
   const [wifiMode, setWifiMode] = useState<'sta' | 'ap'>('sta');
   const [copied, setCopied] = useState(false);
@@ -1084,6 +1088,32 @@ void handleTelemetryRoute() {
           </button>
         </div>
       </div>
+
+      {selectedScenario === 'powmr-usb' && (
+        <div className="mb-6 bg-yellow-500/10 border border-yellow-500/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <Terminal size={18} className="text-yellow-400 shrink-0 mt-0.5" />
+            <div>
+              <div className="text-[10px] font-bold text-yellow-400 uppercase font-mono tracking-wider flex items-center gap-1.5">
+                DIRECT USB PRINTER CABLE CONNECTION READY
+                <span className="text-[8px] bg-yellow-500/20 text-yellow-300 border border-yellow-500/40 px-1.5 py-0.5 font-bold">WEB SERIAL</span>
+              </div>
+              <p className="text-[9px] text-slate-300 font-sans mt-0.5 max-w-2xl leading-relaxed">
+                Connect your laptop directly to the PowMr 24V 3000W Inverter (80A MPPT, 120VAC) using a standard USB Type-A to Type-B printer cable. Zero external transceivers needed! Launch the Web Serial console to test packets, verify COM signals, and stream live metrics to this dashboard.
+              </p>
+            </div>
+          </div>
+          {onOpenUsbModal && (
+            <button
+              onClick={onOpenUsbModal}
+              className="px-4 py-2 bg-yellow-500 hover:bg-yellow-400 text-slate-950 font-mono font-bold text-[10px] uppercase tracking-wider flex items-center gap-1.5 cursor-pointer shrink-0 shadow-md shadow-yellow-500/20"
+            >
+              <Play size={11} className="fill-current" />
+              LAUNCH USB CONSOLE
+            </button>
+          )}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Hardware BOM and Settings column */}

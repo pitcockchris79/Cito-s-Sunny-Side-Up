@@ -23,9 +23,15 @@ interface ConnectionMethodsModalProps {
   isOpen: boolean;
   onClose: () => void;
   onSelectMethod?: (methodId: string) => void;
+  onOpenUsbModal?: () => void;
 }
 
-export const ConnectionMethodsModal: React.FC<ConnectionMethodsModalProps> = ({ isOpen, onClose, onSelectMethod }) => {
+export const ConnectionMethodsModal: React.FC<ConnectionMethodsModalProps> = ({ 
+  isOpen, 
+  onClose, 
+  onSelectMethod,
+  onOpenUsbModal
+}) => {
   const [selectedCategory, setSelectedCategory] = useState<'all' | 'hardware' | 'network' | 'cloud' | 'manual'>('all');
   const [selectedMethodId, setSelectedMethodId] = useState<string>('modbus-rs485');
 
@@ -414,8 +420,20 @@ export const ConnectionMethodsModal: React.FC<ConnectionMethodsModalProps> = ({ 
                 </div>
 
                 {/* Action button if method can be selected/viewed */}
-                {selectedMethod.category === 'hardware' && (
-                  <div className="pt-2 flex justify-end">
+                <div className="pt-2 flex flex-wrap justify-end gap-2">
+                  {selectedMethod.id === 'powmr-usb' && onOpenUsbModal && (
+                    <button
+                      onClick={() => {
+                        onClose();
+                        onOpenUsbModal();
+                      }}
+                      className="bg-yellow-500 hover:bg-yellow-400 text-slate-950 font-mono font-bold text-xs px-4 py-2 uppercase tracking-wider flex items-center gap-2 cursor-pointer transition shadow-md shadow-yellow-500/20"
+                    >
+                      <Zap size={13} className="fill-current" />
+                      Launch Web Serial Console
+                    </button>
+                  )}
+                  {selectedMethod.category === 'hardware' && (
                     <button
                       onClick={() => {
                         onClose();
@@ -423,13 +441,13 @@ export const ConnectionMethodsModal: React.FC<ConnectionMethodsModalProps> = ({ 
                         const el = document.getElementById('hardware-section');
                         if (el) el.scrollIntoView({ behavior: 'smooth' });
                       }}
-                      className="bg-yellow-500 hover:bg-yellow-400 text-slate-950 font-mono font-bold text-xs px-4 py-2 uppercase tracking-wider flex items-center gap-2 cursor-pointer transition"
+                      className="bg-[#1A1C20] hover:bg-slate-800 text-slate-200 border border-slate-700 font-mono font-bold text-xs px-4 py-2 uppercase tracking-wider flex items-center gap-2 cursor-pointer transition"
                     >
                       View Pinout Diagram &amp; Firmware
                       <ArrowRight size={13} />
                     </button>
-                  </div>
-                )}
+                  )}
+                </div>
               </>
             )}
           </div>

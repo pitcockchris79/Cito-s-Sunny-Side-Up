@@ -3,6 +3,8 @@ import path from "path";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
+import { createStorage } from "./server/storage.js";
+import { InverterPoller, buildSource, pollerConfigFromEnv } from "./server/poller.js";
 
 dotenv.config();
 
@@ -10,6 +12,27 @@ const app = express();
 const PORT = 3000;
 
 app.use(express.json());
+
+const storageMode = (process.env.STORAGE_MODE || 'firebase').toLowerCase();
+const storage = createStorage({
+  mode: storageMode,
+  sqlitePath: process.env.SQLITE_PATH,
+});
+
+// Background hardware poller (if enabled via POLLER_ENABLED=true)
+const pollerConfig = pollerConfigFromEnv(process.env);
+let poller: InverterPoller | null = null;
+if (pollerConfig.enabled) {
+  try {
+    const source = buildSource(pollerConfig);
+    poller = new InverterPoller(source, storage, pollerConfig.intervalMs);
+    poller.start();
+    console.log(`[poller] Background inverter poller active (${pollerConfig.source}, interval ${pollerConfig.intervalMs}ms)`);
+  } catch (err) {
+    console.warn(`[poller] Failed to initialize poller:`, err);
+  }
+}
+
 
 // Initialize Gemini SDK with telemetry header
 const ai = process.env.GEMINI_API_KEY 
@@ -126,6 +149,74 @@ app.get("/api/seed-logs", (req, res) => {
   } catch (err: any) {
     res.status(500).json({ error: err.message || "Failed to generate seed logs." });
   }
+});
+
+// Storage mode bootstrap
+app.get("/api/bootstrap", (req, res) => {
+  res.json({
+    mode: storageMode === 'local' ? 'local' : 'firebase',
+    apiBase: '',
+    requiresToken: false,
+  });
+});
+
+// Telemetry logs CRUD endpoints (works for local SQLite mode and USB serial ingestion)
+app.get("/api/logs", (req, res) => {
+  try {
+    if (storage.mode === 'local') {
+      const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : undefined;
+      const logs = storage.listLogs(limit);
+      return res.json({ logs });
+    }
+    res.json({ logs: [] });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || "Failed to fetch logs" });
+  }
+});
+
+app.post("/api/logs", (req, res) => {
+  try {
+    const { logs } = req.body;
+    if (!Array.isArray(logs)) {
+      return res.status(400).json({ error: "Invalid payload: 'logs' must be an array." });
+    }
+    if (storage.mode === 'local') {
+      storage.upsertLogs(logs);
+      return res.json({ ok: true, count: logs.length });
+    }
+    res.json({ ok: true, count: logs.length, note: "Cloud/Firestore mode active" });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || "Failed to persist logs" });
+  }
+});
+
+app.delete("/api/logs/:id", (req, res) => {
+  try {
+    if (storage.mode === 'local') {
+      storage.deleteLog(req.params.id);
+    }
+    res.json({ ok: true });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || "Failed to delete log" });
+  }
+});
+
+app.delete("/api/logs", (req, res) => {
+  try {
+    if (storage.mode === 'local') {
+      storage.deleteAllLogs();
+    }
+    res.json({ ok: true });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || "Failed to clear logs" });
+  }
+});
+
+app.get("/api/poller/status", (req, res) => {
+  if (!poller) {
+    return res.json({ enabled: false, running: false, source: pollerConfig.source });
+  }
+  res.json(poller.status());
 });
 
 // AI analysis endpoint using Gemini
