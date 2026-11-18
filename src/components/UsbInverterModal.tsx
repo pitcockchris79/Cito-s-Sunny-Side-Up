@@ -110,6 +110,13 @@ export const UsbInverterModal: React.FC<UsbInverterModalProps> = ({
   const pollTimerRef = useRef<NodeJS.Timeout | null>(null);
   const terminalEndRef = useRef<HTMLDivElement | null>(null);
 
+  const stopPolling = () => {
+    if (pollTimerRef.current) {
+      clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  };
+
   // Check if Web Serial API is natively available in the browser
   const isSerialSupported = typeof navigator !== 'undefined' && 'serial' in navigator;
 
@@ -123,7 +130,10 @@ export const UsbInverterModal: React.FC<UsbInverterModalProps> = ({
   // Clean up serial port and timers on unmount
   useEffect(() => {
     return () => {
-      stopPolling();
+      if (pollTimerRef.current) {
+        clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
       if (serialReaderRef.current) {
         serialReaderRef.current.cancel().catch(() => {});
       }
@@ -132,8 +142,6 @@ export const UsbInverterModal: React.FC<UsbInverterModalProps> = ({
       }
     };
   }, []);
-
-  if (!isOpen) return null;
 
   const appendLog = (dir: 'tx' | 'rx' | 'sys' | 'err', text: string, hex?: string) => {
     const time = new Date().toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }) + '.' + Math.floor(new Date().getMilliseconds() / 100);
@@ -428,13 +436,6 @@ export const UsbInverterModal: React.FC<UsbInverterModalProps> = ({
     pollTimerRef.current = setInterval(tick, pollIntervalSec * 1000);
   };
 
-  const stopPolling = () => {
-    if (pollTimerRef.current) {
-      clearInterval(pollTimerRef.current);
-      pollTimerRef.current = null;
-    }
-  };
-
   /* -------------------------------------------------------------------------- */
   /*  Handle Decoded Reading & Push to Dashboard Log                           */
   /* -------------------------------------------------------------------------- */
@@ -587,6 +588,8 @@ except Exception as e:
     setCopiedCode(true);
     setTimeout(() => setCopiedCode(false), 2000);
   };
+
+  if (!isOpen) return null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-200">

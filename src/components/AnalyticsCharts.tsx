@@ -30,10 +30,10 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({ logs }) => {
           // Hourly formatted label
           label: d.toLocaleDateString([], { month: 'short', day: '2-digit' }) + ' ' + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
           shortTime: d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          // Enforce raw numbers
-          "Solar Input (DC W)": log.solarWatts,
-          "Inverter Output (AC W)": log.inverterWatts,
-          "Efficiency (%)": Number(log.efficiency.toFixed(1)),
+          // Enforce raw numbers safely
+          "Solar Input (DC W)": log.solarWatts ?? 0,
+          "Inverter Output (AC W)": log.inverterWatts ?? 0,
+          "Efficiency (%)": Number((log.efficiency ?? 0).toFixed(1)),
           "Panel Temp (°C)": log.panelTemp || 0,
         };
       });

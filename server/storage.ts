@@ -1,6 +1,8 @@
-import { DatabaseSync } from 'node:sqlite';
+import { createRequire } from 'node:module';
 import path from 'path';
 import fs from 'fs';
+
+const require = createRequire(import.meta.url);
 
 // Server-side mirror of the LogEntry interface. Keep in sync with src/types.ts.
 export interface LogEntry {
@@ -34,9 +36,9 @@ export interface Storage {
 
 class SqliteStorage implements Storage {
   readonly mode = 'local' as const;
-  private db: DatabaseSync;
+  private db: any;
 
-  constructor(filePath: string) {
+  constructor(filePath: string, DatabaseSync: any) {
     const dir = path.dirname(filePath);
     fs.mkdirSync(dir, { recursive: true });
 
@@ -115,10 +117,10 @@ class SqliteStorage implements Storage {
     try {
       for (const log of logs) {
         stmt.run(
-          log.id, log.timestamp,
-          log.solarVolts, log.solarAmps, log.solarWatts,
-          log.inverterVolts, log.inverterAmps, log.inverterWatts,
-          log.efficiency, log.lossWatts,
+          log.id, log.timestamp || new Date().toISOString(),
+          log.solarVolts ?? 0, log.solarAmps ?? 0, log.solarWatts ?? 0,
+          log.inverterVolts ?? 0, log.inverterAmps ?? 0, log.inverterWatts ?? 0,
+          log.efficiency ?? 0, log.lossWatts ?? 0,
           log.panelTemp ?? null, log.gridFreq ?? null, log.batterySoC ?? null,
           log.systemMode ?? null, log.weather ?? null, log.notes ?? null,
           log.userId ?? null
@@ -142,6 +144,61 @@ class SqliteStorage implements Storage {
   close() {
     this.db.close();
   }
+}
+
+class JsonFileStorage implements Storage {
+  readonly mode = 'local' as const;
+  private filePath: string;
+  private logs: Map<string, LogEntry> = new Map();
+
+  constructor(sqlitePath: string) {
+    this.filePath = sqlitePath.replace(/\.db$/i, '.json');
+    const dir = path.dirname(this.filePath);
+    fs.mkdirSync(dir, { recursive: true });
+    if (fs.existsSync(this.filePath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (item && item.id) this.logs.set(item.id, item);
+          }
+        }
+      } catch {
+        // start fresh if file is corrupt
+      }
+    }
+  }
+
+  private flush() {
+    const arr = Array.from(this.logs.values());
+    fs.writeFileSync(this.filePath, JSON.stringify(arr, null, 2), 'utf8');
+  }
+
+  listLogs(limit?: number): LogEntry[] {
+    const sorted = Array.from(this.logs.values()).sort(
+      (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+    );
+    return limit != null && limit > 0 ? sorted.slice(0, limit) : sorted;
+  }
+
+  upsertLogs(logs: LogEntry[]): void {
+    for (const log of logs) {
+      if (log && log.id) this.logs.set(log.id, log);
+    }
+    this.flush();
+  }
+
+  deleteLog(id: string): void {
+    this.logs.delete(id);
+    this.flush();
+  }
+
+  deleteAllLogs(): void {
+    this.logs.clear();
+    this.flush();
+  }
+
+  close() {}
 }
 
 class FirebasePassthroughStorage implements Storage {
@@ -190,7 +247,13 @@ export interface StorageFactoryOptions {
 export function createStorage(opts: StorageFactoryOptions): Storage {
   if (opts.mode === 'local') {
     const filePath = opts.sqlitePath || path.join(process.cwd(), 'data', 'sunny.db');
-    return new SqliteStorage(filePath);
+    try {
+      const { DatabaseSync } = require('node:sqlite');
+      return new SqliteStorage(filePath, DatabaseSync);
+    } catch (err: any) {
+      console.warn(`[storage] node:sqlite unavailable (${err?.message || err}); using JSON file store fallback.`);
+      return new JsonFileStorage(filePath);
+    }
   }
   return new FirebasePassthroughStorage();
 }

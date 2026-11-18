@@ -44,8 +44,9 @@ import {
   User as FirebaseUser 
 } from 'firebase/auth';
 import { doc, getDoc, setDoc, collection, deleteDoc, getDocs, writeBatch, query, orderBy } from 'firebase/firestore';
-import { auth, db, googleProvider, OperationType, handleFirestoreError } from './lib/firebase';
-import { getApiUrl } from './lib/api';
+import { auth, db, googleProvider } from './lib/firebase';
+import { apiFetch } from './lib/api';
+import { detectMode, StorageMode } from './lib/storage';
 
 export default function App() {
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -54,9 +55,16 @@ export default function App() {
   const [seeding, setSeeding] = useState<boolean>(false);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [uiNotice, setUiNotice] = useState<{ type: 'info' | 'error'; message: string } | null>(null);
+  const [requiresToken, setRequiresToken] = useState<boolean>(false);
+  const [apiTokenInput, setApiTokenInput] = useState<string>(() => localStorage.getItem('sunny_api_token') || '');
   const [showInstallModal, setShowInstallModal] = useState<boolean>(false);
   const [showConnectionMethodsModal, setShowConnectionMethodsModal] = useState<boolean>(false);
   const [showUsbModal, setShowUsbModal] = useState<boolean>(false);
+  const [storageMode, setStorageMode] = useState<StorageMode>(() => {
+    const saved = localStorage.getItem('solar_logger_storage_mode');
+    return (saved as StorageMode) || 'firebase';
+  });
   
   // Firebase Auth states
   const [currentUser, setCurrentUser] = useState<FirebaseUser | null>(null);
@@ -73,130 +81,197 @@ export default function App() {
     return saved ? parseFloat(saved) : 0.16;
   });
 
-  // Listen for Firebase Auth changes and load configuration & logs accordingly
+  // Storage Mode Bootstrap & Auth initialization
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
-      setAuthLoading(true);
-      if (firebaseUser) {
-        setCurrentUser(firebaseUser);
-        
-        // Load user settings from Firestore
-        const userDocRef = doc(db, 'users', firebaseUser.uid);
-        try {
-          const userDocSnap = await getDoc(userDocRef);
-          
-          if (userDocSnap.exists()) {
-            const userData = userDocSnap.data();
-            const loadedMode = userData.systemMode || 'hybrid';
-            const loadedRate = userData.utilityRate !== undefined ? userData.utilityRate : 0.16;
-            const loadedCapacity = userData.systemCapacityW !== undefined ? userData.systemCapacityW : 4000;
-            
-            setSystemMode(loadedMode);
-            setUtilityRate(loadedRate);
-            setSystemCapacityW(loadedCapacity);
-          } else {
-            // Document doesn't exist, seed default profile
-            await setDoc(userDocRef, {
-              uid: firebaseUser.uid,
-              email: firebaseUser.email || 'guest@sunnyside.local',
-              displayName: firebaseUser.displayName || 'Solar Analyst',
-              photoURL: firebaseUser.photoURL || '',
-              systemMode,
-              utilityRate,
-              systemCapacityW,
-              updatedAt: new Date().toISOString()
+    let isMounted = true;
+    let unsubscribeAuth: (() => void) | undefined;
+
+    async function loadLocalLogs() {
+      try {
+        const res = await apiFetch('/api/logs');
+        if (res.status === 401) {
+          if (isMounted) {
+            setRequiresToken(true);
+            setShowConfig(true);
+            setUiNotice({
+              type: 'error',
+              message: 'API_TOKEN is enabled on the server. Enter your Bearer token in Configuration to load local logs.'
             });
           }
-
-          // Query user telemetry logs from Firestore
-          const logsQuery = query(
-            collection(db, 'users', firebaseUser.uid, 'logs'),
-            orderBy('timestamp', 'asc')
-          );
-          
-          const logsSnap = await getDocs(logsQuery);
-          const fbLogs: LogEntry[] = [];
-          logsSnap.forEach((d) => {
-            fbLogs.push({
-              ...(d.data() as Omit<LogEntry, 'id'>),
-              id: d.id
-            });
-          });
-
-          // Perform seamless automatic migration if Firestore has no logs but local storage has them
-          const localSavedLogs = localStorage.getItem('solar_logger_logs');
-          if (fbLogs.length === 0 && localSavedLogs) {
-            try {
-              const localLogs: LogEntry[] = JSON.parse(localSavedLogs);
-              if (localLogs.length > 0) {
-                console.log("Migrating local telemetry logs to Firestore database...", firebaseUser.uid);
-                const batch = writeBatch(db);
-                localLogs.forEach((log) => {
-                  const logDocRef = doc(db, 'users', firebaseUser.uid, 'logs', log.id);
-                  const { id, ...logData } = log;
-                  const cleanedLogData: Record<string, any> = {};
-                  Object.entries(logData).forEach(([key, val]) => {
-                    if (val !== undefined) {
-                      cleanedLogData[key] = val;
-                    }
-                  });
-                  batch.set(logDocRef, {
-                    ...cleanedLogData,
-                    userId: firebaseUser.uid
-                  });
-                });
-                await batch.commit();
-
-                // Reload from Firestore
-                const reloadedSnap = await getDocs(logsQuery);
-                const reloadedLogs: LogEntry[] = [];
-                reloadedSnap.forEach((d) => {
-                  reloadedLogs.push({
-                    ...(d.data() as Omit<LogEntry, 'id'>),
-                    id: d.id
-                  });
-                });
-                setLogs(reloadedLogs);
-              } else {
-                setLogs([]);
-              }
-            } catch (e) {
-              console.error("Migration error: ", e);
-              setLogs([]);
-            }
-          } else {
-            setLogs(fbLogs);
-          }
-        } catch (err) {
-          console.error("Firestore loading error: ", err);
-          handleFirestoreError(err, OperationType.GET, `users/${firebaseUser.uid}`);
+          return;
         }
-      } else {
-        setCurrentUser(null);
-        // Fallback to offline cached local storage logs
-        const saved = localStorage.getItem('solar_logger_logs');
-        if (saved) {
-          try {
-            setLogs(JSON.parse(saved));
-          } catch (e) {
-            console.error("Failed to load offline logs from local storage", e);
-            setLogs([]);
+        if (res.ok) {
+          const data = await res.json();
+          if (isMounted && Array.isArray(data.logs)) {
+            setLogs(data.logs);
           }
-        } else {
-          setLogs([]);
+        }
+      } catch (e) {
+        console.warn("Could not load from /api/logs, falling back to localStorage", e);
+        const saved = localStorage.getItem('solar_logger_logs');
+        if (saved && isMounted) {
+          try { setLogs(JSON.parse(saved)); } catch {}
         }
       }
-      setAuthLoading(false);
-    });
-    
-    return () => unsubscribe();
+    }
+
+    async function initApp() {
+      try {
+        const detected = await detectMode('');
+        if (!isMounted) return;
+
+        setRequiresToken(detected.requiresToken);
+
+        // If local mode is active on the server or forced locally
+        const activeMode: StorageMode = detected.mode === 'local' 
+          ? 'local' 
+          : (localStorage.getItem('solar_logger_storage_mode') as StorageMode) || detected.mode;
+        
+        setStorageMode(activeMode);
+
+        if (activeMode === 'local') {
+          await loadLocalLogs();
+          if (isMounted) setAuthLoading(false);
+          return;
+        }
+
+        // Firebase Mode: Listen for Auth changes and load configuration & logs
+        unsubscribeAuth = onAuthStateChanged(auth, async (firebaseUser) => {
+          if (!isMounted) return;
+          setAuthLoading(true);
+
+          if (firebaseUser) {
+            setCurrentUser(firebaseUser);
+            
+            // Load user settings from Firestore
+            const userDocRef = doc(db, 'users', firebaseUser.uid);
+            try {
+              const userDocSnap = await getDoc(userDocRef);
+              
+              if (userDocSnap.exists()) {
+                const userData = userDocSnap.data();
+                if (isMounted) {
+                  if (userData.systemMode) setSystemMode(userData.systemMode);
+                  if (userData.utilityRate !== undefined) setUtilityRate(userData.utilityRate);
+                  if (userData.systemCapacityW !== undefined) setSystemCapacityW(userData.systemCapacityW);
+                }
+              } else {
+                // Seed profile
+                await setDoc(userDocRef, {
+                  uid: firebaseUser.uid,
+                  email: firebaseUser.email || 'guest@sunnyside.local',
+                  displayName: firebaseUser.displayName || 'Solar Analyst',
+                  photoURL: firebaseUser.photoURL || '',
+                  systemMode,
+                  utilityRate,
+                  systemCapacityW,
+                  updatedAt: new Date().toISOString()
+                });
+              }
+
+              // Query user telemetry logs from Firestore
+              const logsQuery = query(
+                collection(db, 'users', firebaseUser.uid, 'logs'),
+                orderBy('timestamp', 'asc')
+              );
+              
+              const logsSnap = await getDocs(logsQuery);
+              const fbLogs: LogEntry[] = [];
+              logsSnap.forEach((d) => {
+                fbLogs.push({
+                  ...(d.data() as Omit<LogEntry, 'id'>),
+                  id: d.id
+                });
+              });
+
+              // Perform automatic migration if Firestore has no logs but local storage has them
+              const localSavedLogs = localStorage.getItem('solar_logger_logs');
+              if (fbLogs.length === 0 && localSavedLogs) {
+                try {
+                  const localLogs: LogEntry[] = JSON.parse(localSavedLogs);
+                  if (localLogs.length > 0) {
+                    const batch = writeBatch(db);
+                    localLogs.forEach((log) => {
+                      const logDocRef = doc(db, 'users', firebaseUser.uid, 'logs', log.id);
+                      const { id, ...logData } = log;
+                      const cleanedLogData: Record<string, any> = {};
+                      Object.entries(logData).forEach(([k, v]) => {
+                        if (v !== undefined) cleanedLogData[k] = v;
+                      });
+                      batch.set(logDocRef, {
+                        ...cleanedLogData,
+                        userId: firebaseUser.uid
+                      });
+                    });
+                    await batch.commit();
+
+                    const reloadedSnap = await getDocs(logsQuery);
+                    const reloadedLogs: LogEntry[] = [];
+                    reloadedSnap.forEach((d) => {
+                      reloadedLogs.push({
+                        ...(d.data() as Omit<LogEntry, 'id'>),
+                        id: d.id
+                      });
+                    });
+                    if (isMounted) setLogs(reloadedLogs);
+                  } else if (isMounted) {
+                    setLogs([]);
+                  }
+                } catch (e) {
+                  console.error("Migration notice: ", e);
+                  if (isMounted) setLogs([]);
+                }
+              } else if (isMounted) {
+                setLogs(fbLogs);
+              }
+            } catch (err: any) {
+              console.warn("Firestore access error:", err);
+              // Graceful fallback to cached logs without crashing
+              const saved = localStorage.getItem('solar_logger_logs');
+              if (saved && isMounted) {
+                try { setLogs(JSON.parse(saved)); } catch {}
+              }
+              if (err?.code === 'permission-denied' && isMounted) {
+                setAuthError(
+                  `Firestore denied access for users/${firebaseUser.uid}. Using local browser cache, or switch to LOCAL mode for self-hosted SQLite storage.`
+                );
+              }
+            }
+          } else {
+            setCurrentUser(null);
+            // Fallback to offline cached local storage logs
+            const saved = localStorage.getItem('solar_logger_logs');
+            if (saved && isMounted) {
+              try {
+                setLogs(JSON.parse(saved));
+              } catch (e) {
+                console.error("Failed to load offline logs from local storage", e);
+                setLogs([]);
+              }
+            } else if (isMounted) {
+              setLogs([]);
+            }
+          }
+          if (isMounted) setAuthLoading(false);
+        });
+      } catch (err) {
+        console.warn("Initialization error:", err);
+        if (isMounted) setAuthLoading(false);
+      }
+    }
+
+    initApp();
+    return () => {
+      isMounted = false;
+      if (unsubscribeAuth) unsubscribeAuth();
+    };
   }, []);
 
   // Save settings on changes
   const updateSystemMode = async (mode: 'grid-tied' | 'hybrid' | 'off-grid') => {
     setSystemMode(mode);
     localStorage.setItem('solar_logger_system_mode', mode);
-    if (auth.currentUser) {
+    if (storageMode !== 'local' && auth.currentUser) {
       try {
         await setDoc(doc(db, 'users', auth.currentUser.uid), {
           systemMode: mode,
@@ -206,7 +281,7 @@ export default function App() {
         }, { merge: true });
       } catch (err) {
         console.error("Failed to update system mode in Firestore", err);
-        handleFirestoreError(err, OperationType.UPDATE, `users/${auth.currentUser.uid}`);
+        setAuthError("Could not sync system mode to Firestore; saved locally.");
       }
     }
   };
@@ -214,7 +289,7 @@ export default function App() {
   const updateUtilityRate = async (rate: number) => {
     setUtilityRate(rate);
     localStorage.setItem('solar_logger_utility_rate', rate.toString());
-    if (auth.currentUser) {
+    if (storageMode !== 'local' && auth.currentUser) {
       try {
         await setDoc(doc(db, 'users', auth.currentUser.uid), {
           systemMode,
@@ -224,14 +299,13 @@ export default function App() {
         }, { merge: true });
       } catch (err) {
         console.error("Failed to update utility rate in Firestore", err);
-        handleFirestoreError(err, OperationType.UPDATE, `users/${auth.currentUser.uid}`);
       }
     }
   };
 
   const updateSystemCapacity = async (capacity: number) => {
     setSystemCapacityW(capacity);
-    if (auth.currentUser) {
+    if (storageMode !== 'local' && auth.currentUser) {
       try {
         await setDoc(doc(db, 'users', auth.currentUser.uid), {
           systemMode,
@@ -241,7 +315,6 @@ export default function App() {
         }, { merge: true });
       } catch (err) {
         console.error("Failed to update array capacity in Firestore", err);
-        handleFirestoreError(err, OperationType.UPDATE, `users/${auth.currentUser.uid}`);
       }
     }
   };
@@ -360,7 +433,12 @@ export default function App() {
         notes: modeNotes
       };
       
-      if (auth.currentUser) {
+      if (storageMode === 'local') {
+        apiFetch('/api/logs', {
+          method: 'POST',
+          body: JSON.stringify({ logs: [newLiveLog] })
+        }).catch(() => {});
+      } else if (auth.currentUser) {
         const { id, ...logData } = newLiveLog;
         const cleanedLogData: Record<string, any> = {};
         Object.entries(logData).forEach(([key, val]) => {
@@ -373,7 +451,7 @@ export default function App() {
           userId: auth.currentUser.uid
         }).catch(err => {
           console.error("Error saving live log to Firestore:", err);
-          handleFirestoreError(err, OperationType.WRITE, `users/${auth.currentUser?.uid}/logs/${newLiveLog.id}`);
+          setAuthError("Failed to sync live reading to Firestore (saved in local browser cache).");
         });
       }
 
@@ -387,7 +465,7 @@ export default function App() {
     }, 5000); // 5 seconds polling rate
 
     return () => clearInterval(interval);
-  }, [autoRefresh, systemMode, simulatedBatterySoC]);
+  }, [autoRefresh, systemMode, simulatedBatterySoC, storageMode]);
 
   // Save logs to local storage whenever they change (serves as a robust offline fallback)
   const saveLogs = async (updatedLogs: LogEntry[]) => {
@@ -410,7 +488,16 @@ export default function App() {
     );
     await saveLogs(updated);
 
-    if (auth.currentUser) {
+    if (storageMode === 'local') {
+      try {
+        await apiFetch('/api/logs', {
+          method: 'POST',
+          body: JSON.stringify({ logs: [log] })
+        });
+      } catch (err) {
+        console.warn("Local storage logging notice:", err);
+      }
+    } else if (auth.currentUser) {
       try {
         const { id, ...logData } = log;
         const cleanedLogData: Record<string, any> = {};
@@ -425,7 +512,7 @@ export default function App() {
         });
       } catch (err) {
         console.error("Failed to add log to Firestore:", err);
-        handleFirestoreError(err, OperationType.CREATE, `users/${auth.currentUser.uid}/logs/${logId}`);
+        setAuthError("Failed to write telemetry log to Firestore (saved locally).");
       }
     }
   };
@@ -435,12 +522,18 @@ export default function App() {
     const filtered = logs.filter(log => log.id !== id);
     await saveLogs(filtered);
 
-    if (auth.currentUser) {
+    if (storageMode === 'local') {
+      try {
+        await apiFetch(`/api/logs/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      } catch (err) {
+        console.warn("Local storage delete notice:", err);
+      }
+    } else if (auth.currentUser) {
       try {
         await deleteDoc(doc(db, 'users', auth.currentUser.uid, 'logs', id));
       } catch (err) {
         console.error("Failed to delete log from Firestore:", err);
-        handleFirestoreError(err, OperationType.DELETE, `users/${auth.currentUser.uid}/logs/${id}`);
+        setAuthError("Failed to delete record from Firestore.");
       }
     }
   };
@@ -449,7 +542,13 @@ export default function App() {
   const handleClearLogs = async () => {
     await saveLogs([]);
 
-    if (auth.currentUser) {
+    if (storageMode === 'local') {
+      try {
+        await apiFetch('/api/logs', { method: 'DELETE' });
+      } catch (err) {
+        console.warn("Local storage clear notice:", err);
+      }
+    } else if (auth.currentUser) {
       try {
         const logsSnap = await getDocs(collection(db, 'users', auth.currentUser.uid, 'logs'));
         const batch = writeBatch(db);
@@ -459,7 +558,7 @@ export default function App() {
         await batch.commit();
       } catch (err) {
         console.error("Failed to clear logs from Firestore:", err);
-        handleFirestoreError(err, OperationType.DELETE, `users/${auth.currentUser.uid}/logs`);
+        setAuthError("Failed to clear Firestore telemetry registry.");
       }
     }
   };
@@ -467,16 +566,27 @@ export default function App() {
   // Seed 48 hours of historical readings from our backend API
   const handleImportSeedLogs = async () => {
     setSeeding(true);
+    setUiNotice(null);
     try {
-      const res = await fetch(getApiUrl("/api/seed-logs"));
+      const res = await apiFetch("/api/seed-logs");
       if (!res.ok) {
-        throw new Error("Server failed to generate seed logs.");
+        const errPayload = await res.json().catch(() => ({}));
+        throw new Error(errPayload.error || `Server returned HTTP ${res.status} generating seed logs.`);
       }
       const data = await res.json();
       const seededLogs = data.logs as LogEntry[];
       await saveLogs(seededLogs);
 
-      if (auth.currentUser) {
+      if (storageMode === 'local') {
+        try {
+          await apiFetch('/api/logs', {
+            method: 'POST',
+            body: JSON.stringify({ logs: seededLogs })
+          });
+        } catch (err) {
+          console.warn("Local storage seed notice:", err);
+        }
+      } else if (auth.currentUser) {
         console.log("Seeding telemetry logs to Firestore for user:", auth.currentUser.uid);
         const batch = writeBatch(db);
         seededLogs.forEach((log) => {
@@ -496,12 +606,14 @@ export default function App() {
         try {
           await batch.commit();
         } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `users/${auth.currentUser.uid}/logs`);
+          console.error("Seed batch commit failed:", err);
+          setAuthError("Seeded locally, but Firestore batch write was denied. Check authentication.");
         }
       }
-    } catch (e) {
+      setUiNotice({ type: 'info', message: `Loaded ${seededLogs.length} 48-hour solar telemetry records.` });
+    } catch (e: any) {
       console.error(e);
-      alert("Failed to seed historical data. Please verify your connection.");
+      setUiNotice({ type: 'error', message: e?.message || "Failed to seed historical data. Please verify your server connection." });
     } finally {
       setSeeding(false);
     }
@@ -785,20 +897,26 @@ export default function App() {
     const fileReader = new FileReader();
     if (e.target.files && e.target.files[0]) {
       fileReader.readAsText(e.target.files[0], "UTF-8");
-      fileReader.onload = (event) => {
+      fileReader.onload = async (event) => {
         try {
           const parsed = JSON.parse(event.target?.result as string);
           if (Array.isArray(parsed) && parsed.every(item => item.solarWatts !== undefined && item.inverterWatts !== undefined)) {
             const merged = [...logs, ...parsed].filter((item, index, self) => 
               index === self.findIndex((t) => t.id === item.id)
             ).sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
-            saveLogs(merged);
-            alert(`Imported ${parsed.length} log records successfully.`);
+            await saveLogs(merged);
+            if (storageMode === 'local') {
+              await apiFetch('/api/logs', {
+                method: 'POST',
+                body: JSON.stringify({ logs: parsed })
+              }).catch(() => {});
+            }
+            setUiNotice({ type: 'info', message: `Imported ${parsed.length} telemetry records successfully.` });
           } else {
-            alert("Invalid log backup format. Missing required conversion metrics.");
+            setUiNotice({ type: 'error', message: "Invalid log backup format. Missing required conversion metrics." });
           }
-        } catch (err) {
-          alert("Failed to parse file. Ensure it is a valid JSON solar backup.");
+        } catch {
+          setUiNotice({ type: 'error', message: "Failed to parse file. Ensure it is a valid JSON solar backup." });
         }
       };
     }
@@ -820,14 +938,14 @@ export default function App() {
       };
     }
 
-    const totalInput = logs.reduce((sum, l) => sum + l.solarWatts, 0);
-    const totalOutput = logs.reduce((sum, l) => sum + l.inverterWatts, 0);
-    const avgEff = logs.reduce((sum, l) => sum + l.efficiency, 0) / logs.length;
-    const peakDC = Math.max(...logs.map(l => l.solarWatts));
-    const peakAC = Math.max(...logs.map(l => l.inverterWatts));
-    const peakDCAmps = Math.max(...logs.map(l => l.solarAmps));
-    const peakACAmps = Math.max(...logs.map(l => l.inverterAmps));
-    const totalLoss = logs.reduce((sum, l) => sum + l.lossWatts, 0);
+    const totalInput = logs.reduce((sum, l) => sum + (Number(l.solarWatts) || 0), 0);
+    const totalOutput = logs.reduce((sum, l) => sum + (Number(l.inverterWatts) || 0), 0);
+    const avgEff = logs.reduce((sum, l) => sum + (Number(l.efficiency) || 0), 0) / logs.length;
+    const peakDC = Math.max(...logs.map(l => Number(l.solarWatts) || 0));
+    const peakAC = Math.max(...logs.map(l => Number(l.inverterWatts) || 0));
+    const peakDCAmps = Math.max(...logs.map(l => Number(l.solarAmps) || 0));
+    const peakACAmps = Math.max(...logs.map(l => Number(l.inverterAmps) || 0));
+    const totalLoss = logs.reduce((sum, l) => sum + (Number(l.lossWatts) || 0), 0);
 
     return {
       totalLogs: logs.length,
@@ -846,11 +964,9 @@ export default function App() {
   const totalKWh = useMemo(() => {
     if (logs.length === 0) return 0;
     if (logs.length === 1) {
-      // If there is only one log, assume it has been active for an hour to show some immediate feedback
-      return Number(((logs[0].inverterWatts * 1) / 1000).toFixed(2));
+      return Number((((Number(logs[0].inverterWatts) || 0) * 1) / 1000).toFixed(2));
     }
     
-    // Sort chronologically
     const sorted = [...logs].sort(
       (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
     );
@@ -864,9 +980,8 @@ export default function App() {
       const timeDiffMs = currTime - prevTime;
       const hours = timeDiffMs / 3600000;
       
-      // Safety threshold: filter out massive chronological gaps (e.g., > 24 hours) or negative times
       if (hours > 0 && hours < 24) {
-        const avgWatts = (prev.inverterWatts + curr.inverterWatts) / 2;
+        const avgWatts = ((Number(prev.inverterWatts) || 0) + (Number(curr.inverterWatts) || 0)) / 2;
         sumKWh += (avgWatts * hours) / 1000;
       }
     }
@@ -986,9 +1101,34 @@ export default function App() {
               </>
             )}
 
-            {/* Firebase Auth Controls */}
+            {/* Storage Mode & Auth Controls */}
             <div className="flex items-center gap-2 border-l border-slate-800/80 pl-2 ml-1">
-              {authLoading ? (
+              {storageMode === 'local' ? (
+                <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5 bg-[#1A1C20] border border-amber-500/40 px-2.5 py-1.5">
+                    <Database size={13} className="text-amber-400" />
+                    <div className="hidden sm:flex flex-col text-left">
+                      <span className="text-[8px] font-bold text-white uppercase tracking-wider">
+                        LOCAL SQLITE
+                      </span>
+                      <span className="text-[7px] text-amber-400 font-bold uppercase tracking-widest mt-[-2px]">
+                        ● SELF-HOSTED (sunny.db)
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => {
+                      localStorage.setItem('solar_logger_storage_mode', 'firebase');
+                      setStorageMode('firebase');
+                      window.location.reload();
+                    }}
+                    className="text-[9px] font-mono font-bold text-slate-400 hover:text-white bg-[#1A1C20] hover:bg-slate-800 border border-slate-800 px-2.5 py-2 transition-all uppercase cursor-pointer"
+                    title="Switch to Cloud Sync mode"
+                  >
+                    CLOUD MODE
+                  </button>
+                </div>
+              ) : authLoading ? (
                 <div className="h-8 w-24 bg-[#1A1C20] border border-slate-800 animate-pulse flex items-center justify-center">
                   <span className="text-[8px] text-slate-500 font-bold uppercase tracking-wider">SYNCING...</span>
                 </div>
@@ -1018,6 +1158,17 @@ export default function App() {
                   >
                     <LogOut size={11} />
                     <span className="hidden sm:inline">DISCONNECT</span>
+                  </button>
+                  <button
+                    onClick={() => {
+                      localStorage.setItem('solar_logger_storage_mode', 'local');
+                      setStorageMode('local');
+                      window.location.reload();
+                    }}
+                    className="text-[9px] font-mono font-bold text-slate-400 hover:text-white bg-[#1A1C20] hover:bg-slate-800 border border-slate-800 px-2 py-2 transition-all uppercase cursor-pointer"
+                    title="Switch to Local SQLite storage mode"
+                  >
+                    LOCAL
                   </button>
                 </div>
               ) : (
@@ -1057,6 +1208,17 @@ export default function App() {
                   >
                     GUEST
                   </button>
+                  <button
+                    onClick={() => {
+                      localStorage.setItem('solar_logger_storage_mode', 'local');
+                      setStorageMode('local');
+                      window.location.reload();
+                    }}
+                    className="text-[9px] font-mono font-bold text-amber-400 hover:text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 px-2 py-2 transition-all uppercase cursor-pointer"
+                    title="Switch to Local SQLite mode (offline / self-hosted)"
+                  >
+                    LOCAL
+                  </button>
                 </div>
               )}
             </div>
@@ -1091,6 +1253,25 @@ export default function App() {
             <button
               onClick={() => setAuthError(null)}
               className="text-slate-500 hover:text-white uppercase font-bold text-[9px] px-2 py-1 border border-slate-800 bg-[#14161C] cursor-pointer"
+            >
+              DISMISS
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Inline Operation Notice Banner */}
+      {uiNotice && (
+        <div className="max-w-7xl mx-auto px-6 mt-4">
+          <div className={`p-3.5 text-xs flex items-center justify-between gap-3 border ${
+            uiNotice.type === 'error'
+              ? 'bg-red-500/10 border-red-500/30 text-red-300'
+              : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+          }`}>
+            <span className="font-mono">{uiNotice.message}</span>
+            <button
+              onClick={() => setUiNotice(null)}
+              className="text-slate-400 hover:text-white uppercase font-bold text-[9px] px-2 py-1 border border-slate-800 bg-[#14161C] cursor-pointer"
             >
               DISMISS
             </button>
@@ -1145,36 +1326,70 @@ export default function App() {
           </div>
         </div>
 
-        {/* Capacity configuration block */}
+        {/* Capacity & API Token configuration block */}
         {showConfig && (
-          <div className="p-5 bg-[#111318] border border-slate-800 flex flex-col sm:flex-row items-center justify-between gap-4">
-            <div className="flex items-start gap-3">
-              <div className="p-2 bg-[#1A1C20] border border-slate-800 text-slate-400 mt-1">
-                <ShieldCheck size={14} />
+          <div className="p-5 bg-[#111318] border border-slate-800 space-y-4">
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div className="p-2 bg-[#1A1C20] border border-slate-800 text-slate-400 mt-1">
+                  <ShieldCheck size={14} />
+                </div>
+                <div>
+                  <h3 className="text-xs font-bold text-white uppercase tracking-wider">HARDWARE MATRIX RATING</h3>
+                  <p className="text-[10px] text-slate-500 uppercase mt-0.5">Configure PV panel rating limits for efficiency index scaling</p>
+                </div>
               </div>
-              <div>
-                <h3 className="text-xs font-bold text-white uppercase tracking-wider">HARDWARE MATRIX RATING</h3>
-                <p className="text-[10px] text-slate-500 uppercase mt-0.5">Configure PV panel rating limits for efficiency index scaling</p>
+              <div className="flex items-center gap-3 w-full sm:w-auto">
+                <label className="text-[10px] font-bold text-slate-400 uppercase whitespace-nowrap">Capacity Limit:</label>
+                <div className="relative w-36">
+                  <input
+                    type="number"
+                    value={systemCapacityW}
+                    onChange={(e) => updateSystemCapacity(Math.max(100, parseInt(e.target.value) || 0))}
+                    className="w-full text-xs font-mono font-bold bg-[#1A1C20] text-white border border-slate-800 pl-3 pr-10 py-2 focus:outline-none focus:border-yellow-500"
+                  />
+                  <span className="absolute right-3 top-2.5 text-[9px] font-bold text-slate-500">W</span>
+                </div>
+                <button
+                  onClick={() => setShowConfig(false)}
+                  className="text-[10px] font-bold bg-yellow-500 hover:bg-yellow-400 text-slate-950 px-4 py-2 transition-all uppercase cursor-pointer"
+                >
+                  COMMIT
+                </button>
               </div>
             </div>
-            <div className="flex items-center gap-3 w-full sm:w-auto">
-              <label className="text-[10px] font-bold text-slate-400 uppercase whitespace-nowrap">Capacity Limit:</label>
-              <div className="relative w-36">
-                <input
-                  type="number"
-                  value={systemCapacityW}
-                  onChange={(e) => updateSystemCapacity(Math.max(100, parseInt(e.target.value) || 0))}
-                  className="w-full text-xs font-mono font-bold bg-[#1A1C20] text-white border border-slate-800 pl-3 pr-10 py-2 focus:outline-none focus:border-yellow-500"
-                />
-                <span className="absolute right-3 top-2.5 text-[9px] font-bold text-slate-500">W</span>
+
+            {requiresToken && (
+              <div className="pt-4 border-t border-slate-800/80 flex flex-col sm:flex-row items-center justify-between gap-4">
+                <div className="flex items-start gap-3">
+                  <div className="p-2 bg-[#1A1C20] border border-slate-800 text-amber-400 mt-1">
+                    <Lock size={14} />
+                  </div>
+                  <div>
+                    <h4 className="text-xs font-bold text-amber-300 uppercase tracking-wider">LAN API BEARER TOKEN</h4>
+                    <p className="text-[10px] text-slate-500 uppercase mt-0.5">Server enforces API_TOKEN; enter token to authenticate /api/* requests</p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 w-full sm:w-auto">
+                  <input
+                    type="password"
+                    value={apiTokenInput}
+                    onChange={(e) => setApiTokenInput(e.target.value)}
+                    placeholder="Paste API_TOKEN..."
+                    className="w-full sm:w-56 text-xs font-mono bg-[#1A1C20] text-white border border-slate-800 px-3 py-2 focus:outline-none focus:border-amber-500"
+                  />
+                  <button
+                    onClick={() => {
+                      localStorage.setItem('sunny_api_token', apiTokenInput.trim());
+                      window.location.reload();
+                    }}
+                    className="text-[10px] font-bold bg-amber-500 hover:bg-amber-400 text-slate-950 px-4 py-2 transition-all uppercase cursor-pointer whitespace-nowrap"
+                  >
+                    SAVE TOKEN
+                  </button>
+                </div>
               </div>
-              <button
-                onClick={() => setShowConfig(false)}
-                className="text-[10px] font-bold bg-yellow-500 hover:bg-yellow-400 text-slate-950 px-4 py-2 transition-all uppercase"
-              >
-                COMMIT
-              </button>
-            </div>
+            )}
           </div>
         )}
 
@@ -1183,48 +1398,48 @@ export default function App() {
           {/* Gauge 1: Solar input */}
           <MetricCard
             title="Solar panel production (DC)"
-            value={latestLog ? latestLog.solarWatts.toLocaleString() : "0"}
+            value={latestLog ? (latestLog.solarWatts ?? 0).toLocaleString() : "0"}
             unit="W"
             icon={Sun}
             iconColor="text-yellow-500"
             iconBg="bg-yellow-500/10"
-            description={latestLog ? `V: ${latestLog.solarVolts.toFixed(1)}V  ·  A: ${latestLog.solarAmps.toFixed(2)}A` : "NO READINGS REGISTERED"}
+            description={latestLog ? `V: ${(latestLog.solarVolts ?? 0).toFixed(1)}V  ·  A: ${(latestLog.solarAmps ?? 0).toFixed(2)}A` : "NO READINGS REGISTERED"}
           >
             <div className="flex justify-between items-center text-[10px] text-slate-500">
               <span className="uppercase">PEAK DC PRODUCTION:</span>
-              <span className="font-bold text-slate-200">{stats.peakSolarWatts.toLocaleString()} W</span>
+              <span className="font-bold text-slate-200">{(stats.peakSolarWatts ?? 0).toLocaleString()} W</span>
             </div>
             <div className="flex justify-between items-center text-[10px] text-slate-500 mt-1.5">
               <span className="uppercase">AVERAGE DC CURRENT:</span>
-              <span className="font-bold text-slate-200">{stats.avgSolarWatts.toLocaleString()} W</span>
+              <span className="font-bold text-slate-200">{(stats.avgSolarWatts ?? 0).toLocaleString()} W</span>
             </div>
           </MetricCard>
 
           {/* Gauge 2: Inverter Output */}
           <MetricCard
             title={systemMode === 'grid-tied' ? "Inverter Grid Output (AC)" : "Inverter Load Output (AC)"}
-            value={latestLog ? latestLog.inverterWatts.toLocaleString() : "0"}
+            value={latestLog ? (latestLog.inverterWatts ?? 0).toLocaleString() : "0"}
             unit="W"
             icon={Zap}
             iconColor="text-emerald-400"
             iconBg="bg-emerald-500/10"
-            description={latestLog ? `V: ${latestLog.inverterVolts.toFixed(1)}V  ·  A: ${latestLog.inverterAmps.toFixed(2)}A` : "NO READINGS REGISTERED"}
+            description={latestLog ? `V: ${(latestLog.inverterVolts ?? 0).toFixed(1)}V  ·  A: ${(latestLog.inverterAmps ?? 0).toFixed(2)}A` : "NO READINGS REGISTERED"}
           >
             <div className="flex justify-between items-center text-[10px] text-slate-500">
               <span className="uppercase">PEAK AC LOAD:</span>
-              <span className="font-bold text-slate-200">{stats.peakInverterWatts.toLocaleString()} W</span>
+              <span className="font-bold text-slate-200">{(stats.peakInverterWatts ?? 0).toLocaleString()} W</span>
             </div>
             <div className="flex justify-between items-center text-[10px] text-slate-500 mt-1.5">
               <span className="uppercase">AVERAGE AC LOAD:</span>
-              <span className="font-bold text-slate-200">{stats.avgInverterWatts.toLocaleString()} W</span>
+              <span className="font-bold text-slate-200">{(stats.avgInverterWatts ?? 0).toLocaleString()} W</span>
             </div>
           </MetricCard>
 
           {/* Gauge 3: Efficiency Circular Gauge */}
           <EfficiencyGauge
             title="Inverter Conversion Efficiency"
-            value={latestLog ? latestLog.efficiency : stats.avgEfficiency}
-            lossW={latestLog ? latestLog.lossWatts : (logs.length > 0 ? Math.round(stats.totalLossWatts / logs.length) : 0)}
+            value={latestLog ? (latestLog.efficiency ?? 0) : stats.avgEfficiency}
+            lossW={latestLog ? (latestLog.lossWatts ?? 0) : (logs.length > 0 ? Math.round(stats.totalLossWatts / logs.length) : 0)}
           />
 
           {/* Gauge 4: Battery Storage (Conditional for Hybrid/Off-Grid) */}

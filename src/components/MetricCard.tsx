@@ -93,6 +93,9 @@ export const EfficiencyGauge: React.FC<SemiGaugeProps> = ({ value, title, lossW 
   const circumference = normalizedRadius * 2 * Math.PI;
   const strokeDashoffset = circumference - (Math.min(100, Math.max(0, value)) / 100) * circumference;
 
+  const safeValue = Number.isFinite(value) ? value : 0;
+  const safeLossW = Number.isFinite(lossW) ? lossW : 0;
+
   return (
     <div className="bg-[#111318] border border-slate-800 p-5 flex flex-col sm:flex-row items-center justify-between gap-6 h-full">
       <div className="flex-1 w-full">
@@ -101,14 +104,14 @@ export const EfficiencyGauge: React.FC<SemiGaugeProps> = ({ value, title, lossW 
         </div>
         
         <div className="flex items-baseline gap-2 mt-2">
-          <span className="text-4xl font-mono text-white tracking-tighter">{value.toFixed(1)}%</span>
+          <span className="text-4xl font-mono text-white tracking-tighter">{safeValue.toFixed(1)}%</span>
           <span className={`text-[8px] font-mono px-2 py-0.5 border ${badgeBg}`}>
             {badgeText}
           </span>
         </div>
         
         <p className="text-[10px] text-slate-500 mt-4 uppercase">
-          CONVERSION LOSS: <span className="text-rose-400 font-mono font-bold">{lossW.toLocaleString()} W</span>
+          CONVERSION LOSS: <span className="text-rose-400 font-mono font-bold">{safeLossW.toLocaleString()} W</span>
         </p>
       </div>
 

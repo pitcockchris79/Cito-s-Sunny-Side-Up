@@ -246,24 +246,24 @@ export const LogTable: React.FC<LogTableProps> = ({ logs, onDeleteLog, onClearLo
 
                     {/* Solar DC */}
                     <td className="py-3 px-4">
-                      <div className="font-bold text-yellow-500">{log.solarWatts.toLocaleString()} W</div>
+                      <div className="font-bold text-yellow-500">{(log.solarWatts ?? 0).toLocaleString()} W</div>
                       <div className="text-[9px] text-slate-500 mt-0.5">
-                        {log.solarVolts.toFixed(1)}V · {log.solarAmps.toFixed(2)}A
+                        {(log.solarVolts ?? 0).toFixed(1)}V · {(log.solarAmps ?? 0).toFixed(2)}A
                       </div>
                     </td>
 
                     {/* Inverter AC */}
                     <td className="py-3 px-4">
-                      <div className="font-bold text-emerald-400">{log.inverterWatts.toLocaleString()} W</div>
+                      <div className="font-bold text-emerald-400">{(log.inverterWatts ?? 0).toLocaleString()} W</div>
                       <div className="text-[9px] text-slate-500 mt-0.5">
-                        {log.inverterVolts.toFixed(1)}V · {log.inverterAmps.toFixed(2)}A
+                        {(log.inverterVolts ?? 0).toFixed(1)}V · {(log.inverterAmps ?? 0).toFixed(2)}A
                       </div>
                     </td>
 
                     {/* Efficiency */}
                     <td className="py-3 px-4">
-                      <span className={`inline-flex px-1.5 py-0.5 border font-bold ${getEfficiencyBadgeClass(log.efficiency)}`}>
-                        {log.efficiency.toFixed(1)}%
+                      <span className={`inline-flex px-1.5 py-0.5 border font-bold ${getEfficiencyBadgeClass(log.efficiency ?? 0)}`}>
+                        {(log.efficiency ?? 0).toFixed(1)}%
                       </span>
                     </td>
 

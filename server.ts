@@ -1,4 +1,6 @@
 import express from "express";
+import http from "http";
+import fs from "fs";
 import path from "path";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
@@ -6,12 +8,30 @@ import dotenv from "dotenv";
 import { createStorage } from "./server/storage.js";
 import { InverterPoller, buildSource, pollerConfigFromEnv } from "./server/poller.js";
 
-dotenv.config();
+const envFiles = ['.env.local', '.env'].filter(p => fs.existsSync(path.resolve(process.cwd(), p)));
+if (envFiles.length > 0) {
+  dotenv.config({ path: envFiles });
+} else {
+  dotenv.config();
+}
 
 const app = express();
-const PORT = 3000;
+const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
+const API_TOKEN = (process.env.API_TOKEN || '').trim();
+const HOST = process.env.HOST || '0.0.0.0';
 
-app.use(express.json());
+app.use(express.json({ limit: '5mb' }));
+
+// Optional Bearer token check (enforced only when API_TOKEN is configured)
+const requireAuth: express.RequestHandler = (req, res, next) => {
+  if (!API_TOKEN) return next();
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  if (token !== API_TOKEN) {
+    return res.status(401).json({ error: 'Unauthorized: invalid or missing Bearer token.' });
+  }
+  next();
+};
 
 const storageMode = (process.env.STORAGE_MODE || 'firebase').toLowerCase();
 const storage = createStorage({
@@ -141,8 +161,17 @@ const generateSeedData = () => {
   );
 };
 
+// Public Health endpoint
+app.get("/api/health", (req, res) => {
+  res.json({
+    ok: true,
+    mode: storageMode === 'local' ? 'local' : 'firebase',
+    ts: new Date().toISOString(),
+  });
+});
+
 // Seed endpoint
-app.get("/api/seed-logs", (req, res) => {
+app.get("/api/seed-logs", requireAuth, (req, res) => {
   try {
     const seedData = generateSeedData();
     res.json({ logs: seedData });
@@ -151,17 +180,17 @@ app.get("/api/seed-logs", (req, res) => {
   }
 });
 
-// Storage mode bootstrap
+// Storage mode bootstrap (public)
 app.get("/api/bootstrap", (req, res) => {
   res.json({
     mode: storageMode === 'local' ? 'local' : 'firebase',
     apiBase: '',
-    requiresToken: false,
+    requiresToken: Boolean(API_TOKEN),
   });
 });
 
 // Telemetry logs CRUD endpoints (works for local SQLite mode and USB serial ingestion)
-app.get("/api/logs", (req, res) => {
+app.get("/api/logs", requireAuth, (req, res) => {
   try {
     if (storage.mode === 'local') {
       const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : undefined;
@@ -174,7 +203,7 @@ app.get("/api/logs", (req, res) => {
   }
 });
 
-app.post("/api/logs", (req, res) => {
+app.post("/api/logs", requireAuth, (req, res) => {
   try {
     const { logs } = req.body;
     if (!Array.isArray(logs)) {
@@ -190,7 +219,7 @@ app.post("/api/logs", (req, res) => {
   }
 });
 
-app.delete("/api/logs/:id", (req, res) => {
+app.delete("/api/logs/:id", requireAuth, (req, res) => {
   try {
     if (storage.mode === 'local') {
       storage.deleteLog(req.params.id);
@@ -201,7 +230,7 @@ app.delete("/api/logs/:id", (req, res) => {
   }
 });
 
-app.delete("/api/logs", (req, res) => {
+app.delete("/api/logs", requireAuth, (req, res) => {
   try {
     if (storage.mode === 'local') {
       storage.deleteAllLogs();
@@ -219,8 +248,23 @@ app.get("/api/poller/status", (req, res) => {
   res.json(poller.status());
 });
 
+app.post("/api/poller/tick", requireAuth, async (req, res) => {
+  try {
+    if (poller) {
+      const result = await poller.tickOnce();
+      return res.json(result);
+    }
+    const source = buildSource(pollerConfig);
+    const tempPoller = new InverterPoller(source, storage, pollerConfig.intervalMs);
+    const result = await tempPoller.tickOnce();
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err.message || "Poller tick failed" });
+  }
+});
+
 // AI analysis endpoint using Gemini
-app.post("/api/analyze-performance", async (req, res) => {
+app.post("/api/analyze-performance", requireAuth, async (req, res) => {
   try {
     const { logs, systemCapacityW } = req.body;
 
@@ -320,7 +364,7 @@ Keep your language clear, encouraging, and authoritative. Do not use generic pla
     `;
 
     const response = await ai.models.generateContent({
-      model: "gemini-3.5-flash",
+      model: "gemini-4-hydrogen",
       contents: prompt,
       config: {
         systemInstruction: "You are Sunny Side Up, a smart AI diagnostic engineer for solar energy systems and grid-tie/hybrid inverters.",
@@ -341,24 +385,32 @@ Keep your language clear, encouraging, and authoritative. Do not use generic pla
 
 // Vite middleware setup or production static files serving
 async function startServer() {
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV !== "production") {
     console.log("Starting server in DEVELOPMENT mode with Vite Middleware...");
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+      },
       appType: "spa",
     });
     app.use(vite.middlewares);
   } else {
     console.log("Starting server in PRODUCTION mode...");
     const distPath = path.join(process.cwd(), 'dist');
+    app.use('/api', (_req, res) => {
+      res.status(404).json({ error: 'API endpoint not found' });
+    });
     app.use(express.static(distPath));
     app.get('*', (req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Solar Logger Server running on port ${PORT}`);
+  httpServer.listen(PORT, HOST, () => {
+    console.log(`Solar Logger Server running on http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT} (mode: ${storageMode})`);
   });
 }
 

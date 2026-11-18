@@ -1,114 +1,156 @@
 # ☀️ Sunny Side Up
 
-A self-hosted solar inverter monitor with AI-powered diagnostics.
+A self-hosted solar inverter monitor with AI-powered diagnostics, direct USB cable telemetry, and multi-tier IoT integration.
 
-Track your PV array output, conversion efficiency, and battery state-of-charge from a local dashboard. Server-side storage keeps telemetry on your network; the bundled Gemini analyzer turns the logs into a plain-English health report.
+Track your PV array output, conversion efficiency, and battery state-of-charge from a local or cloud-synced dashboard. Server-side storage keeps telemetry private on your network, the direct browser **Web Serial link** lets you plug your laptop straight into your inverter via a standard USB printer cable, and the bundled Gemini analyzer turns telemetry logs into plain-English diagnostic and optimization reports.
 
-## What this actually does today
+---
 
-- 📊 **DC/AC telemetry logging** — volts, amps, watts, efficiency, panel temperature, grid frequency, battery state-of-charge
-- 🤖 **Gemini AI diagnostic reports** — efficiency analysis, anomaly detection, optimization recommendations
-- 📈 **Charts + log table + PDF export** — full historical view via Recharts and jsPDF
-- 🛡️ **Bearer-authenticated API** — every `/api/*` route (except `/api/health` + `/api/bootstrap`) requires an `API_TOKEN`
-- 🗄️ **Two storage modes** — Firebase (current default) for cross-device sync, or local SQLite via `STORAGE_MODE=local` for self-hosting
-- 📱 **Cross-platform** — web app + optional Tauri desktop bundle (Windows / Mac / Linux)
+## ⚡ What Sunny Side Up Does Today
 
-## What this does NOT do yet
+- 🔌 **Direct USB Printer Cable Connection (Web Serial API)** — Plug a standard USB Type-A to Type-B printer cable from your laptop into your hybrid inverter (e.g. PowMr 24VDC 3000W, 80A MPPT, 120VAC). Click **"USB DIRECT LINK"** in Chrome, Edge, or Brave to stream and parse raw Modbus RTU / QPIGS frames directly into the dashboard with **zero drivers, external transceivers, or server processes needed**.
+- 📊 **Real-Time DC/AC Telemetry Ingestion** — Solar DC volts, amps, watts, inverter AC volts, amps, watts, conversion efficiency %, thermal dissipation loss (W), panel temperature, grid frequency (60Hz), and 24V/48V battery State-of-Charge (SoC).
+- 🤖 **Gemini AI Diagnostic Reports** — Automated expert engineering review: system topology assessment (grid-tied, hybrid, off-grid), conversion curves, battery health, thermal throttling detection, and actionable optimization steps.
+- 📈 **Interactive Visual Analytics & Historical Registry** — Recharts dynamic power curve timelines, conversion efficiency gauges, loss ledgers, and printable PDF technical telemetry index reports.
+- 💻 **Desktop Standalone Application & PWA** — 1-click install as a standalone desktop app with dedicated desktop icon via progressive web app (PWA) or optional Tauri native build.
+- 🌐 **10 Supported Connection Topologies** — Interactive explorer documenting PowMr USB Direct, Modbus RS-485, Analog ADS1115 I2C ADC, Wi-Fi Station (STA), Wi-Fi SoftAP, MQTT, Local Poller, Cloud Firestore, JSON Backup/Restore, and Desktop Tauri.
+- 🗄️ **Dual Storage Architecture** — Cloud Firestore for seamless cross-device synchronization, or local SQLite via `STORAGE_MODE=local` (`node:sqlite`) for 100% offline self-hosting.
+- 🧪 **Unit Test Suite** — Fully verified pure calculation engine (`tests/metrics.test.ts`) tested with Vitest.
 
-- ❌ **No live Modbus / RS-485 polling client** — the ESP32-S3 + RS-485 integration referenced in `HARDWARE_INTEGRATION_GUIDE.md` is *documentation*, not a working pipeline. There **is** now a server-side HTTP poller (`server/poller.ts`, enabled with `POLLER_ENABLED=true POLLER_SOURCE=http POLLER_URL=...`) that polls an ESP32 over HTTP and persists via `/api/logs`. The right shape is: ESP32 firmware exposes a small JSON endpoint over LAN, this poller pulls it. Modbus RTU over a USB-RS485 adapter is intentionally out of scope here.
-- ✅ **Self-hosted from the frontend** — done; `App.tsx` routes through the dataLayer, so `STORAGE_MODE=local` is end-to-end SQLite.
+---
 
-## Quick start (local self-hosted)
+## 🔌 Hardware Connection Options
+
+### Option 1: PowMr 24V 3000W Direct USB Cable (Simplest — 0 Transceivers!)
+Connect your laptop directly to the PowMr 24V 3000W Inverter (POW-LVM3K-24V / POW-HVM3.2M-24V):
+1. Plug the **USB Type-B** end of a standard USB printer cable into the inverter's bottom communication port.
+2. Plug the **USB Type-A** end into your laptop.
+3. Open Sunny Side Up in Google Chrome, Microsoft Edge, Opera, or Brave.
+4. Click **`USB DIRECT LINK`** in the top navigation bar or inside **Scenario A2** in the hardware section.
+5. Select **9600 BAUD** and click **Connect USB Cable**.
+6. The app negotiates the serial stream, decodes holding registers (`0x0100`–`0x0115` or `QPIGS`), displays the live packet buffer, and streams live telemetry into the dashboard automatically.
+
+> ⚠️ **Ground Loop Safety Note**: When connecting a laptop to an inverter whose 24V battery negative is grounded, run the laptop on its internal battery or insert an **ADuM3160 USB galvanic isolator** ($9) inline to protect the laptop's USB controller from ground potential differentials.
+
+### Option 2: Standalone CLI Background Bridges
+For headless Linux servers, Raspberry Pis, or background Windows services:
+- **Python Bridge**: `python scripts/powmr_usb_bridge.py --port COM3` (or `/dev/ttyUSB0`)
+  - Requirements: `pip install pyserial requests`
+- **Node.js Bridge**: `node scripts/powmr_usb_bridge.mjs --port COM3`
+  - Requirements: `npm install serialport`
+
+### Option 3: ESP32 IoT Wi-Fi Gateway (Modbus RS-485 or Analog)
+- **Scenario A1 (Modbus RS-485)**: ESP32 connected to MAX485 transceiver querying inverter holding registers over balanced twisted-pair wires.
+- **Scenario B (Direct Analog)**: 16-bit Texas Instruments ADS1115 ADC with precision resistive voltage dividers (100kΩ / 3.3kΩ for 72V max PV), ACS758 isolated Hall current sensor, and SCT-013 AC current clamp.
+- Full schematic diagrams, wiring BOMs, and Arduino C++ firmware are accessible directly in the in-app **Hardware Integration** panel and [`HARDWARE_INTEGRATION_GUIDE.md`](HARDWARE_INTEGRATION_GUIDE.md).
+
+---
+
+## 🚀 One-Liner Install (Recommended)
+
+Run this single command on Linux, macOS, or WSL to automatically verify Node.js, clone/update the repo, install dependencies cleanly, configure `.env.local` (`STORAGE_MODE=local`), build & test, create a **Desktop icon** + `sunny-side-up` command, and open the dashboard at **`http://localhost:3000`**:
 
 ```bash
-git clone https://github.com/pitcockchris79/Cito-s-Sunny-Side-Up.git
-cd Cito-s-Sunny-Side-Up
-npm install
-cp .env.example .env.local
-# Edit .env.local:
-#   GEMINI_API_KEY=<your Gemini key from https://aistudio.google.com/apikey>
-#   STORAGE_MODE=local          # opt into server-side SQLite
-#   API_TOKEN=$(openssl rand -hex 32)   # require bearer for /api/* on LAN
-#   HOST=127.0.0.1              # loopback unless you set HOST above
-npm run dev
-# Open http://localhost:3100
+curl -fsSL https://raw.githubusercontent.com/pitcockchris79/Cito-s-Sunny-Side-Up/main/install.sh | bash
 ```
 
-For LAN/Tailscale exposure, set `API_TOKEN` and `HOST` (or leave it default-derive 0.0.0.0 from `API_TOKEN`). The frontend needs the same `API_TOKEN` at runtime — either as `VITE_API_TOKEN` at build time or as `localStorage.setItem('sunny_api_token', '...')` from a browser console once the page is loaded.
+**Or if you already cloned the repository locally:**
+```bash
+bash install.sh
+# Or via npm: npm run setup
+```
 
-For Firebase mode (default), leave `STORAGE_MODE=firebase` and skip the local-database wiring; the existing Firestore path runs unchanged. The `/api/logs` endpoints will return `501` with a hint message.
+Useful installer flags (append `| bash -s -- ...` for the curl one-liner):
+- `--port 3000` — Custom server port (default `3000`)
+- `--mode local|firebase` — Default `local` (SQLite/JSON) or `firebase` (Cloud Sync)
+- `--gemini-key YOUR_KEY` — Write `GEMINI_API_KEY` into `.env.local`
+- `--no-start` — Install, build, test, and create desktop shortcut without launching immediately
 
-## Configuration
+---
 
-Everything is environment-driven. Copy `.env.example` to `.env.local` and edit.
+## 🛠️ Manual Development Setup
 
-| Variable          | Default                | Purpose                                                     |
-| ----------------- | ---------------------- | ----------------------------------------------------------- |
-| `GEMINI_API_KEY`  | *(unset)*              | Required for `/api/analyze-performance`.                    |
-| `STORAGE_MODE`    | `firebase`             | `firebase` (frontend-direct Firestore) or `local` (server SQLite). |
-| `SQLITE_PATH`     | `./data/sunny.db`      | SQLite file location when `STORAGE_MODE=local`.              |
-| `API_TOKEN`       | *(unset)*              | Bearer token required for all `/api/*` (except health + bootstrap). |
-| `HOST`            | `127.0.0.1` / `0.0.0.0` | Bind address. Defaults to loopback when `API_TOKEN` is empty, `0.0.0.0` when set. |
-| `PORT`            | `3100`                 | Express port. (Avoids 3000, which Open WebUI and many Node tools use.) |
-| `VITE_API_BASE`   | *(unset)*              | Build-time override for the API base URL (Tailscale / hosted). |
-| `POLLER_ENABLED`  | `false`                | `true` to start the server-side inverter poller. |
-| `POLLER_SOURCE`   | `dummy`                | `dummy` (no hardware) or `http` (poll a URL). |
-| `POLLER_URL`      | *(unset)*              | URL the HTTP source polls (e.g. `http://esp32.local/inverter`). |
-| `POLLER_INTERVAL_MS` | `10000`             | Polling cadence in milliseconds. |
-| `POLLER_SYSTEM_MODE` | `hybrid`              | System mode tagged onto dummy readings. |
+```bash
+# Clone the repository
+git clone https://github.com/pitcockchris79/Cito-s-Sunny-Side-Up.git
+cd Cito-s-Sunny-Side-Up
 
-**Bearer-token rule**: when `API_TOKEN` is empty, all `/api/*` requests pass through (development convenience). When set, the server binds `0.0.0.0` by default and every protected route returns `401` without a matching `Authorization: Bearer <token>` header.
+# Install dependencies
+npm install
 
-## API surface
+# Configure environment (.env.local is loaded automatically)
+cp .env.example .env.local
 
-Public, no auth required:
+# Run automated unit tests
+npm test
 
-- `GET /api/health`    — `{ ok: true, mode, ts }`
-- `GET /api/bootstrap` — `{ mode, apiBase, requiresToken, version }`
-- `GET /api/poller/status` — `{ enabled, running, source, lastReadingAt, lastError, tickCount }` (always public for visibility)
+# Start the dev server on http://localhost:3000
+npm run dev
+```
 
-Bearer-protected:
+---
 
-- `POST /api/poller/tick`     — force one poller fetch + persist (useful for testing)
-- `GET  /api/seed-logs`         — 48 h of synthetic telemetry for demos
-- `POST /api/analyze-performance` — run a Gemini diagnostic on the supplied logs
-- `GET  /api/logs`              — list persisted logs (`STORAGE_MODE=local` only)
-- `POST /api/logs`              — body `{ logs: LogEntry[] }`; transactional upsert (`STORAGE_MODE=local` only)
-- `DELETE /api/logs/:id`        — delete one log (`STORAGE_MODE=local` only)
-- `DELETE /api/logs`            — clear all logs (`STORAGE_MODE=local` only)
+## ⚙️ Configuration Reference
 
-In `STORAGE_MODE=firebase`, the four `/api/logs` routes return `501` with the message to flip the env.
+Settings are loaded automatically from **`.env.local`** (highest priority) or `.env` (see `.env.example`):
 
-## Hardware integration
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `GEMINI_API_KEY` | *(unset)* | Google Gemini API key for automated AI diagnostic performance reports. |
+| `STORAGE_MODE` | `local` *(via installer)* / `firebase` | `local` for SQLite (`node:sqlite` + JSON fallback) or `firebase` for Firestore cloud sync. |
+| `SQLITE_PATH` | `./data/sunny.db` | File path for SQLite database when `STORAGE_MODE=local`. |
+| `API_TOKEN` | *(unset)* | Optional Bearer token for `/api/*` authentication on LAN (configurable in UI Config panel). |
+| `PORT` | `3000` | Port for the Express server + Vite middleware. |
+| `HOST` | `0.0.0.0` (`127.0.0.1` via installer) | Bind interface address (`127.0.0.1` loopback or `0.0.0.0` LAN). |
+| `POLLER_ENABLED` | `false` | Set to `true` to activate the server-side inverter poller. |
+| `POLLER_SOURCE` | `dummy` | Background poller source: `dummy` (synthetic curve) or `http` (ESP32 JSON endpoint). |
+| `POLLER_URL` | *(unset)* | Upstream URL for HTTP poller (e.g. `http://192.168.1.150/api/telemetry`). |
+| `POLLER_INTERVAL_MS`| `10000` | Polling cadence in milliseconds. |
+| `POLLER_SYSTEM_MODE`| `hybrid` | System topology tag (`grid-tied`, `hybrid`, `off-grid`). |
 
-The full BOM, wiring diagrams, and ESP32 firmware sketches live in [`HARDWARE_INTEGRATION_GUIDE.md`](HARDWARE_INTEGRATION_GUIDE.md).
+---
 
-**Server-side HTTP poller** (`server/poller.ts`) is the simplest path to live data:
+## 📡 API Surface
 
-1. Flash the ESP32 with firmware that exposes a JSON endpoint like `http://esp32.local/inverter` returning partial LogEntry fields (`solarVolts`, `solarAmps`, etc.).
-2. On the server, set `POLLER_ENABLED=true POLLER_SOURCE=http POLLER_URL=http://esp32.local/inverter POLLER_INTERVAL_MS=10000` and restart.
-3. The poller fetches every N ms, persists via `/api/logs`. The dashboard updates from SQLite on its next refresh.
+### Public Endpoints
+- `GET  /api/bootstrap` — Storage mode detection (`{ mode: 'firebase' | 'local', apiBase: '' }`).
+- `GET  /api/seed-logs` — Generates a realistic 48-hour solar diurnal telemetry dataset for instant testing.
+- `GET  /api/poller/status` — Current status of background poller daemon.
 
-See `server/poller.ts` for the source interface; `DummyInverterSource` is the no-hardware reference impl.
+### Telemetry & Ingestion Endpoints
+- `GET    /api/logs` — Retrieve telemetry logs (supports `?limit=N` for local SQLite mode).
+- `POST   /api/logs` — Ingest telemetry records from USB bridge, ESP32, or poller (`{ logs: [LogEntry] }`).
+- `DELETE /api/logs/:id` — Delete a specific telemetry record.
+- `DELETE /api/logs` — Clear all telemetry logs.
+- `POST   /api/analyze-performance` — Run Gemini AI solar engineering diagnostic on telemetry records.
 
-**Modbus RTU over a USB-RS485 adapter** is intentionally not implemented — it's the wrong place to do it on a server. The recommended architecture is: ESP32 <-> inverter (Modbus RTU), ESP32 <-> LAN (HTTP JSON), Sunny Side Up poller <-> ESP32 (HTTP).
+---
 
-## Stack
+## 🖥️ Desktop Installation
 
-- **Frontend:** React 19 + Vite + TypeScript + Tailwind 4 + Recharts + jsPDF
-- **Backend:** Express + (Vite middleware in dev / static files in prod)
-- **Storage:** Firestore (default) **or** SQLite via `node:sqlite` (no native build)
-- **AI:** Google Gemini via `@google/genai`
-- **Desktop:** Tauri (optional). To build it against your self-hosted server (not the cloud default):
+### Progressive Web App (PWA)
+1. Open the application in Google Chrome, Microsoft Edge, or Safari.
+2. Click **`INSTALL APP`** in the top navigation bar (or the browser install icon in the address bar).
+3. Sunny Side Up installs with a dedicated high-resolution solar desktop icon and launches in an isolated, frameless window.
 
-  ```bash
-  # Tailscale/MagicDNS host or LAN IP of the box running server.ts
-  export TAILNET_BASE=kalikrazy1-1.tailXXXXXX.ts.net   # or e.g. 192.168.1.136
-  npm run tauri:build:local   # or tauri:dev:local
-  ```
+### Tauri Desktop Build (Optional Native Binary)
+To compile a native Windows (`.exe`/`.msi`), macOS (`.dmg`), or Linux (`.AppImage`/`.deb`) desktop binary:
+```bash
+npm run tauri build
+```
 
-  The script sets `VITE_API_BASE=http://${TAILNET_BASE}:3100` at build time so the Tauri shell hits your backend instead of the Cloud Run fallback. Default fallback IP is `100.83.120.53` (current Tailscale IP of this host).
+---
 
-## License
+## 🛠️ Tech Stack
 
-See [LICENSE](LICENSE).
+- **Frontend**: React 19, Vite, TypeScript, Tailwind CSS, Recharts, Lucide Icons, jsPDF, Vite PWA
+- **Web Serial**: W3C Web Serial API (`navigator.serial`) with Modbus RTU & QPIGS binary parsers
+- **Backend**: Node.js 22, Express, `node:sqlite` (native zero-dependency SQLite)
+- **AI Diagnostics**: Google Gemini Flash via `@google/genai` TypeScript SDK
+- **Test Suite**: Vitest (`npm test`)
+
+---
+
+## 📄 License
+
+Distributed under the MIT License. See [LICENSE](LICENSE) for details.
