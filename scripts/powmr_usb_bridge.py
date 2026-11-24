@@ -56,6 +56,11 @@ SILENT_RETRY_SEC = 5
 # inverter's USB link is electrically noisy; a USB 2.0 hub fixes it).
 FLAPS = {"count": 0, "since": time.time()}
 
+# How long to wait before re-probing after the link drops. The CH340 needs
+# time to finish its reset - hammering the port during that window keeps the
+# drop loop alive instead of letting it settle.
+BACKOFF = {"seconds": 5}
+
 
 def note_flap(reason):
     now = time.time()
@@ -63,7 +68,9 @@ def note_flap(reason):
         FLAPS["since"] = now
         FLAPS["count"] = 0
     FLAPS["count"] += 1
-    print("[!] USB link dropped (%s) - flap %d in the last minute" % (reason, FLAPS["count"]), flush=True)
+    BACKOFF["seconds"] = min(30, BACKOFF["seconds"] * 2)
+    print("[!] USB link dropped (%s) - flap %d in the last minute, next probe in %ds"
+          % (reason, FLAPS["count"], BACKOFF["seconds"]), flush=True)
     if FLAPS["count"] == 3:
         print("[!] USB LINK UNSTABLE - put a USB 2.0 hub between the box and the "
               "inverter, or move to a USB 2.0 port / shorter cable", flush=True)
@@ -203,7 +210,7 @@ def score(values: dict) -> int:
     if _ok(values.get("battery_volts"), 19.0, 36.0):   s += 3
     if _ok(values.get("ac_volts"), 90.0, 140.0):        s += 3
     if _ok(values.get("grid_freq"), 55.0, 65.0):        s += 2
-    if _ok(values.get("battery_soc"), 1.0, 100.0):      s += 3
+    if _ok(values.get("battery_soc"), 5.0, 100.0):      s += 3
     if _ok(values.get("solar_volts"), 0.0, 160.0):      s += 2
     if _ok(values.get("solar_amps"), 0.0, 100.0):       s += 1
     if _ok(values.get("ac_watts"), 0.0, 3500.0):        s += 2
@@ -238,7 +245,10 @@ def pick_modbus_map(data: bytes, forced: str, prefer: str = None):
             best_name, best_vals, best_score = name, vals, sc
     if prefer and prefer in MAPS:
         keep = parse_modbus_registers(data, prefer)
-        if score(keep) >= best_score:
+        # Do not flip layouts on a near tie - a flapping link can briefly make
+        # any register look odd, and the app's own parser ('ui') is the
+        # reference. Only a clear win justifies a switch.
+        if score(keep) >= best_score - 2:
             return prefer, keep
     return best_name, best_vals
 
@@ -449,7 +459,9 @@ def build_entry(values: dict, protocol: str, map_name: str) -> dict:
         "lossWatts": max(0.0, round(solar_w - ac_w, 1)),
         "systemMode": "hybrid",
     }
-    if values.get("battery_soc") is not None:
+    if values.get("battery_soc") is not None and values["battery_soc"] >= 5:
+        # A bank sitting at 24-25V is not at 1% - a low reading here is a
+        # mis-mapped register, so drop it instead of posting nonsense.
         entry["batterySoC"] = round(values["battery_soc"], 1)
     if values.get("grid_freq") is not None:
         entry["gridFreq"] = round(values["grid_freq"], 2)
@@ -553,7 +565,7 @@ def main():
                     if silent_rounds == 1 or silent_rounds % 20 == 0:
                         print("[i] waiting for a PowMr on USB (candidates: %s)"
                               % (", ".join(ports) if ports else "none"))
-                    time.sleep(args.interval)
+                    time.sleep(max(args.interval, BACKOFF["seconds"]))
                     continue
 
             values, map_name, used = poll_once(ser, args, active_protocol)
@@ -580,6 +592,7 @@ def main():
                 print("[i] protocol locked to %s" % used.upper())
 
             entry = build_entry(values, used, map_name)
+            BACKOFF["seconds"] = 5
             if args.dry_run:
                 print("[dry] %s" % json.dumps(entry))
             else:
@@ -607,7 +620,7 @@ def main():
                 silent_ports.pop(active_port, None)
             ser = None
             active_port = None
-            time.sleep(2)
+            time.sleep(BACKOFF["seconds"])
         except Exception as err:
             # Any serial-layer failure means the handle is suspect. A
             # re-enumerated CH340 leaves the old fd dead and pyserial reports
@@ -624,7 +637,7 @@ def main():
                 silent_ports.pop(active_port, None)
             ser = None
             active_port = None
-            time.sleep(2)
+            time.sleep(BACKOFF["seconds"])
             continue
 
 
