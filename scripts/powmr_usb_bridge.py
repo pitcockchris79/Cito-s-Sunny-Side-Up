@@ -50,7 +50,7 @@ except ImportError:
 KNOWN_USB_SERIAL_VENDORS = {"10c4", "1a86", "0403", "067b", "2341", "1a86"}
 
 # How long a device that never answered is ignored before it is re-probed.
-SILENT_RETRY_SEC = 120
+SILENT_RETRY_SEC = 15
 
 
 # --------------------------------------------------------------------------
@@ -107,7 +107,25 @@ MAPS = {
         "load_pct":         (0x0113, 1.0),
         "heatsink_c":       (0x0115, 1.0),
     },
-    # matches HARDWARE_INTEGRATION_GUIDE.md sub-scenario A2
+    # classic Voltronic / PowMr VM III "real time" map
+    "classic": {
+        "status":          (0x0100, 1.0),
+        "battery_volts":   (0x0101, 0.1),
+        "battery_amps":    (0x0102, 0.1),
+        "grid_volts":      (0x0104, 0.1),
+        "grid_freq":       (0x0105, 0.01),
+        "ac_volts":        (0x0106, 0.1),
+        "ac_freq":         (0x0107, 0.01),
+        "ac_watts":        (0x0109, 1.0),
+        "load_pct":        (0x010A, 1.0),
+        "battery_soc":     (0x010B, 1.0),
+        "heatsink_c":      (0x010C, 1.0),
+        "solar_amps":      (0x010D, 0.1),
+        "solar_volts":     (0x010E, 0.1),
+        "battery_temp_c":  (0x010F, 1.0),
+    },
+    # matches HARDWARE_INTEGRATION_GUIDE.md sub-scenario A2 (partly outside
+    # the readable block on this unit - those fields stay empty)
     "guide": {
         "battery_volts":    (0x0101, 0.1),
         "battery_soc":      (0x0102, 1.0),
@@ -125,7 +143,10 @@ MAPS = {
 }
 
 REG_BASE = 0x0100
-REG_COUNT = 22
+# The LMV3K24V-H only implements 0x0100-0x010F. Asking for 22 registers
+# (0x0100-0x0115) comes back as Modbus exception 02 (illegal data address),
+# which is why the original bridge never got a single reply.
+REG_COUNT = 16
 
 
 # --------------------------------------------------------------------------
@@ -166,7 +187,7 @@ def score(values: dict) -> int:
     if _ok(values.get("battery_volts"), 19.0, 36.0):   s += 3
     if _ok(values.get("ac_volts"), 90.0, 140.0):        s += 3
     if _ok(values.get("grid_freq"), 55.0, 65.0):        s += 2
-    if _ok(values.get("battery_soc"), 0.0, 100.0):      s += 2
+    if _ok(values.get("battery_soc"), 1.0, 100.0):      s += 3
     if _ok(values.get("solar_volts"), 0.0, 160.0):      s += 2
     if _ok(values.get("solar_amps"), 0.0, 100.0):       s += 1
     if _ok(values.get("ac_watts"), 0.0, 3500.0):        s += 2
@@ -185,7 +206,12 @@ def parse_modbus_registers(data: bytes, map_name: str) -> dict:
     return values
 
 
-def pick_modbus_map(data: bytes, forced: str):
+# The map that won the last poll - kept unless another one clearly beats
+# it, so the dashboard does not flip between layouts on a tie.
+ACTIVE_MAP = {"name": None}
+
+
+def pick_modbus_map(data: bytes, forced: str, prefer: str = None):
     if forced and forced != "auto":
         return forced, parse_modbus_registers(data, forced)
     best_name, best_vals, best_score = "ui", {}, -1
@@ -194,6 +220,10 @@ def pick_modbus_map(data: bytes, forced: str):
         sc = score(vals)
         if sc > best_score:
             best_name, best_vals, best_score = name, vals, sc
+    if prefer and prefer in MAPS:
+        keep = parse_modbus_registers(data, prefer)
+        if score(keep) >= best_score:
+            return prefer, keep
     return best_name, best_vals
 
 
@@ -291,9 +321,10 @@ def candidate_ports(preferred: str):
 # Source implementations
 # --------------------------------------------------------------------------
 
-def read_modbus(ser, slave, timeout):
+def _modbus_read(ser, slave, addr, qty, timeout):
+    """One Modbus RTU read -> register payload bytes, or None."""
     ser.reset_input_buffer()
-    ser.write(modbus_request(slave, 0x03, REG_BASE, REG_COUNT))
+    ser.write(modbus_request(slave, 0x03, addr, qty))
     ser.flush()
     deadline = time.time() + timeout
     buf = bytearray()
@@ -305,6 +336,24 @@ def read_modbus(ser, slave, timeout):
                 bytecount = buf[2]
                 return bytes(buf[3:3 + bytecount])
     return None
+
+
+def read_modbus(ser, slave, timeout):
+    """Read the inverter's readable register block.
+
+    This unit answers 0x0100 qty=16 and rejects anything wider with
+    exception 02, so fall back to two 8-register reads if that changes.
+    """
+    data = _modbus_read(ser, slave, REG_BASE, REG_COUNT, timeout)
+    if data is not None:
+        return data
+    merged = bytearray()
+    for base in (REG_BASE, REG_BASE + 8):
+        chunk = _modbus_read(ser, slave, base, 8, timeout)
+        if chunk is None:
+            break
+        merged.extend(chunk)
+    return bytes(merged) if merged else None
 
 
 def read_qpigs(ser, timeout):
@@ -331,7 +380,10 @@ def poll_once(ser, args, active_protocol):
     if active_protocol in (None, "modbus"):
         data = read_modbus(ser, args.slave, args.timeout)
         if data is not None:
-            map_name, values = pick_modbus_map(data, args.map)
+            map_name, values = pick_modbus_map(data, args.map, ACTIVE_MAP["name"])
+            if map_name != ACTIVE_MAP["name"]:
+                print("[i] register map: %s -> %s" % (ACTIVE_MAP["name"] or "none", map_name))
+                ACTIVE_MAP["name"] = map_name
             return values, map_name, "modbus"
     if active_protocol in (None, "qpigs"):
         text = read_qpigs(ser, args.timeout)

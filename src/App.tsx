@@ -1072,7 +1072,7 @@ export default function App() {
                 className="text-[10px] font-mono font-bold text-slate-950 bg-yellow-500 hover:bg-yellow-400 border border-yellow-600 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer disabled:opacity-55"
               >
                 <Database size={12} className={seeding ? "animate-spin" : ""} />
-                {seeding ? "LOADING INDEX..." : "SEED TELEMETRY"}
+                {seeding ? "LOADING INDEX..." : "LOAD DEMO DATA (FAKE)"}
               </button>
             ) : (
               <>
@@ -1592,7 +1592,7 @@ export default function App() {
               className="text-[10px] font-bold bg-yellow-500 hover:bg-yellow-400 text-slate-950 px-5 py-2.5 flex items-center gap-2 transition-all shrink-0 cursor-pointer uppercase"
             >
               <Database size={12} className={seeding ? "animate-spin" : ""} />
-              SEED SYSTEM HISTORY
+              LOAD DEMO HISTORY (FAKE)
             </button>
           </div>
         )}
