@@ -50,7 +50,23 @@ except ImportError:
 KNOWN_USB_SERIAL_VENDORS = {"10c4", "1a86", "0403", "067b", "2341", "1a86"}
 
 # How long a device that never answered is ignored before it is re-probed.
-SILENT_RETRY_SEC = 15
+SILENT_RETRY_SEC = 5
+
+# USB link flapping counter (the CH340 drops off the bus on its own - the
+# inverter's USB link is electrically noisy; a USB 2.0 hub fixes it).
+FLAPS = {"count": 0, "since": time.time()}
+
+
+def note_flap(reason):
+    now = time.time()
+    if now - FLAPS["since"] > 60:
+        FLAPS["since"] = now
+        FLAPS["count"] = 0
+    FLAPS["count"] += 1
+    print("[!] USB link dropped (%s) - flap %d in the last minute" % (reason, FLAPS["count"]), flush=True)
+    if FLAPS["count"] == 3:
+        print("[!] USB LINK UNSTABLE - put a USB 2.0 hub between the box and the "
+              "inverter, or move to a USB 2.0 port / shorter cable", flush=True)
 
 
 # --------------------------------------------------------------------------
@@ -510,6 +526,7 @@ def main():
                         except Exception:
                             pass
                         silent_ports[path] = time.time()
+                        note_flap("no reply from %s" % path)
                         continue
                     ser = cand
                     active_port = path
@@ -536,6 +553,7 @@ def main():
                         pass
                     ser = None
                     silent_ports[active_port] = time.time()
+                    note_flap("no reply from %s" % active_port)
                     silent_rounds = 0
                     time.sleep(args.interval)
                     continue
@@ -564,7 +582,7 @@ def main():
             print("\nShutting down bridge...")
             break
         except serial.SerialException as err:
-            print("[!] serial error: %s - reconnecting in 5s" % err)
+            note_flap(err)
             try:
                 if ser:
                     ser.close()
@@ -572,9 +590,21 @@ def main():
                 pass
             ser = None
             active_port = None
-            time.sleep(5)
+            time.sleep(2)
         except Exception as err:
             print("[!] %s" % err)
+            if isinstance(err, OSError):
+                # USB device dropped off the bus - drop the handle and rescan
+                note_flap(err)
+                try:
+                    if ser:
+                        ser.close()
+                except Exception:
+                    pass
+                ser = None
+                active_port = None
+                time.sleep(2)
+                continue
             time.sleep(args.interval)
 
 
