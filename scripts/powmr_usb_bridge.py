@@ -1,137 +1,530 @@
 #!/usr/bin/env python3
 """
-PowMr 24VDC 3000W Inverter (80A MPPT, 120VAC) USB Polling Bridge
-================================================================
-Connects your laptop/PC/Raspberry Pi to the PowMr Inverter via a standard
-USB printer cable (USB Type-A to Type-B) and streams decoded telemetry
-directly into Sunny Side Up.
+PowMr LMV3K24V-H (24VDC 3000W / 80A MPPT / 120VAC hybrid) USB Telemetry Bridge
+===============================================================================
+Reads the inverter over a direct USB connection (USB Type-A to Type-B printer
+cable) and streams decoded telemetry into Sunny Side Up.
 
-Setup:
-    pip install pyserial requests
+    python3 powmr_usb_bridge.py --port auto --baud 9600 \
+        --api http://127.0.0.1:3100/api/logs --token <API_TOKEN>
 
-Run:
-    python powmr_usb_bridge.py --port COM3           # Windows
-    python powmr_usb_bridge.py --port /dev/ttyUSB0   # Linux / Raspberry Pi
-    python powmr_usb_bridge.py --port /dev/tty.usbserial* # macOS
+Protocols
+    modbus  Modbus RTU, slave 0x01, func 0x03, holding regs 0x0100-0x0115
+    qpigs   Voltronic/PowMr ASCII "QPIGS" query
+    auto    try Modbus first, fall back to QPIGS if the unit stays silent
+
+Register maps (the two documented layouts disagree - firmware varies)
+    ui      matches the app's own Web Serial parser (UsbInverterModal.tsx)
+    guide   matches HARDWARE_INTEGRATION_GUIDE.md sub-scenario A2
+    auto    score both layouts against plausible 24V-bank / 120VAC values
+            and keep the one that looks physically sane
+
+Device selection
+    --port auto scans /dev/serial/by-id, /dev/ttyUSB* and /dev/ttyACM*, keeps
+    only real USB-serial bridge chips (CP210x, CH34x, FTDI, Prolific) so the
+    LTE modem on this box is never poked, then probes candidates and keeps the
+    first one that actually answers.
 """
 
+import argparse
+import glob
+import json
+import os
 import sys
 import time
-import argparse
-import requests
+
 try:
     import serial
 except ImportError:
-    print("Error: pyserial library not installed. Run 'pip install pyserial requests'")
+    print("Error: pyserial not installed. Run: pip install pyserial requests")
     sys.exit(1)
 
-def main():
-    parser = argparse.ArgumentParser(description="PowMr 24V 3000W USB Telemetry Bridge")
-    parser.add_argument("--port", default="COM3", help="Serial port (e.g. COM3 or /dev/ttyUSB0)")
-    parser.add_argument("--baud", type=int, default=9600, help="Baud rate (default: 9600)")
-    parser.add_argument("--api", default="http://localhost:3000/api/logs", help="Sunny Side Up API URL")
-    parser.add_argument("--interval", type=float, default=3.0, help="Polling interval in seconds")
-    parser.add_argument("--protocol", choices=["modbus", "qpigs"], default="modbus", help="Protocol mode")
-    args = parser.parse_args()
+try:
+    import requests
+except ImportError:
+    print("Error: requests not installed. Run: pip install pyserial requests")
+    sys.exit(1)
 
-    print("=================================================================")
-    print(" SUNNY SIDE UP - POWMR 24V 3000W USB BRIDGE (80A MPPT, 120VAC)")
-    print(f" Port: {args.port} | Baud: {args.baud} 8N1 | Protocol: {args.protocol.upper()}")
-    print(f" Target API: {args.api}")
-    print("=================================================================")
 
+# USB-serial bridge chips a PowMr inverter shows up as.
+KNOWN_USB_SERIAL_VENDORS = {"10c4", "1a86", "0403", "067b", "2341", "1a86"}
+
+# How long a device that never answered is ignored before it is re-probed.
+SILENT_RETRY_SEC = 120
+
+
+# --------------------------------------------------------------------------
+# Modbus helpers
+# --------------------------------------------------------------------------
+
+def crc16(data: bytes) -> int:
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            if crc & 1:
+                crc = (crc >> 1) ^ 0xA001
+            else:
+                crc >>= 1
+    return crc & 0xFFFF
+
+
+def modbus_request(slave: int, func: int, addr: int, qty: int) -> bytes:
+    body = bytes([slave, func, (addr >> 8) & 0xFF, addr & 0xFF,
+                   (qty >> 8) & 0xFF, qty & 0xFF])
+    crc = crc16(body)
+    return body + bytes([crc & 0xFF, (crc >> 8) & 0xFF])
+
+
+def modbus_valid(resp: bytes, slave: int) -> bool:
+    if len(resp) < 5 or resp[0] != slave:
+        return False
+    if resp[1] != 0x03:
+        return False
+    expect = 3 + resp[2] + 2
+    if len(resp) < expect:
+        return False
+    crc_calc = crc16(resp[:expect - 2])
+    crc_wire = resp[expect - 2] | (resp[expect - 1] << 8)
+    return crc_calc == crc_wire
+
+
+# --------------------------------------------------------------------------
+# Register maps: name -> (register, scale)
+# --------------------------------------------------------------------------
+
+MAPS = {
+    # matches src/components/UsbInverterModal.tsx (the app's Web Serial parser)
+    "ui": {
+        "battery_soc":      (0x0100, 1.0),
+        "battery_volts":    (0x0101, 0.1),
+        "battery_amps":     (0x0102, 0.1),
+        "solar_volts":      (0x0109, 0.1),
+        "solar_amps":       (0x010A, 0.1),
+        "ac_volts":         (0x010C, 0.1),
+        "grid_freq":        (0x010D, 0.01),
+        "ac_watts":         (0x010E, 1.0),
+        "load_pct":         (0x0113, 1.0),
+        "heatsink_c":       (0x0115, 1.0),
+    },
+    # matches HARDWARE_INTEGRATION_GUIDE.md sub-scenario A2
+    "guide": {
+        "battery_volts":    (0x0101, 0.1),
+        "battery_soc":      (0x0102, 1.0),
+        "battery_amps":     (0x0104, 0.1),
+        "solar_volts":      (0x0107, 0.1),
+        "solar_amps":       (0x0108, 0.1),
+        "solar_watts":      (0x0109, 1.0),
+        "ac_volts":         (0x010E, 0.1),
+        "ac_amps":          (0x010F, 0.1),
+        "ac_watts":         (0x0110, 1.0),
+        "grid_freq":        (0x0111, 0.1),
+        "heatsink_c":       (0x0114, 1.0),
+        "mppt_heatsink_c":  (0x0115, 1.0),
+    },
+}
+
+REG_BASE = 0x0100
+REG_COUNT = 22
+
+
+# --------------------------------------------------------------------------
+# QPIGS field layouts: name -> token index by field
+# --------------------------------------------------------------------------
+
+QPIGS_LAYOUTS = {
+    # standard Voltronic ordering (battV, battA, acV, hz, acW, ...)
+    "voltronic": {
+        "battery_volts": 0, "battery_amps": 1, "ac_volts": 2, "grid_freq": 3,
+        "ac_watts": 4, "battery_soc": 7,
+        "heatsink_c": 12, "solar_amps": 13, "solar_volts": 14,
+    },
+    # ordering quoted in HARDWARE_INTEGRATION_GUIDE.md
+    "guide": {
+        "ac_volts": 2, "grid_freq": 3, "ac_watts": 4, "battery_volts": 8,
+        "battery_amps": 9, "battery_soc": 10, "heatsink_c": 11,
+        "solar_amps": 12, "solar_volts": 13,
+    },
+    # ordering the original bridge script assumed
+    "legacy": {
+        "ac_volts": 2, "grid_freq": 3, "ac_watts": 5, "battery_volts": 8,
+        "battery_soc": 10, "solar_amps": 12, "solar_volts": 13,
+    },
+}
+
+
+# --------------------------------------------------------------------------
+# Plausibility scoring - used to pick between the competing layouts
+# --------------------------------------------------------------------------
+
+def _ok(value, lo, hi):
+    return value is not None and lo <= value <= hi
+
+
+def score(values: dict) -> int:
+    s = 0
+    if _ok(values.get("battery_volts"), 19.0, 36.0):   s += 3
+    if _ok(values.get("ac_volts"), 90.0, 140.0):        s += 3
+    if _ok(values.get("grid_freq"), 55.0, 65.0):        s += 2
+    if _ok(values.get("battery_soc"), 0.0, 100.0):      s += 2
+    if _ok(values.get("solar_volts"), 0.0, 160.0):      s += 2
+    if _ok(values.get("solar_amps"), 0.0, 100.0):       s += 1
+    if _ok(values.get("ac_watts"), 0.0, 3500.0):        s += 2
+    if _ok(values.get("heatsink_c"), 0.0, 120.0):       s += 1
+    return s
+
+
+def parse_modbus_registers(data: bytes, map_name: str) -> dict:
+    values = {}
+    for field, (reg, scale) in MAPS[map_name].items():
+        idx = reg - REG_BASE
+        if idx < 0 or idx * 2 + 2 > len(data):
+            continue
+        raw = int.from_bytes(data[idx * 2:idx * 2 + 2], "big")
+        values[field] = round(raw * scale, 3)
+    return values
+
+
+def pick_modbus_map(data: bytes, forced: str):
+    if forced and forced != "auto":
+        return forced, parse_modbus_registers(data, forced)
+    best_name, best_vals, best_score = "ui", {}, -1
+    for name in MAPS:
+        vals = parse_modbus_registers(data, name)
+        sc = score(vals)
+        if sc > best_score:
+            best_name, best_vals, best_score = name, vals, sc
+    return best_name, best_vals
+
+
+def pick_qpigs_map(tokens, forced: str):
+    if forced and forced != "auto":
+        return forced, _qpigs_values(tokens, forced)
+    best_name, best_vals, best_score = "voltronic", {}, -1
+    for name in QPIGS_LAYOUTS:
+        vals = _qpigs_values(tokens, name)
+        sc = score(vals)
+        if sc > best_score:
+            best_name, best_vals, best_score = name, vals, sc
+    return best_name, best_vals
+
+
+def _to_float(tok):
     try:
-        ser = serial.Serial(args.port, args.baud, timeout=2)
-        print(f"[OK] Connected to PowMr USB Virtual COM port on {args.port}!")
-    except Exception as e:
-        print(f"[FAIL] Could not open port {args.port}: {e}")
-        print("Tip: Check Device Manager (Windows) or 'ls /dev/tty*' (Linux/Mac).")
-        print("Ensure the PowMr Inverter is turned ON and the USB printer cable is firmly seated.")
-        sys.exit(1)
+        return float(tok)
+    except (TypeError, ValueError):
+        return None
+
+
+def _qpigs_values(tokens, layout_name: str) -> dict:
+    layout = QPIGS_LAYOUTS[layout_name]
+    out = {}
+    for field, idx in layout.items():
+        if idx >= len(tokens):
+            continue
+        val = _to_float(tokens[idx])
+        if val is None:
+            continue
+        out[field] = val
+    return out
+
+
+# --------------------------------------------------------------------------
+# Device discovery
+# --------------------------------------------------------------------------
+
+def usb_vid_pid(dev_path: str):
+    """(idVendor, idProduct) for the USB device behind a tty, or (None, None)."""
+    name = os.path.basename(os.path.realpath(dev_path))
+    base = os.path.realpath("/sys/class/tty/%s/device" % name)
+    for _ in range(4):
+        if not base or base == "/":
+            break
+        vid_file = os.path.join(base, "idVendor")
+        if os.path.exists(vid_file):
+            vid = pid = None
+            try:
+                with open(vid_file) as fh:
+                    vid = fh.read().strip()
+            except OSError:
+                vid = None
+            pid_file = os.path.join(base, "idProduct")
+            if os.path.exists(pid_file):
+                try:
+                    with open(pid_file) as fh:
+                        pid = fh.read().strip()
+                except OSError:
+                    pid = None
+            return vid, pid
+        base = os.path.dirname(base)
+    return None, None
+
+
+def candidate_ports(preferred: str):
+    """Serial devices that could be the inverter, preferred one first.
+
+    The PowMr enumerates as a CP2102/CH340 USB-serial bridge, so the tty name
+    shifts with replug order - never hardcode /dev/ttyUSB0. Devices that are
+    not USB-serial bridge chips (the LTE modem, a console) are skipped.
+    """
+    cands = []
+    if preferred and preferred != "auto":
+        cands.append(preferred)
+    cands.extend(sorted(glob.glob("/dev/serial/by-id/*")))
+    for pattern in ("/dev/ttyUSB*", "/dev/ttyACM*"):
+        cands.extend(sorted(glob.glob(pattern)))
+
+    seen = set()
+    out = []
+    for c in cands:
+        if c in seen or not os.path.exists(c):
+            continue
+        seen.add(c)
+        vid, pid = usb_vid_pid(c)
+        if vid and vid.lower() not in KNOWN_USB_SERIAL_VENDORS:
+            continue
+        out.append(c)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Source implementations
+# --------------------------------------------------------------------------
+
+def read_modbus(ser, slave, timeout):
+    ser.reset_input_buffer()
+    ser.write(modbus_request(slave, 0x03, REG_BASE, REG_COUNT))
+    ser.flush()
+    deadline = time.time() + timeout
+    buf = bytearray()
+    while time.time() < deadline:
+        chunk = ser.read(64)
+        if chunk:
+            buf.extend(chunk)
+            if modbus_valid(bytes(buf), slave):
+                bytecount = buf[2]
+                return bytes(buf[3:3 + bytecount])
+    return None
+
+
+def read_qpigs(ser, timeout):
+    ser.reset_input_buffer()
+    ser.write(b"QPIGS\r")
+    ser.flush()
+    deadline = time.time() + timeout
+    buf = bytearray()
+    while time.time() < deadline:
+        chunk = ser.read(128)
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        if b"(" in chunk:
+            line = bytes(buf).split(b"(")[-1].split(b")")[0]
+            text = "(" + line.decode("ascii", errors="ignore")
+            if len(text) > 20:
+                return text
+    return None
+
+
+def poll_once(ser, args, active_protocol):
+    """One read attempt -> (values, map_name, protocol) or (None, None, None)."""
+    if active_protocol in (None, "modbus"):
+        data = read_modbus(ser, args.slave, args.timeout)
+        if data is not None:
+            map_name, values = pick_modbus_map(data, args.map)
+            return values, map_name, "modbus"
+    if active_protocol in (None, "qpigs"):
+        text = read_qpigs(ser, args.timeout)
+        if text:
+            tokens = text.strip("()").split()
+            map_name, values = pick_qpigs_map(tokens, args.map)
+            return values, map_name, "qpigs"
+    return None, None, None
+
+
+def build_entry(values: dict, protocol: str, map_name: str) -> dict:
+    solar_v = values.get("solar_volts", 0.0) or 0.0
+    solar_a = values.get("solar_amps", 0.0) or 0.0
+    ac_v = values.get("ac_volts", 0.0) or 0.0
+    ac_w = values.get("ac_watts", 0.0) or 0.0
+
+    solar_w = values.get("solar_watts")
+    if solar_w is None:
+        solar_w = round(solar_v * solar_a)
+    ac_a = values.get("ac_amps")
+    if ac_a is None:
+        ac_a = round(ac_w / ac_v, 2) if ac_v > 0 else 0.0
+
+    eff = round((ac_w / solar_w * 100), 1) if solar_w > 0 else 0.0
+    entry = {
+        "id": "usb-%d" % int(time.time() * 1000),
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "solarVolts": round(solar_v, 2),
+        "solarAmps": round(solar_a, 2),
+        "solarWatts": round(solar_w, 1),
+        "inverterVolts": round(ac_v, 2),
+        "inverterAmps": round(ac_a, 2),
+        "inverterWatts": round(ac_w, 1),
+        "efficiency": eff,
+        "lossWatts": max(0.0, round(solar_w - ac_w, 1)),
+        "systemMode": "hybrid",
+    }
+    if values.get("battery_soc") is not None:
+        entry["batterySoC"] = round(values["battery_soc"], 1)
+    if values.get("grid_freq") is not None:
+        entry["gridFreq"] = round(values["grid_freq"], 2)
+    if values.get("heatsink_c") is not None:
+        entry["panelTemp"] = round(values["heatsink_c"], 1)
+    note = "PowMr %s/%s: %.1fV PV, %.0fW AC" % (protocol.upper(), map_name, solar_v, ac_w)
+    if values.get("battery_volts") is not None:
+        note += ", %.1fV Batt" % values["battery_volts"]
+    entry["notes"] = note
+    return entry
+
+
+def post_entry(args, entry) -> bool:
+    headers = {"Content-Type": "application/json"}
+    if args.token:
+        headers["Authorization"] = "Bearer %s" % args.token
+    try:
+        resp = requests.post(args.api, json={"logs": [entry]}, headers=headers, timeout=5)
+        if resp.status_code == 401:
+            print("[!] API said 401 Unauthorized - check --token against API_TOKEN")
+            return False
+        if resp.status_code >= 400:
+            print("[!] API returned HTTP %s" % resp.status_code)
+            return False
+        return True
+    except Exception as err:
+        print("[!] POST failed: %s" % err)
+        return False
+
+
+def open_serial(port, baud, timeout):
+    ser = serial.Serial()
+    ser.port = port
+    ser.baudrate = baud
+    ser.bytesize = serial.EIGHTBITS
+    ser.parity = serial.PARITY_NONE
+    ser.stopbits = serial.STOPBITS_ONE
+    ser.timeout = timeout
+    ser.open()
+    return ser
+
+
+def main():
+    p = argparse.ArgumentParser(description="PowMr LMV3K24V-H USB telemetry bridge")
+    p.add_argument("--port", default="auto", help="serial device or 'auto'")
+    p.add_argument("--baud", type=int, default=9600, help="baud rate (default 9600)")
+    p.add_argument("--api", default="http://127.0.0.1:3100/api/logs", help="Sunny Side Up logs endpoint")
+    p.add_argument("--token", default="", help="API_TOKEN bearer value")
+    p.add_argument("--interval", type=float, default=3.0, help="poll interval seconds")
+    p.add_argument("--timeout", type=float, default=2.0, help="per-request timeout seconds")
+    p.add_argument("--slave", type=int, default=1, help="modbus slave id")
+    p.add_argument("--protocol", choices=["auto", "modbus", "qpigs"], default="auto")
+    p.add_argument("--map", choices=["auto", "ui", "guide"], default="auto")
+    p.add_argument("--dry-run", action="store_true", help="parse and print, do not POST")
+    args = p.parse_args()
+
+    print("=" * 70)
+    print(" SUNNY SIDE UP - POWMR LMV3K24V-H USB BRIDGE")
+    print(" Port: %s | %d baud 8N1 | protocol=%s map=%s" % (args.port, args.baud, args.protocol, args.map))
+    print(" API: %s" % args.api)
+    print("=" * 70)
+
+    ser = None
+    active_port = None
+    active_protocol = None if args.protocol == "auto" else args.protocol
+    silent_ports = {}
+    silent_rounds = 0
 
     while True:
         try:
-            if args.protocol == "modbus":
-                # Modbus RTU: Read Holding Registers 0x0100 - 0x0115 (Slave 1, Func 0x03)
-                # Frame: [0x01, 0x03, 0x01, 0x00, 0x00, 0x16, 0x44, 0x32]
-                ser.write(bytes([0x01, 0x03, 0x01, 0x00, 0x00, 0x16, 0x44, 0x32]))
-                time.sleep(0.3)
-                res = ser.read(49)
-                if len(res) >= 25 and res[1] == 0x03:
-                    batt_soc = int.from_bytes(res[3:5], 'big')
-                    batt_v = int.from_bytes(res[5:7], 'big') * 0.1
-                    pv_v = int.from_bytes(res[21:23], 'big') * 0.1
-                    pv_a = int.from_bytes(res[23:25], 'big') * 0.1
-                    pv_w = round(pv_v * pv_a)
-                    ac_v = int.from_bytes(res[27:29], 'big') * 0.1
-                    grid_hz = int.from_bytes(res[29:31], 'big') * 0.01
-                    ac_w = int.from_bytes(res[31:33], 'big')
-                    ac_a = round(ac_w / ac_v, 2) if ac_v > 0 else 0
-                    eff = round((ac_w / pv_w * 100), 1) if pv_w > 0 else 0
-                    loss = max(0, pv_w - ac_w)
-
-                    log_entry = {
-                        "id": f"usb-{int(time.time()*1000)}",
-                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                        "solarVolts": pv_v,
-                        "solarAmps": pv_a,
-                        "solarWatts": pv_w,
-                        "inverterVolts": ac_v,
-                        "inverterAmps": ac_a,
-                        "inverterWatts": ac_w,
-                        "efficiency": eff,
-                        "lossWatts": loss,
-                        "gridFreq": grid_hz,
-                        "batterySoC": batt_soc,
-                        "systemMode": "hybrid",
-                        "notes": f"PowMr USB Link: {pv_v}V PV, {batt_v}V Batt, {ac_w}W AC Output"
-                    }
-
+            if ser is None or not ser.is_open:
+                ser = None
+                active_port = None
+                ports = candidate_ports(args.port)
+                for path in ports:
+                    if time.time() - silent_ports.get(path, 0) < SILENT_RETRY_SEC:
+                        continue
                     try:
-                        resp = requests.post(args.api, json={"logs": [log_entry]}, timeout=2)
-                        print(f"[{time.strftime('%H:%M:%S')}] PV: {pv_v}V @ {pv_a}A ({pv_w}W) -> AC: {ac_v}V @ {ac_w}W ({eff}% Eff) | Batt: {batt_soc}% -> Synced ({resp.status_code})")
-                    except Exception as err:
-                        print(f"[{time.strftime('%H:%M:%S')}] Telemetry parsed but API POST failed: {err}")
+                        cand = open_serial(path, args.baud, args.timeout)
+                    except Exception:
+                        continue
+                    values, map_name, used = poll_once(cand, args, active_protocol)
+                    if values is None:
+                        try:
+                            cand.close()
+                        except Exception:
+                            pass
+                        silent_ports[path] = time.time()
+                        continue
+                    ser = cand
+                    active_port = path
+                    print("[OK] %s answered (%s) on %s" % (used.upper(), map_name, path))
+                    break
 
-            elif args.protocol == "qpigs":
-                # QPIGS ASCII query
-                ser.write(b"QPIGS\r")
-                time.sleep(0.3)
-                line = ser.readline().decode('ascii', errors='ignore').strip()
-                if line.startswith("(") and len(line) > 30:
-                    tokens = line[1:].split()
-                    if len(tokens) >= 14:
-                        ac_v = float(tokens[2])
-                        grid_hz = float(tokens[3])
-                        ac_w = int(tokens[5])
-                        batt_v = float(tokens[8])
-                        batt_soc = int(tokens[10])
-                        pv_a = float(tokens[12])
-                        pv_v = float(tokens[13])
-                        pv_w = round(pv_v * pv_a)
-                        ac_a = round(ac_w / ac_v, 2) if ac_v > 0 else 0
-                        eff = round((ac_w / pv_w * 100), 1) if pv_w > 0 else 0
+                if ser is None:
+                    silent_rounds += 1
+                    if silent_rounds == 1 or silent_rounds % 20 == 0:
+                        print("[i] waiting for a PowMr on USB (candidates: %s)"
+                              % (", ".join(ports) if ports else "none"))
+                    time.sleep(args.interval)
+                    continue
 
-                        log_entry = {
-                            "id": f"usb-{int(time.time()*1000)}",
-                            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                            "solarVolts": pv_v, "solarAmps": pv_a, "solarWatts": pv_w,
-                            "inverterVolts": ac_v, "inverterAmps": ac_a, "inverterWatts": ac_w,
-                            "efficiency": eff, "lossWatts": max(0, pv_w - ac_w),
-                            "gridFreq": grid_hz, "batterySoC": batt_soc, "systemMode": "hybrid"
-                        }
-                        requests.post(args.api, json={"logs": [log_entry]}, timeout=2)
-                        print(f"[{time.strftime('%H:%M:%S')}] QPIGS: PV {pv_w}W -> AC {ac_w}W -> Logged!")
+            values, map_name, used = poll_once(ser, args, active_protocol)
 
+            if values is None:
+                silent_rounds += 1
+                if silent_rounds >= 3:
+                    print("[!] no reply from %s - rotating device" % active_port)
+                    try:
+                        ser.close()
+                    except Exception:
+                        pass
+                    ser = None
+                    silent_ports[active_port] = time.time()
+                    silent_rounds = 0
+                    time.sleep(args.interval)
+                    continue
+                time.sleep(args.interval)
+                continue
+
+            if used and active_protocol != used:
+                active_protocol = used
+                print("[i] protocol locked to %s" % used.upper())
+
+            entry = build_entry(values, used, map_name)
+            if args.dry_run:
+                print("[dry] %s" % json.dumps(entry))
+            else:
+                ok = post_entry(args, entry)
+                print("[%s] %s | PV %.1fV %.1fA %.0fW -> AC %.1fV %.0fW (%.1f%%) | Batt %s%% %s%s" % (
+                    time.strftime("%H:%M:%S"), used.upper(),
+                    entry["solarVolts"], entry["solarAmps"], entry["solarWatts"],
+                    entry["inverterVolts"], entry["inverterWatts"], entry["efficiency"],
+                    entry.get("batterySoC", "-"), entry.get("notes", ""),
+                    "" if ok else "  [POST FAILED]"))
+            silent_rounds = 0
             time.sleep(args.interval)
+
         except KeyboardInterrupt:
             print("\nShutting down bridge...")
             break
-        except Exception as e:
-            print(f"[WARN] Error during poll: {e}")
+        except serial.SerialException as err:
+            print("[!] serial error: %s - reconnecting in 5s" % err)
+            try:
+                if ser:
+                    ser.close()
+            except Exception:
+                pass
+            ser = None
+            active_port = None
+            time.sleep(5)
+        except Exception as err:
+            print("[!] %s" % err)
             time.sleep(args.interval)
 
-    ser.close()
 
 if __name__ == "__main__":
     main()
