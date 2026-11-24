@@ -603,24 +603,29 @@ def main():
                     ser.close()
             except Exception:
                 pass
+            if active_port:
+                silent_ports.pop(active_port, None)
             ser = None
             active_port = None
             time.sleep(2)
         except Exception as err:
-            print("[!] %s" % err)
-            if isinstance(err, OSError):
-                # USB device dropped off the bus - drop the handle and rescan
-                note_flap(err)
-                try:
-                    if ser:
-                        ser.close()
-                except Exception:
-                    pass
-                ser = None
-                active_port = None
-                time.sleep(2)
-                continue
-            time.sleep(args.interval)
+            # Any serial-layer failure means the handle is suspect. A
+            # re-enumerated CH340 leaves the old fd dead and pyserial reports
+            # that as a bare Exception (not an OSError), so reset on EVERY
+            # error and re-resolve the device by VID:PID on the next pass.
+            print("[!] %s (%s)" % (err, type(err).__name__))
+            note_flap(err)
+            try:
+                if ser:
+                    ser.close()
+            except Exception:
+                pass
+            if active_port:
+                silent_ports.pop(active_port, None)
+            ser = None
+            active_port = None
+            time.sleep(2)
+            continue
 
 
 if __name__ == "__main__":
