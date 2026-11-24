@@ -306,13 +306,20 @@ def usb_vid_pid(dev_path: str):
     return None, None
 
 
-def candidate_ports(preferred: str):
+def candidate_ports(preferred: str, prefer_pid: str = None):
     """Serial devices that could be the inverter, preferred one first.
 
     The PowMr enumerates as a CP2102/CH340 USB-serial bridge, so the tty name
     shifts with replug order - never hardcode /dev/ttyUSB0. Devices that are
     not USB-serial bridge chips (the LTE modem, a console) are skipped.
+
+    prefer_pid pins the chip by USB product id so a second adapter on the same
+    bus (a USB-RS485 dongle, for example) is never poked:
+      7523 = CH340 = the inverter's own USB Type-B port (works)
+      5523 = CH341 = a USB-RS485 dongle
     """
+    matched = []
+    fallback = []
     cands = []
     if preferred and preferred != "auto":
         cands.append(preferred)
@@ -329,8 +336,13 @@ def candidate_ports(preferred: str):
         vid, pid = usb_vid_pid(c)
         if vid and vid.lower() not in KNOWN_USB_SERIAL_VENDORS:
             continue
-        out.append(c)
-    return out
+        if prefer_pid and (pid or "").lower() != prefer_pid.lower():
+            fallback.append(c)
+            continue
+        matched.append(c)
+    if matched:
+        return matched
+    return fallback
 
 
 # --------------------------------------------------------------------------
@@ -492,11 +504,14 @@ def main():
     p.add_argument("--protocol", choices=["auto", "modbus", "qpigs"], default="auto")
     p.add_argument("--map", choices=["auto", "ui", "guide"], default="auto")
     p.add_argument("--dry-run", action="store_true", help="parse and print, do not POST")
+    p.add_argument("--usb-pid", default=os.environ.get("POWMR_USB_PID", "7523"),
+                   help="USB product id to pin (7523=CH340 direct USB, 5523=CH341 RS485 dongle)")
     args = p.parse_args()
 
     print("=" * 70)
     print(" SUNNY SIDE UP - POWMR LMV3K24V-H USB BRIDGE")
-    print(" Port: %s | %d baud 8N1 | protocol=%s map=%s" % (args.port, args.baud, args.protocol, args.map))
+    print(" Port: %s | %d baud 8N1 | protocol=%s map=%s | usb-pid=%s"
+          % (args.port, args.baud, args.protocol, args.map, args.usb_pid))
     print(" API: %s" % args.api)
     print("=" * 70)
 
@@ -511,7 +526,7 @@ def main():
             if ser is None or not ser.is_open:
                 ser = None
                 active_port = None
-                ports = candidate_ports(args.port)
+                ports = candidate_ports(args.port, args.usb_pid)
                 for path in ports:
                     if time.time() - silent_ports.get(path, 0) < SILENT_RETRY_SEC:
                         continue
