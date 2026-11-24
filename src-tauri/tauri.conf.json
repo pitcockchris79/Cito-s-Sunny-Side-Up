@@ -12,9 +12,13 @@
   "app": {
     "windows": [
       {
-        "title": "citos sunny side up",
-        "width": 800,
-        "height": 600,
+        "label": "main",
+        "title": "Cito's Sunny Side Up",
+        "url": "http://127.0.0.1:3100",
+        "width": 1280,
+        "height": 860,
+        "minWidth": 900,
+        "minHeight": 620,
         "resizable": true,
         "fullscreen": false
       }
