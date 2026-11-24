@@ -37,6 +37,34 @@ export interface Storage {
 class SqliteStorage implements Storage {
   readonly mode = 'local' as const;
   private db: any;
+  private lastPruneAt = 0;
+
+  /**
+   * Retention. A 5-second poller writes ~17k rows/day and the dashboard
+   * fetches the whole table, so keep it bounded.
+   *   LOG_RETENTION_DAYS - drop rows older than this (default 30, 0 = keep)
+   *   LOG_MAX_ROWS       - hard cap on row count (default 100000)
+   */
+  private pruneLogs(): void {
+    const days = parseInt(process.env.LOG_RETENTION_DAYS || '30', 10);
+    const maxRows = parseInt(process.env.LOG_MAX_ROWS || '100000', 10);
+    const now = Date.now();
+    if (this.lastPruneAt && now - this.lastPruneAt < 10 * 60 * 1000) return;
+    this.lastPruneAt = now;
+    try {
+      if (days > 0) {
+        const cutoff = new Date(now - days * 86400000).toISOString();
+        this.db.prepare('DELETE FROM logs WHERE timestamp < ?').run(cutoff);
+      }
+      if (maxRows > 0) {
+        this.db.prepare(
+          'DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY timestamp DESC LIMIT ?)'
+        ).run(maxRows);
+      }
+    } catch (e) {
+      console.warn('[storage] prune failed:', e);
+    }
+  }
 
   constructor(filePath: string, DatabaseSync: any) {
     const dir = path.dirname(filePath);
@@ -131,6 +159,7 @@ class SqliteStorage implements Storage {
       rollback.run();
       throw e;
     }
+    this.pruneLogs();
   }
 
   deleteLog(id: string): void {
