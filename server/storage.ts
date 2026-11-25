@@ -19,6 +19,7 @@ export interface LogEntry {
   panelTemp?: number;
   gridFreq?: number;
   batterySoC?: number;
+  batteryVolts?: number;
   systemMode?: 'grid-tied' | 'hybrid' | 'off-grid';
   weather?: 'sunny' | 'cloudy' | 'overcast' | 'rainy' | 'shaded' | 'unknown';
   notes?: string;
@@ -31,7 +32,22 @@ export interface Storage {
   upsertLogs(logs: LogEntry[]): void;
   deleteLog(id: string): void;
   deleteAllLogs(): void;
+  upsertLinkStatus(status: LinkStatus): void;
+  getLinkStatus(): LinkStatus | null;
   close(): void;
+}
+
+/** Live state of the inverter link (USB bridge -> server). */
+export interface LinkStatus {
+  state?: 'connected' | 'degraded' | 'down';
+  port?: string;
+  protocol?: string;
+  map?: string;
+  lastReadingAt?: string;
+  batteryVolts?: number;
+  flaps?: number;
+  lastError?: string;
+  updatedAt?: string;
 }
 
 class SqliteStorage implements Storage {
@@ -86,6 +102,7 @@ class SqliteStorage implements Storage {
         panel_temp REAL,
         grid_freq REAL,
         battery_soc REAL,
+        battery_volts REAL,
         system_mode TEXT,
         weather TEXT,
         notes TEXT,
@@ -93,7 +110,21 @@ class SqliteStorage implements Storage {
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
       CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON logs(timestamp);
+      CREATE TABLE IF NOT EXISTS link_status (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        state TEXT,
+        port TEXT,
+        protocol TEXT,
+        map TEXT,
+        last_reading_at TEXT,
+        battery_volts REAL,
+        flaps INTEGER,
+        last_error TEXT,
+        updated_at TEXT
+      );
     `);
+    // Databases created before the battery voltage column existed.
+    try { this.db.exec('ALTER TABLE logs ADD COLUMN battery_volts REAL'); } catch { /* already present */ }
   }
 
   listLogs(limit?: number): LogEntry[] {
@@ -116,10 +147,10 @@ class SqliteStorage implements Storage {
         solar_volts, solar_amps, solar_watts,
         inverter_volts, inverter_amps, inverter_watts,
         efficiency, loss_watts,
-        panel_temp, grid_freq, battery_soc,
+        panel_temp, grid_freq, battery_soc, battery_volts,
         system_mode, weather, notes, user_id
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         timestamp       = excluded.timestamp,
         solar_volts     = excluded.solar_volts,
@@ -133,6 +164,7 @@ class SqliteStorage implements Storage {
         panel_temp      = excluded.panel_temp,
         grid_freq       = excluded.grid_freq,
         battery_soc     = excluded.battery_soc,
+        battery_volts   = excluded.battery_volts,
         system_mode     = excluded.system_mode,
         weather         = excluded.weather,
         notes           = excluded.notes,
@@ -150,6 +182,7 @@ class SqliteStorage implements Storage {
           log.inverterVolts ?? 0, log.inverterAmps ?? 0, log.inverterWatts ?? 0,
           log.efficiency ?? 0, log.lossWatts ?? 0,
           log.panelTemp ?? null, log.gridFreq ?? null, log.batterySoC ?? null,
+          log.batteryVolts ?? null,
           log.systemMode ?? null, log.weather ?? null, log.notes ?? null,
           log.userId ?? null
         );
@@ -160,6 +193,38 @@ class SqliteStorage implements Storage {
       throw e;
     }
     this.pruneLogs();
+  }
+
+  upsertLinkStatus(status: LinkStatus): void {
+    this.db.prepare(`
+      INSERT INTO link_status (id, state, port, protocol, map, last_reading_at, battery_volts, flaps, last_error, updated_at)
+      VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        state = excluded.state, port = excluded.port, protocol = excluded.protocol,
+        map = excluded.map, last_reading_at = excluded.last_reading_at,
+        battery_volts = excluded.battery_volts, flaps = excluded.flaps,
+        last_error = excluded.last_error, updated_at = excluded.updated_at
+    `).run(
+      status.state ?? null, status.port ?? null, status.protocol ?? null, status.map ?? null,
+      status.lastReadingAt ?? null, status.batteryVolts ?? null, status.flaps ?? null,
+      status.lastError ?? null, status.updatedAt ?? new Date().toISOString()
+    );
+  }
+
+  getLinkStatus(): LinkStatus | null {
+    const row: any = this.db.prepare('SELECT * FROM link_status WHERE id = 1').get();
+    if (!row) return null;
+    return {
+      state: row.state ?? undefined,
+      port: row.port ?? undefined,
+      protocol: row.protocol ?? undefined,
+      map: row.map ?? undefined,
+      lastReadingAt: row.last_reading_at ?? undefined,
+      batteryVolts: row.battery_volts ?? undefined,
+      flaps: row.flaps ?? undefined,
+      lastError: row.last_error ?? undefined,
+      updatedAt: row.updated_at ?? undefined,
+    };
   }
 
   deleteLog(id: string): void {
@@ -179,6 +244,7 @@ class JsonFileStorage implements Storage {
   readonly mode = 'local' as const;
   private filePath: string;
   private logs: Map<string, LogEntry> = new Map();
+  private linkStatus: LinkStatus | null = null;
 
   constructor(sqlitePath: string) {
     this.filePath = sqlitePath.replace(/\.db$/i, '.json');
@@ -227,6 +293,14 @@ class JsonFileStorage implements Storage {
     this.flush();
   }
 
+  upsertLinkStatus(status: LinkStatus): void {
+    this.linkStatus = status;
+  }
+
+  getLinkStatus(): LinkStatus | null {
+    return this.linkStatus;
+  }
+
   close() {}
 }
 
@@ -236,6 +310,8 @@ class FirebasePassthroughStorage implements Storage {
   upsertLogs(_logs: LogEntry[]): void { throw notImpl('upsert'); }
   deleteLog(_id: string): void { throw notImpl('delete'); }
   deleteAllLogs(): void { throw notImpl('deleteAll'); }
+  upsertLinkStatus(_status: LinkStatus): void { /* firebase mode has no local link */ }
+  getLinkStatus(): LinkStatus | null { return null; }
   close() {}
 }
 
@@ -259,6 +335,7 @@ function rowToLog(row: any): LogEntry {
     efficiency: row.efficiency,
     lossWatts: row.loss_watts,
     panelTemp: row.panel_temp ?? undefined,
+    batteryVolts: row.battery_volts ?? undefined,
     gridFreq: row.grid_freq ?? undefined,
     batterySoC: row.battery_soc ?? undefined,
     systemMode: row.system_mode ?? undefined,

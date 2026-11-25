@@ -459,6 +459,8 @@ def build_entry(values: dict, protocol: str, map_name: str) -> dict:
         "lossWatts": max(0.0, round(solar_w - ac_w, 1)),
         "systemMode": "hybrid",
     }
+    if values.get("battery_volts") is not None:
+        entry["batteryVolts"] = round(values["battery_volts"], 1)
     if values.get("battery_soc") is not None and values["battery_soc"] >= 5:
         # A bank sitting at 24-25V is not at 1% - a low reading here is a
         # mis-mapped register, so drop it instead of posting nonsense.
@@ -492,6 +494,19 @@ def post_entry(args, entry) -> bool:
         return False
 
 
+def post_link_status(args, payload) -> None:
+    """Tell the server what the inverter link is doing so the UI can show it."""
+    if not args.link_status_url:
+        return
+    headers = {"Content-Type": "application/json"}
+    if args.token:
+        headers["Authorization"] = "Bearer %s" % args.token
+    try:
+        requests.post(args.link_status_url, json=payload, headers=headers, timeout=3)
+    except Exception:
+        pass
+
+
 def open_serial(port, baud, timeout):
     ser = serial.Serial()
     ser.port = port
@@ -516,6 +531,8 @@ def main():
     p.add_argument("--protocol", choices=["auto", "modbus", "qpigs"], default="auto")
     p.add_argument("--map", choices=["auto", "ui", "guide"], default="auto")
     p.add_argument("--dry-run", action="store_true", help="parse and print, do not POST")
+    p.add_argument("--link-status-url", default=os.environ.get("POWMR_LINK_STATUS_URL", ""),
+                   help="server endpoint that receives the live link state")
     p.add_argument("--usb-pid", default=os.environ.get("POWMR_USB_PID", "7523"),
                    help="USB product id to pin (7523=CH340 direct USB, 5523=CH341 RS485 dongle)")
     args = p.parse_args()
@@ -593,6 +610,16 @@ def main():
 
             entry = build_entry(values, used, map_name)
             BACKOFF["seconds"] = 5
+            post_link_status(args, {
+                "state": "connected",
+                "port": active_port,
+                "protocol": used,
+                "map": map_name,
+                "lastReadingAt": entry["timestamp"],
+                "batteryVolts": entry.get("batteryVolts"),
+                "flaps": FLAPS["count"],
+                "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            })
             if args.dry_run:
                 print("[dry] %s" % json.dumps(entry))
             else:
@@ -611,6 +638,13 @@ def main():
             break
         except serial.SerialException as err:
             note_flap(err)
+            post_link_status(args, {
+                "state": "degraded",
+                "port": active_port,
+                "lastError": str(err),
+                "flaps": FLAPS["count"],
+                "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            })
             try:
                 if ser:
                     ser.close()
@@ -628,6 +662,13 @@ def main():
             # error and re-resolve the device by VID:PID on the next pass.
             print("[!] %s (%s)" % (err, type(err).__name__))
             note_flap(err)
+            post_link_status(args, {
+                "state": "degraded",
+                "port": active_port,
+                "lastError": str(err),
+                "flaps": FLAPS["count"],
+                "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            })
             try:
                 if ser:
                     ser.close()

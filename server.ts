@@ -189,6 +189,26 @@ app.get("/api/bootstrap", (req, res) => {
   });
 });
 
+// Inverter link status (USB bridge -> server). Lets the UI show whether the
+// inverter is really connected instead of guessing from stale rows.
+app.get("/api/bridge/status", requireAuth, (req, res) => {
+  try {
+    const status = storage.mode === 'local' ? storage.getLinkStatus() : null;
+    res.json({ status });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to read link status' });
+  }
+});
+
+app.post("/api/bridge/status", requireAuth, (req, res) => {
+  try {
+    storage.upsertLinkStatus(req.body || {});
+    res.json({ ok: true });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to store link status' });
+  }
+});
+
 // Telemetry logs CRUD endpoints (works for local SQLite mode and USB serial ingestion)
 app.get("/api/logs", requireAuth, (req, res) => {
   try {

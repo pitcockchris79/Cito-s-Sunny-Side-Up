@@ -20,6 +20,7 @@ export interface LogEntry {
   panelTemp?: number; // °C
   gridFreq?: number; // Hz (usually 50 or 60)
   batterySoC?: number; // State of charge in % (optional)
+  batteryVolts?: number; // Battery bank voltage in V (optional)
   systemMode?: 'grid-tied' | 'hybrid' | 'off-grid';
   weather?: 'sunny' | 'cloudy' | 'overcast' | 'rainy' | 'shaded' | 'unknown';
   notes?: string;

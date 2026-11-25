@@ -54,6 +54,7 @@ export default function App() {
   const [showConfig, setShowConfig] = useState<boolean>(false);
   const [seeding, setSeeding] = useState<boolean>(false);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(false);
+  const [linkStatus, setLinkStatus] = useState<any>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [uiNotice, setUiNotice] = useState<{ type: 'info' | 'error'; message: string } | null>(null);
   const [requiresToken, setRequiresToken] = useState<boolean>(false);
@@ -102,6 +103,12 @@ export default function App() {
     }
   };
 
+  // The server returns logs newest-first, but the UI reads logs[logs.length - 1]
+  // as the current reading - keep the array oldest-first so the live values
+  // actually show up.
+  const sortLogsAscending = (entries: LogEntry[]): LogEntry[] =>
+    [...entries].sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+
   // Storage Mode Bootstrap & Auth initialization
   useEffect(() => {
     let isMounted = true;
@@ -124,7 +131,7 @@ export default function App() {
         if (res.ok) {
           const data = await res.json();
           if (isMounted && Array.isArray(data.logs)) {
-            setLogs(data.logs);
+            setLogs(sortLogsAscending(data.logs));
           }
         }
       } catch (e) {
@@ -353,12 +360,21 @@ export default function App() {
     if (storageMode === 'local') {
       const poll = async () => {
         try {
-          const res = await apiFetch('/api/logs?limit=500');
-          if (!res.ok) return;
-          const data = await res.json();
-          if (Array.isArray(data.logs)) {
-            setLogs(data.logs);
-            writeLocalLogs(data.logs);
+          const [logsRes, linkRes] = await Promise.all([
+            apiFetch('/api/logs?limit=500'),
+            apiFetch('/api/bridge/status'),
+          ]);
+          if (logsRes.ok) {
+            const data = await logsRes.json();
+            if (Array.isArray(data.logs)) {
+              const sorted = sortLogsAscending(data.logs);
+              setLogs(sorted);
+              writeLocalLogs(sorted);
+            }
+          }
+          if (linkRes.ok) {
+            const linkData = await linkRes.json();
+            setLinkStatus(linkData.status || null);
           }
         } catch (e) {
           console.warn('Live poll failed - keeping the last known readings', e);
@@ -1024,6 +1040,38 @@ export default function App() {
     return logs[logs.length - 1];
   }, [logs]);
 
+  // Inverter link state - taken from the bridge's own report plus the age of
+  // the last reading, so a dead link reads as dead instead of looking live.
+  const linkAgeSec = useMemo(() => {
+    const stamp = linkStatus?.lastReadingAt || latestLog?.timestamp;
+    if (!stamp) return null;
+    const age = Math.round((Date.now() - new Date(stamp).getTime()) / 1000);
+    return age >= 0 ? age : null;
+  }, [linkStatus, latestLog]);
+
+  const linkState: 'connected' | 'degraded' | 'down' = useMemo(() => {
+    if (!linkStatus && !latestLog) return 'down';
+    if (linkStatus?.state === 'connected' && linkAgeSec !== null && linkAgeSec <= 45) {
+      return 'connected';
+    }
+    if (linkStatus?.state === 'degraded' || (linkAgeSec !== null && linkAgeSec <= 120)) {
+      return 'degraded';
+    }
+    return 'down';
+  }, [linkStatus, linkAgeSec, latestLog]);
+
+  const linkLabel = linkState === 'connected'
+    ? `USB LINK LIVE${linkAgeSec !== null ? ` · ${linkAgeSec}s` : ''}`
+    : linkState === 'degraded'
+      ? `USB LINK DEGRADED${linkAgeSec !== null ? ` · ${linkAgeSec}s` : ''}`
+      : 'USB LINK DOWN';
+
+  const linkTitle = linkStatus
+    ? `${linkStatus.port || 'no device'} | ${(linkStatus.protocol || '-').toUpperCase()} | map ${linkStatus.map || '-'}`
+      + (linkStatus.lastError ? ` | ${linkStatus.lastError}` : '')
+      + (linkStatus.flaps ? ` | ${linkStatus.flaps} link drop(s) in the last minute` : '')
+    : 'No link status reported by the bridge yet';
+
   return (
     <div className="min-h-screen bg-[#0A0B0D] text-slate-100 font-mono antialiased pb-16">
       {/* Top Professional Header */}
@@ -1044,6 +1092,19 @@ export default function App() {
 
           {/* Quick controls in header */}
           <div className="flex flex-wrap items-center gap-2">
+            <div
+              className={`text-[10px] font-mono font-bold px-3.5 py-2 flex items-center gap-1.5 uppercase border ${
+                linkState === 'connected'
+                  ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/40'
+                  : linkState === 'degraded'
+                    ? 'bg-amber-500/10 text-amber-400 border-amber-500/40'
+                    : 'bg-red-500/10 text-red-400 border-red-500/40'
+              }`}
+              title={linkTitle}
+            >
+              <Usb size={12} className={linkState === 'connected' ? 'animate-pulse' : ''} />
+              {linkLabel}
+            </div>
             <button
               onClick={() => setAutoRefresh(!autoRefresh)}
               className={`text-[10px] font-mono font-bold px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer border ${
@@ -1476,7 +1537,7 @@ export default function App() {
           {systemMode !== 'grid-tied' && (
             <MetricCard
               title="Battery Storage (LFP Bank)"
-              value={latestLog?.batterySoC !== undefined ? `${latestLog.batterySoC}` : "72"}
+              value={latestLog?.batterySoC !== undefined ? `${latestLog.batterySoC}` : "--"}
               unit="%"
               icon={TrendingUp}
               iconColor="text-yellow-500"
@@ -1484,7 +1545,7 @@ export default function App() {
               description={
                 latestLog 
                   ? `BANK STATUS: ${latestLog.solarWatts > (latestLog.inverterWatts + 150) ? 'CHARGING' : latestLog.solarWatts < latestLog.inverterWatts ? 'DRAINING' : 'STANDBY'}`
-                  : 'INTEGRATED 51.2V 100AH LiFePO4'
+                  : 'NO INVERTER DATA - BRIDGE NOT REPORTING'
               }
             >
               <div className="w-full bg-slate-900 h-2 border border-slate-800 p-0.5 mt-2">
@@ -1494,8 +1555,16 @@ export default function App() {
                 />
               </div>
               <div className="flex justify-between items-center text-[10px] text-slate-500 mt-2">
-                <span className="uppercase">BANK TEMP / HEALTH:</span>
-                <span className="font-bold text-slate-200">28°C / 100% SOH</span>
+                <span className="uppercase">BANK VOLTS:</span>
+                <span className="font-bold text-slate-200">
+                  {latestLog?.batteryVolts !== undefined ? `${latestLog.batteryVolts.toFixed(1)}V` : 'NO DATA'}
+                </span>
+              </div>
+              <div className="flex justify-between items-center text-[10px] text-slate-500 mt-1">
+                <span className="uppercase">HEATSINK:</span>
+                <span className="font-bold text-slate-200">
+                  {latestLog?.panelTemp !== undefined ? `${latestLog.panelTemp}°C` : '--'}
+                </span>
               </div>
             </MetricCard>
           )}
