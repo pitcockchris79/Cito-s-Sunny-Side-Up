@@ -1494,7 +1494,11 @@ export default function App() {
             icon={Sun}
             iconColor="text-yellow-500"
             iconBg="bg-yellow-500/10"
-            description={latestLog ? `V: ${(latestLog.solarVolts ?? 0).toFixed(1)}V  ·  A: ${(latestLog.solarAmps ?? 0).toFixed(2)}A` : "NO READINGS REGISTERED"}
+            description={latestLog
+              ? ((latestLog.solarVolts || latestLog.solarWatts)
+                  ? `V: ${(latestLog.solarVolts ?? 0).toFixed(1)}V  ·  A: ${(latestLog.solarAmps ?? 0).toFixed(2)}A`
+                  : 'NO PV INPUT DETECTED')
+              : "NO READINGS REGISTERED"}
           >
             <div className="flex justify-between items-center text-[10px] text-slate-500">
               <span className="uppercase">PEAK DC PRODUCTION:</span>
@@ -1514,7 +1518,11 @@ export default function App() {
             icon={Zap}
             iconColor="text-emerald-400"
             iconBg="bg-emerald-500/10"
-            description={latestLog ? `V: ${(latestLog.inverterVolts ?? 0).toFixed(1)}V  ·  A: ${(latestLog.inverterAmps ?? 0).toFixed(2)}A` : "NO READINGS REGISTERED"}
+            description={latestLog
+              ? ((latestLog.inverterVolts || latestLog.inverterWatts)
+                  ? `V: ${(latestLog.inverterVolts ?? 0).toFixed(1)}V  ·  A: ${(latestLog.inverterAmps ?? 0).toFixed(2)}A`
+                  : 'INVERTER IDLE - NO AC OUTPUT')
+              : "NO READINGS REGISTERED"}
           >
             <div className="flex justify-between items-center text-[10px] text-slate-500">
               <span className="uppercase">PEAK AC LOAD:</span>
