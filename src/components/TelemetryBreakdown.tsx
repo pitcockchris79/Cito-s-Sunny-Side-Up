@@ -57,17 +57,19 @@ export const TelemetryBreakdown: React.FC<Props> = ({ log }) => {
 
   // Where a field can come from more than one place, prefer the explicit
   // extra bag and fall back to the core fields.
-  const mainsWatts = extra.mainsWatts ?? (bypass ? log.inverterWatts : undefined);
-  const mainsAmps = extra.mainsAmps ?? (bypass ? log.inverterAmps : undefined);
-  const mainsVolts = extra.mainsVolts ?? (bypass ? log.inverterVolts : undefined);
+  // Only VERIFIED sources get a number. The registers this unit does not
+  // implement must render as "--", never as a measured zero.
+  const mainsWatts = extra.mainsWatts;
+  const mainsAmps = extra.mainsAmps;
+  const mainsVolts = extra.mainsVolts;
 
-  const invWatts = extra.inverterStageWatts ?? (bypass ? undefined : log.inverterWatts);
-  const invAmps = extra.inverterStageAmps ?? (bypass ? undefined : log.inverterAmps);
-  const invVolts = extra.inverterVolts ?? (bypass ? undefined : log.inverterVolts);
+  const invWatts = extra.inverterStageWatts;
+  const invAmps = extra.inverterStageAmps;
+  const invVolts = extra.inverterVolts;
 
-  const pvWatts = extra.pvWatts ?? log.solarWatts;
-  const pvAmps = extra.pvAmps ?? log.solarAmps;
-  const pvVolts = extra.pvVolts ?? log.solarVolts;
+  const pvWatts = extra.pvWatts;
+  const pvAmps = extra.pvAmps;
+  const pvVolts = extra.pvVolts;
 
   const battVolts = extra.batteryVolts ?? log.batteryVolts;
   const battAmps = extra.batteryAmps ?? log.batteryAmps;

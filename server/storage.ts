@@ -48,6 +48,7 @@ export interface LinkStatus {
   lastReadingAt?: string;
   batteryVolts?: number;
   batteryOnly?: boolean;
+  raw?: number[];
   flaps?: number;
   lastError?: string;
   updatedAt?: string;
@@ -124,6 +125,7 @@ class SqliteStorage implements Storage {
         last_reading_at TEXT,
         battery_volts REAL,
         battery_only INTEGER,
+        raw TEXT,
         flaps INTEGER,
         last_error TEXT,
         updated_at TEXT
@@ -134,6 +136,7 @@ class SqliteStorage implements Storage {
     try { this.db.exec('ALTER TABLE logs ADD COLUMN battery_amps REAL'); } catch { /* already present */ }
     try { this.db.exec('ALTER TABLE logs ADD COLUMN extra TEXT'); } catch { /* already present */ }
     try { this.db.exec('ALTER TABLE link_status ADD COLUMN battery_only INTEGER'); } catch { /* already present */ }
+    try { this.db.exec('ALTER TABLE link_status ADD COLUMN raw TEXT'); } catch { /* already present */ }
   }
 
   listLogs(limit?: number): LogEntry[] {
@@ -210,18 +213,20 @@ class SqliteStorage implements Storage {
 
   upsertLinkStatus(status: LinkStatus): void {
     this.db.prepare(`
-      INSERT INTO link_status (id, state, port, protocol, map, last_reading_at, battery_volts, battery_only, flaps, last_error, updated_at)
-      VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO link_status (id, state, port, protocol, map, last_reading_at, battery_volts, battery_only, raw, flaps, last_error, updated_at)
+      VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         state = excluded.state, port = excluded.port, protocol = excluded.protocol,
         map = excluded.map, last_reading_at = excluded.last_reading_at,
         battery_volts = excluded.battery_volts, battery_only = excluded.battery_only,
-        flaps = excluded.flaps,
+        raw = excluded.raw, flaps = excluded.flaps,
         last_error = excluded.last_error, updated_at = excluded.updated_at
     `).run(
       status.state ?? null, status.port ?? null, status.protocol ?? null, status.map ?? null,
       status.lastReadingAt ?? null, status.batteryVolts ?? null,
-      status.batteryOnly ? 1 : 0, status.flaps ?? null,
+      status.batteryOnly ? 1 : 0,
+      status.raw ? JSON.stringify(status.raw) : null,
+      status.flaps ?? null,
       status.lastError ?? null, status.updatedAt ?? new Date().toISOString()
     );
   }
@@ -237,6 +242,7 @@ class SqliteStorage implements Storage {
       lastReadingAt: row.last_reading_at ?? undefined,
       batteryVolts: row.battery_volts ?? undefined,
       batteryOnly: row.battery_only ? true : false,
+      raw: row.raw ? safeParseExtra(row.raw) as any : undefined,
       flaps: row.flaps ?? undefined,
       lastError: row.last_error ?? undefined,
       updatedAt: row.updated_at ?? undefined,

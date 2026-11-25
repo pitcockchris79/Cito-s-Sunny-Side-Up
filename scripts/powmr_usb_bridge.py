@@ -499,6 +499,13 @@ def build_entry(values: dict, protocol: str, map_name: str) -> dict:
         extra["mainsBypass"] = (code == 2)
     if values.get("battery_amps") is not None:
         extra["batteryAmps"] = round(values["battery_amps"], 1)
+    ac_watts_val = values.get("ac_watts")
+    if ac_watts_val is not None:
+        extra["acOutputWatts"] = round(ac_watts_val, 1)
+        if extra.get("mainsBypass"):
+            extra["mainsWatts"] = round(ac_watts_val, 1)
+        else:
+            extra["inverterStageWatts"] = round(ac_watts_val, 1)
     if extra:
         entry["extra"] = extra
     if values.get("battery_soc") is not None and values["battery_soc"] >= 5:
