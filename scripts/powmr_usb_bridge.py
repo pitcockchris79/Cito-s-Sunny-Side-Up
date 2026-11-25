@@ -68,9 +68,9 @@ def note_flap(reason):
         FLAPS["since"] = now
         FLAPS["count"] = 0
     FLAPS["count"] += 1
-    BACKOFF["seconds"] = min(30, BACKOFF["seconds"] * 2)
-    print("[!] USB link dropped (%s) - flap %d in the last minute, next probe in %ds"
-          % (reason, FLAPS["count"], BACKOFF["seconds"]), flush=True)
+    BACKOFF["seconds"] = min(10, BACKOFF["seconds"] * 2)
+    print("[!] USB link dropped (%s) - flap %d in the last minute, re-binding in 1s"
+          % (reason, FLAPS["count"]), flush=True)
     if FLAPS["count"] == 3:
         print("[!] USB LINK UNSTABLE - put a USB 2.0 hub between the box and the "
               "inverter, or move to a USB 2.0 port / shorter cable", flush=True)
@@ -333,6 +333,10 @@ def candidate_ports(preferred: str, prefer_pid: str = None):
     cands = []
     if preferred and preferred != "auto":
         cands.append(preferred)
+    # Stable udev name for the inverter's own USB port. The ttyUSB number
+    # changes on every re-enumeration, so /dev/inverter is the path to open.
+    if "/dev/inverter" not in cands:
+        cands.append("/dev/inverter")
     cands.extend(sorted(glob.glob("/dev/serial/by-id/*")))
     for pattern in ("/dev/ttyUSB*", "/dev/ttyACM*"):
         cands.extend(sorted(glob.glob(pattern)))
@@ -654,7 +658,7 @@ def main():
                 silent_ports.pop(active_port, None)
             ser = None
             active_port = None
-            time.sleep(BACKOFF["seconds"])
+            time.sleep(1.0)
         except Exception as err:
             # Any serial-layer failure means the handle is suspect. A
             # re-enumerated CH340 leaves the old fd dead and pyserial reports
@@ -678,7 +682,9 @@ def main():
                 silent_ports.pop(active_port, None)
             ser = None
             active_port = None
-            time.sleep(BACKOFF["seconds"])
+            # ENODEV (-19) means the device was re-enumerated: the udev
+            # symlink needs a moment to re-bind, so wait ~1s and reopen it.
+            time.sleep(1.0)
             continue
 
 
