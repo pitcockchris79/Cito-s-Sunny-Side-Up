@@ -2,6 +2,7 @@ import { useState, useEffect, useMemo, useRef } from 'react';
 import { jsPDF } from 'jspdf';
 import { LogEntry, InverterStats } from './types';
 import { MetricCard, EfficiencyGauge } from './components/MetricCard';
+import { TelemetryBreakdown } from './components/TelemetryBreakdown';
 import { InverterForm } from './components/InverterForm';
 import { LogTable } from './components/LogTable';
 import { AnalyticsCharts } from './components/AnalyticsCharts';
@@ -1580,6 +1581,11 @@ export default function App() {
               </div>
             </MetricCard>
           )}
+        </div>
+
+        {/* Full inverter telemetry breakdown */}
+        <div className="mt-6">
+          <TelemetryBreakdown log={latestLog} />
         </div>
 
         {/* Environmental & Financial Impact Dashboard */}

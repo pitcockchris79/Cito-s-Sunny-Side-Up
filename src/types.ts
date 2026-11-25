@@ -21,6 +21,11 @@ export interface LogEntry {
   gridFreq?: number; // Hz (usually 50 or 60)
   batterySoC?: number; // State of charge in % (optional)
   batteryVolts?: number; // Battery bank voltage in V (optional)
+  batteryAmps?: number; // Battery current in A (negative = charging)
+  // Free-form telemetry bag for fields this unit exposes outside the core set
+  // (mains AC, inverter stage, PV, battery charge detail). Keys are stable
+  // strings; missing keys simply render as "--" in the UI.
+  extra?: Record<string, number | boolean | string | null>;
   systemMode?: 'grid-tied' | 'hybrid' | 'off-grid';
   weather?: 'sunny' | 'cloudy' | 'overcast' | 'rainy' | 'shaded' | 'unknown';
   notes?: string;

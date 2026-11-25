@@ -63,7 +63,15 @@ BACKOFF = {"seconds": 5}
 
 # Does this unit expose AC/PV telemetry over USB at all? Some models answer
 # with only 16 registers of battery data and never report the inverter side.
-BATTERY_ONLY = {"streak": 0, "only": False}
+BATTERY_ONLY = {"seen_ac": False, "only": False}
+
+# Last raw register block, so unknown registers can be mapped while the
+# inverter changes state (mains bypass <-> inverter <-> PV charging).
+RAW = {"values": []}
+
+# Registers that are signed 16-bit. 0x0102 is the battery current: 65330
+# is -66 raw = -6.6 A (charging), not +6533 A.
+SIGNED_FIELDS = {"battery_amps"}
 
 
 def note_flap(reason):
@@ -133,6 +141,9 @@ MAPS = {
         "ac_watts":         (0x010E, 1.0),
         "load_pct":         (0x0113, 1.0),
         "heatsink_c":       (0x0115, 1.0),
+        # 0x010B is a state code on this unit: 1 = battery/inverter mode,
+        # 2 = AC mains bypass (the output watts are then MAIN AC power).
+        "mode_code":        (0x010B, 1.0),
     },
     # classic Voltronic / PowMr VM III "real time" map
     "classic": {
@@ -229,6 +240,8 @@ def parse_modbus_registers(data: bytes, map_name: str) -> dict:
         if idx < 0 or idx * 2 + 2 > len(data):
             continue
         raw = int.from_bytes(data[idx * 2:idx * 2 + 2], "big")
+        if field in SIGNED_FIELDS and raw >= 0x8000:
+            raw -= 0x10000
         values[field] = round(raw * scale, 3)
     return values
 
@@ -429,6 +442,7 @@ def poll_once(ser, args, active_protocol):
     if active_protocol in (None, "modbus"):
         data = read_modbus(ser, args.slave, args.timeout)
         if data is not None:
+            RAW["values"] = [int.from_bytes(data[2*i:2*i+2], "big") for i in range(len(data)//2)]
             map_name, values = pick_modbus_map(data, args.map, ACTIVE_MAP["name"])
             if map_name != ACTIVE_MAP["name"]:
                 print("[i] register map: %s -> %s" % (ACTIVE_MAP["name"] or "none", map_name))
@@ -472,6 +486,21 @@ def build_entry(values: dict, protocol: str, map_name: str) -> dict:
     }
     if values.get("battery_volts") is not None:
         entry["batteryVolts"] = round(values["battery_volts"], 1)
+    if values.get("battery_amps") is not None:
+        entry["batteryAmps"] = round(values["battery_amps"], 1)
+    # Free-form telemetry bag: the UI renders whatever keys are present.
+    extra = {}
+    mode_code = values.get("mode_code")
+    if mode_code is not None:
+        code = int(mode_code)
+        extra["inverterModeCode"] = code
+        extra["inverterOn"] = code != 2
+        extra["mode"] = {1: "INVERTER / BATTERY", 2: "MAINS BYPASS"}.get(code, "UNKNOWN")
+        extra["mainsBypass"] = (code == 2)
+    if values.get("battery_amps") is not None:
+        extra["batteryAmps"] = round(values["battery_amps"], 1)
+    if extra:
+        entry["extra"] = extra
     if values.get("battery_soc") is not None and values["battery_soc"] >= 5:
         # A bank sitting at 24-25V is not at 1% - a low reading here is a
         # mis-mapped register, so drop it instead of posting nonsense.
@@ -485,6 +514,11 @@ def build_entry(values: dict, protocol: str, map_name: str) -> dict:
         note += ", %.1fV Batt" % values["battery_volts"]
     if BATTERY_ONLY["only"]:
         note += " [USB PORT EXPOSES BATTERY DATA ONLY]"
+    mode_code = values.get("mode_code")
+    if mode_code is not None:
+        note += " [MODE %d]" % int(mode_code)
+        if int(mode_code) == 2:
+            note += " [AC MAINS BYPASS - OUTPUT WATTS ARE MAIN AC]"
     entry["notes"] = note
     return entry
 
@@ -627,11 +661,12 @@ def main():
             # only carries battery telemetry.
             ac_keys = ("ac_volts", "ac_watts", "ac_amps", "grid_freq",
                         "solar_volts", "solar_amps", "load_pct")
-            if values and all((values.get(k) or 0) == 0 for k in ac_keys):
-                BATTERY_ONLY["streak"] += 1
-            else:
-                BATTERY_ONLY["streak"] = 0
-            BATTERY_ONLY["only"] = BATTERY_ONLY["streak"] >= 3
+            # Sticky: this port is only "battery only" if it has NEVER
+            # reported AC/PV data. A zero right now just means the inverter
+            # is idle - that is not the same thing.
+            if values and any((values.get(k) or 0) != 0 for k in ac_keys):
+                BATTERY_ONLY["seen_ac"] = True
+            BATTERY_ONLY["only"] = not BATTERY_ONLY["seen_ac"]
             post_link_status(args, {
                 "state": "connected",
                 "port": active_port,
@@ -640,6 +675,7 @@ def main():
                 "lastReadingAt": entry["timestamp"],
                 "batteryVolts": entry.get("batteryVolts"),
                 "batteryOnly": BATTERY_ONLY["only"],
+                "raw": RAW["values"],
                 "flaps": FLAPS["count"],
                 "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             })

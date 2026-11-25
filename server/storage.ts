@@ -20,6 +20,8 @@ export interface LogEntry {
   gridFreq?: number;
   batterySoC?: number;
   batteryVolts?: number;
+  batteryAmps?: number;
+  extra?: Record<string, number | boolean | string | null>;
   systemMode?: 'grid-tied' | 'hybrid' | 'off-grid';
   weather?: 'sunny' | 'cloudy' | 'overcast' | 'rainy' | 'shaded' | 'unknown';
   notes?: string;
@@ -104,6 +106,8 @@ class SqliteStorage implements Storage {
         grid_freq REAL,
         battery_soc REAL,
         battery_volts REAL,
+        battery_amps REAL,
+        extra TEXT,
         system_mode TEXT,
         weather TEXT,
         notes TEXT,
@@ -127,6 +131,8 @@ class SqliteStorage implements Storage {
     `);
     // Databases created before these columns existed.
     try { this.db.exec('ALTER TABLE logs ADD COLUMN battery_volts REAL'); } catch { /* already present */ }
+    try { this.db.exec('ALTER TABLE logs ADD COLUMN battery_amps REAL'); } catch { /* already present */ }
+    try { this.db.exec('ALTER TABLE logs ADD COLUMN extra TEXT'); } catch { /* already present */ }
     try { this.db.exec('ALTER TABLE link_status ADD COLUMN battery_only INTEGER'); } catch { /* already present */ }
   }
 
@@ -150,10 +156,10 @@ class SqliteStorage implements Storage {
         solar_volts, solar_amps, solar_watts,
         inverter_volts, inverter_amps, inverter_watts,
         efficiency, loss_watts,
-        panel_temp, grid_freq, battery_soc, battery_volts,
+        panel_temp, grid_freq, battery_soc, battery_volts, battery_amps, extra,
         system_mode, weather, notes, user_id
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         timestamp       = excluded.timestamp,
         solar_volts     = excluded.solar_volts,
@@ -168,6 +174,8 @@ class SqliteStorage implements Storage {
         grid_freq       = excluded.grid_freq,
         battery_soc     = excluded.battery_soc,
         battery_volts   = excluded.battery_volts,
+        battery_amps    = excluded.battery_amps,
+        extra           = excluded.extra,
         system_mode     = excluded.system_mode,
         weather         = excluded.weather,
         notes           = excluded.notes,
@@ -186,6 +194,8 @@ class SqliteStorage implements Storage {
           log.efficiency ?? 0, log.lossWatts ?? 0,
           log.panelTemp ?? null, log.gridFreq ?? null, log.batterySoC ?? null,
           log.batteryVolts ?? null,
+          log.batteryAmps ?? null,
+          log.extra ? JSON.stringify(log.extra) : null,
           log.systemMode ?? null, log.weather ?? null, log.notes ?? null,
           log.userId ?? null
         );
@@ -328,6 +338,15 @@ function notImpl(op: string) {
   );
 }
 
+function safeParseExtra(text: string): Record<string, any> | undefined {
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function rowToLog(row: any): LogEntry {
   return {
     id: row.id,
@@ -342,6 +361,8 @@ function rowToLog(row: any): LogEntry {
     lossWatts: row.loss_watts,
     panelTemp: row.panel_temp ?? undefined,
     batteryVolts: row.battery_volts ?? undefined,
+    batteryAmps: row.battery_amps ?? undefined,
+    extra: row.extra ? safeParseExtra(row.extra) : undefined,
     gridFreq: row.grid_freq ?? undefined,
     batterySoC: row.battery_soc ?? undefined,
     systemMode: row.system_mode ?? undefined,
