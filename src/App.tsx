@@ -1556,8 +1556,10 @@ export default function App() {
               iconColor="text-yellow-500"
               iconBg="bg-yellow-500/10"
               description={
-                latestLog 
-                  ? `BANK STATUS: ${latestLog.solarWatts > (latestLog.inverterWatts + 150) ? 'CHARGING' : latestLog.solarWatts < latestLog.inverterWatts ? 'DRAINING' : 'STANDBY'}`
+                latestLog
+                  ? `BANK STATUS: ${latestLog.batteryAmps !== undefined
+                      ? (latestLog.batteryAmps < -0.2 ? 'CHARGING' : latestLog.batteryAmps > 0.2 ? 'DRAINING' : 'IDLE')
+                      : (latestLog.solarWatts > (latestLog.inverterWatts + 150) ? 'CHARGING' : latestLog.solarWatts < latestLog.inverterWatts ? 'DRAINING' : 'STANDBY')}`
                   : 'NO INVERTER DATA - BRIDGE NOT REPORTING'
               }
             >
