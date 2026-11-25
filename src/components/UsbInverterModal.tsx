@@ -158,12 +158,44 @@ export const UsbInverterModal: React.FC<UsbInverterModalProps> = ({
   };
 
   /* -------------------------------------------------------------------------- */
+  /*  Modbus frame helpers                                                     */
+  /* -------------------------------------------------------------------------- */
+  // CRC-16/MODBUS. The old code hard-coded the CRC bytes and they were wrong,
+  // so the inverter silently ignored the frame and never replied at all.
+  const modbusCrc16 = (bytes: number[]): number[] => {
+    let crc = 0xFFFF;
+    for (const b of bytes) {
+      crc ^= b;
+      for (let i = 0; i < 8; i++) {
+        crc = (crc & 1) ? (crc >> 1) ^ 0xA001 : crc >> 1;
+      }
+    }
+    return [crc & 0xFF, (crc >> 8) & 0xFF];
+  };
+
+  // Read holding registers. The LMV3K24V-H only implements 0x0100-0x010F;
+  // asking for 22 registers comes back as Modbus exception 02 (illegal data
+  // address), which is exactly what the old request did.
+  const buildReadRegisters = (addr: number, qty: number): Uint8Array => {
+    const body = [0x01, 0x03, (addr >> 8) & 0xFF, addr & 0xFF, (qty >> 8) & 0xFF, qty & 0xFF];
+    return new Uint8Array([...body, ...modbusCrc16(body)]);
+  };
+
+  const MODBUS_EXCEPTION_TEXT: Record<number, string> = {
+    1: 'Illegal function',
+    2: 'Illegal data address (register range not implemented by this unit)',
+    3: 'Illegal data value',
+    4: 'Slave device failure',
+    6: 'Slave device busy'
+  };
+
+  /* -------------------------------------------------------------------------- */
   /*  Frame Parser for Modbus RTU & QPIGS                                       */
   /* -------------------------------------------------------------------------- */
   const parseInverterData = (rawText: string, rawBytes?: Uint8Array): DecodedInverterData | null => {
     try {
       // 1. Modbus RTU Parser (Holding registers 0x0100 - 0x0115)
-      if (rawBytes && rawBytes.length >= 25 && rawBytes[1] === 0x03) {
+      if (rawBytes && rawBytes.length >= 5 && rawBytes[1] === 0x03 && rawBytes.length >= 3 + rawBytes[2]) {
         const byteCount = rawBytes[2];
         if (rawBytes.length >= 3 + byteCount) {
           const view = new DataView(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
@@ -192,7 +224,9 @@ export const UsbInverterModal: React.FC<UsbInverterModalProps> = ({
           // Reg 0x0113 (Offset +41): Load Percent (%)
           const loadPercent = rawBytes.length >= 43 ? view.getUint16(41) : 0;
           // Reg 0x0115 (Offset +45): Heatsink Temp (°C)
-          const temp = rawBytes.length >= 47 ? view.getInt16(45) : 38;
+          // Heatsink temp lives outside this unit's readable block - report
+          // nothing rather than a fake value.
+          const temp = rawBytes.length >= 47 ? view.getInt16(45) : 0;
 
           const eff = calcEff({ solarWatts, inverterWatts });
           const loss = calcLoss({ solarWatts, inverterWatts });
@@ -382,14 +416,23 @@ export const UsbInverterModal: React.FC<UsbInverterModalProps> = ({
             }
             textBuffer = '';
             byteBuffer = new Uint8Array(0);
-          } else if (byteBuffer.length >= 49) {
-            // Modbus response complete
-            appendLog('rx', `Modbus RTU Response: ${byteBuffer.length} bytes received`, hexString);
-            const decoded = parseInverterData('', byteBuffer);
-            if (decoded) {
-              handleNewDecodedReading(decoded);
-            }
+          } else if (byteBuffer.length >= 5 && byteBuffer[1] === 0x83) {
+            // Modbus exception frame - surface it instead of dropping it
+            const code = byteBuffer[2];
+            const bufHex = Array.from(byteBuffer).map(b => b.toString(16).padStart(2, '0').toUpperCase()).join(' ');
+            appendLog('err', `Modbus exception 0x${code.toString(16).padStart(2, '0')}: ${MODBUS_EXCEPTION_TEXT[code] || 'unknown exception'}`, bufHex);
             byteBuffer = new Uint8Array(0);
+          } else if (byteBuffer.length >= 5 && byteBuffer[1] === 0x03) {
+            // Modbus response complete - length comes from the byte-count field
+            const expected = 3 + byteBuffer[2] + 2;
+            if (byteBuffer.length >= expected) {
+              appendLog('rx', `Modbus RTU Response: ${byteBuffer.length} bytes received`, hexString);
+              const decoded = parseInverterData('', byteBuffer);
+              if (decoded) {
+                handleNewDecodedReading(decoded);
+              }
+              byteBuffer = new Uint8Array(0);
+            }
           }
         }
       }
@@ -418,13 +461,15 @@ export const UsbInverterModal: React.FC<UsbInverterModalProps> = ({
           setTxCount(c => c + cmd.length);
           appendLog('tx', 'Sent ASCII Query: QPIGS<CR>', '51 50 49 47 53 0D');
         } else {
-          // Send Modbus RTU Read Holding Registers (Slave 1, Reg 0x0100, 22 regs)
-          // Query: [01 03 01 00 00 16 44 32]
-          const cmd = new Uint8Array([0x01, 0x03, 0x01, 0x00, 0x00, 0x16, 0x44, 0x32]);
+          // Modbus RTU Read Holding Registers: Slave 1, 0x0100, 16 regs
+          // (0x0100-0x010F is the only block this unit implements). The CRC
+          // is computed, never hard-coded.
+          const cmd = buildReadRegisters(0x0100, 16);
+          const cmdHex = Array.from(cmd).map(b => b.toString(16).padStart(2, '0').toUpperCase()).join(' ');
           await writer.write(cmd);
           writer.releaseLock();
           setTxCount(c => c + cmd.length);
-          appendLog('tx', 'Sent Modbus RTU: Slave 1, Func 0x03 (Reg 0x0100..0x0115, 22 regs)', '01 03 01 00 00 16 44 32');
+          appendLog('tx', 'Sent Modbus RTU: Slave 1, Func 0x03 (Reg 0x0100..0x010F, 16 regs)', cmdHex);
         }
       } catch (err: any) {
         appendLog('err', `Failed to send query: ${err.message || err}`);

@@ -9,3 +9,4 @@ coverage/
 data/
 __pycache__/
 *.pyc
+src-tauri/target/
