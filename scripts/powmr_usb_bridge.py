@@ -320,18 +320,18 @@ def usb_vid_pid(dev_path: str):
     return None, None
 
 
-def candidate_ports(preferred: str, prefer_pid: str = None):
+def candidate_ports(preferred: str, prefer_pids=None):
     """Serial devices that could be the inverter, preferred one first.
 
     The PowMr enumerates as a CP2102/CH340 USB-serial bridge, so the tty name
     shifts with replug order - never hardcode /dev/ttyUSB0. Devices that are
     not USB-serial bridge chips (the LTE modem, a console) are skipped.
 
-    prefer_pid pins the chip by USB product id so a second adapter on the same
-    bus (a USB-RS485 dongle, for example) is never poked:
-      7523 = CH340 = the inverter's own USB Type-B port (works)
-      5523 = CH341 = a USB-RS485 dongle
+    prefer_pids pins the chips by USB product id, in preference order:
+      7523 = CH340 = the inverter's own USB Type-B port (battery telemetry only)
+      5523 = CH341 = a USB-RS485 dongle on the inverter's RJ45 (full telemetry)
     """
+    want = [str(x).lower() for x in (prefer_pids or []) if str(x).strip()]
     matched = []
     fallback = []
     cands = []
@@ -354,12 +354,15 @@ def candidate_ports(preferred: str, prefer_pid: str = None):
         vid, pid = usb_vid_pid(c)
         if vid and vid.lower() not in KNOWN_USB_SERIAL_VENDORS:
             continue
-        if prefer_pid and (pid or "").lower() != prefer_pid.lower():
+        low = (pid or "").lower()
+        if want and low not in want:
             fallback.append(c)
             continue
-        matched.append(c)
+        rank = want.index(low) if (want and low in want) else len(want)
+        matched.append((rank, c))
     if matched:
-        return matched
+        matched.sort(key=lambda item: item[0])
+        return [c for _, c in matched]
     return fallback
 
 
@@ -543,8 +546,8 @@ def main():
     p.add_argument("--dry-run", action="store_true", help="parse and print, do not POST")
     p.add_argument("--link-status-url", default=os.environ.get("POWMR_LINK_STATUS_URL", ""),
                    help="server endpoint that receives the live link state")
-    p.add_argument("--usb-pid", default=os.environ.get("POWMR_USB_PID", "7523"),
-                   help="USB product id to pin (7523=CH340 direct USB, 5523=CH341 RS485 dongle)")
+    p.add_argument("--usb-pid", default=os.environ.get("POWMR_USB_PID", "7523,5523"),
+                   help="USB product ids to pin, in preference order (7523=CH340 direct USB, 5523=CH341 RS485 dongle)")
     args = p.parse_args()
 
     print("=" * 70)
@@ -565,7 +568,7 @@ def main():
             if ser is None or not ser.is_open:
                 ser = None
                 active_port = None
-                ports = candidate_ports(args.port, args.usb_pid)
+                ports = candidate_ports(args.port, [x for x in str(args.usb_pid).split(",") if x.strip()])
                 for path in ports:
                     if time.time() - silent_ports.get(path, 0) < SILENT_RETRY_SEC:
                         continue
