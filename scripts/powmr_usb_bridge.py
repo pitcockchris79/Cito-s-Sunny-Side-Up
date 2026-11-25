@@ -61,6 +61,10 @@ FLAPS = {"count": 0, "since": time.time()}
 # drop loop alive instead of letting it settle.
 BACKOFF = {"seconds": 5}
 
+# Does this unit expose AC/PV telemetry over USB at all? Some models answer
+# with only 16 registers of battery data and never report the inverter side.
+BATTERY_ONLY = {"streak": 0, "only": False}
+
 
 def note_flap(reason):
     now = time.time()
@@ -476,6 +480,8 @@ def build_entry(values: dict, protocol: str, map_name: str) -> dict:
     note = "PowMr %s/%s: %.1fV PV, %.0fW AC" % (protocol.upper(), map_name, solar_v, ac_w)
     if values.get("battery_volts") is not None:
         note += ", %.1fV Batt" % values["battery_volts"]
+    if BATTERY_ONLY["only"]:
+        note += " [USB PORT EXPOSES BATTERY DATA ONLY]"
     entry["notes"] = note
     return entry
 
@@ -614,6 +620,15 @@ def main():
 
             entry = build_entry(values, used, map_name)
             BACKOFF["seconds"] = 5
+            # Consecutive reads with every AC/PV register at zero => this port
+            # only carries battery telemetry.
+            ac_keys = ("ac_volts", "ac_watts", "ac_amps", "grid_freq",
+                        "solar_volts", "solar_amps", "load_pct")
+            if values and all((values.get(k) or 0) == 0 for k in ac_keys):
+                BATTERY_ONLY["streak"] += 1
+            else:
+                BATTERY_ONLY["streak"] = 0
+            BATTERY_ONLY["only"] = BATTERY_ONLY["streak"] >= 3
             post_link_status(args, {
                 "state": "connected",
                 "port": active_port,
@@ -621,6 +636,7 @@ def main():
                 "map": map_name,
                 "lastReadingAt": entry["timestamp"],
                 "batteryVolts": entry.get("batteryVolts"),
+                "batteryOnly": BATTERY_ONLY["only"],
                 "flaps": FLAPS["count"],
                 "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             })

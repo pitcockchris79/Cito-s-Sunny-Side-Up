@@ -1495,9 +1495,11 @@ export default function App() {
             iconColor="text-yellow-500"
             iconBg="bg-yellow-500/10"
             description={latestLog
-              ? ((latestLog.solarVolts || latestLog.solarWatts)
-                  ? `V: ${(latestLog.solarVolts ?? 0).toFixed(1)}V  ·  A: ${(latestLog.solarAmps ?? 0).toFixed(2)}A`
-                  : 'NO PV INPUT DETECTED')
+              ? (linkStatus?.batteryOnly
+                  ? 'NOT REPORTED BY THIS UNIT\'S USB PORT'
+                  : ((latestLog.solarVolts || latestLog.solarWatts)
+                    ? `V: ${(latestLog.solarVolts ?? 0).toFixed(1)}V  ·  A: ${(latestLog.solarAmps ?? 0).toFixed(2)}A`
+                    : 'NO PV INPUT DETECTED'))
               : "NO READINGS REGISTERED"}
           >
             <div className="flex justify-between items-center text-[10px] text-slate-500">
@@ -1519,9 +1521,11 @@ export default function App() {
             iconColor="text-emerald-400"
             iconBg="bg-emerald-500/10"
             description={latestLog
-              ? ((latestLog.inverterVolts || latestLog.inverterWatts)
-                  ? `V: ${(latestLog.inverterVolts ?? 0).toFixed(1)}V  ·  A: ${(latestLog.inverterAmps ?? 0).toFixed(2)}A`
-                  : 'INVERTER IDLE - NO AC OUTPUT')
+              ? (linkStatus?.batteryOnly
+                  ? 'NOT REPORTED BY THIS UNIT\'S USB PORT'
+                  : ((latestLog.inverterVolts || latestLog.inverterWatts)
+                    ? `V: ${(latestLog.inverterVolts ?? 0).toFixed(1)}V  ·  A: ${(latestLog.inverterAmps ?? 0).toFixed(2)}A`
+                    : 'INVERTER IDLE - NO AC OUTPUT'))
               : "NO READINGS REGISTERED"}
           >
             <div className="flex justify-between items-center text-[10px] text-slate-500">
