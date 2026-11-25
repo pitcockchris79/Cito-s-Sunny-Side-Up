@@ -20,6 +20,12 @@ const num = (v: any, unit: string, digits = 1): string => {
   return `${v.toFixed(digits)}${unit}`;
 };
 
+const current = (v: any): string => {
+  if (v === undefined || v === null || typeof v !== 'number' || !isFinite(v)) return '--';
+  if (Math.abs(v) < 0.2) return 'IDLE';
+  return `${v < 0 ? 'CHARGING' : 'DISCHARGING'} ${Math.abs(v).toFixed(1)} A`;
+};
+
 const Row: React.FC<{ label: string; value: string; accent?: string }> = ({ label, value, accent }) => (
   <div className="flex justify-between items-center text-[10px] py-0.5 border-b border-slate-800/40 last:border-0">
     <span className="uppercase text-slate-500 tracking-wider">{label}</span>
@@ -88,7 +94,7 @@ export const TelemetryBreakdown: React.FC<Props> = ({ log }) => {
         <Row label="WATTS" value={num(invWatts, ' W', 0)} />
         <Row label="AMPS" value={num(invAmps, ' A', 2)} />
         <Row label="BATTERY VOLTS" value={num(battVolts, ' V', 1)} />
-        <Row label="BATTERY AMPS" value={num(battAmps, ' A', 1)} />
+        <Row label="BATTERY CURRENT" value={current(battAmps)} />
         <Row label="OVERALL AC KWH" value={num(extra.acTotalKwh, ' kWh', 2)} />
       </Panel>
 
@@ -104,10 +110,10 @@ export const TelemetryBreakdown: React.FC<Props> = ({ log }) => {
 
       <Panel title="Battery" tag="STORAGE" accent="bg-slate-500/10 text-slate-300 border-slate-500/20">
         <Row label="VOLTAGE" value={num(battVolts, ' V', 1)} />
-        <Row label="CURRENT" value={num(battAmps, ' A', 1)} />
+        <Row label="CURRENT" value={current(battAmps)} />
         <Row label="STATE OF CHARGE" value={num(log.batterySoC, ' %', 0)} />
         <Row label="BATTERY USED KWH" value={num(extra.batteryUsedKwh, ' kWh', 2)} />
-        <Row label="CHARGE CURRENT" value={num(extra.batteryChargeAmps, ' A', 2)} />
+        <Row label="CHARGE CURRENT" value={current(extra.batteryChargeAmps ?? battAmps)} />
       </Panel>
     </div>
   );

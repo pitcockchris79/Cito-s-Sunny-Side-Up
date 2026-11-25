@@ -1041,6 +1041,13 @@ export default function App() {
     return logs[logs.length - 1];
   }, [logs]);
 
+  // Is the inverter sitting in mains bypass (passing utility straight to the
+  // load) rather than inverting? The reported output watts are then MAIN AC.
+  const bypassMode = useMemo(() => {
+    const extra: any = (latestLog as any)?.extra;
+    return extra?.mainsBypass === true || extra?.mode === 'MAINS BYPASS';
+  }, [latestLog]);
+
   // Inverter link state - taken from the bridge's own report plus the age of
   // the last reading, so a dead link reads as dead instead of looking live.
   const linkAgeSec = useMemo(() => {
@@ -1515,7 +1522,9 @@ export default function App() {
 
           {/* Gauge 2: Inverter Output */}
           <MetricCard
-            title={systemMode === 'grid-tied' ? "Inverter Grid Output (AC)" : "Inverter Load Output (AC)"}
+            title={bypassMode
+              ? "AC Mains Bypass To Load (AC)"
+              : (systemMode === 'grid-tied' ? "Inverter Grid Output (AC)" : "Inverter Load Output (AC)")}
             value={latestLog ? (latestLog.inverterWatts ?? 0).toLocaleString() : "0"}
             unit="W"
             icon={Zap}
@@ -1573,6 +1582,16 @@ export default function App() {
                 <span className="uppercase">BANK VOLTS:</span>
                 <span className="font-bold text-slate-200">
                   {latestLog?.batteryVolts !== undefined ? `${latestLog.batteryVolts.toFixed(1)}V` : 'NO DATA'}
+                </span>
+              </div>
+              <div className="flex justify-between items-center text-[10px] text-slate-500 mt-1">
+                <span className="uppercase">BANK CURRENT:</span>
+                <span className="font-bold text-slate-200">
+                  {latestLog?.batteryAmps !== undefined
+                    ? (Math.abs(latestLog.batteryAmps) < 0.2
+                        ? 'IDLE'
+                        : `${latestLog.batteryAmps < 0 ? 'CHARGING' : 'DISCHARGING'} ${Math.abs(latestLog.batteryAmps).toFixed(1)} A`)
+                    : '--'}
                 </span>
               </div>
               <div className="flex justify-between items-center text-[10px] text-slate-500 mt-1">
