@@ -151,6 +151,9 @@ export default function App() {
 
         if (activeMode === 'local') {
           await loadLocalLogs();
+          // Self-hosted mode: the USB bridge feeds /api/logs, so start the live
+          // poll straight away instead of making the operator press a button.
+          if (isMounted) setAutoRefresh(true);
           if (isMounted) setAuthLoading(false);
           return;
         }
@@ -339,9 +342,32 @@ export default function App() {
     }
   }, [logs]);
 
-  // Auto-refresh / Simulated live telemetry feed
+  // Live telemetry feed.
+  //   local    -> poll /api/logs for the REAL rows the USB bridge posts
+  //   firebase -> simulated demo stream (there is no local bridge in that mode)
+  // The old code always simulated, which meant the AUTO REFRESH button wrote
+  // fabricated readings into the same SQLite table the bridge uses.
   useEffect(() => {
     if (!autoRefresh) return;
+
+    if (storageMode === 'local') {
+      const poll = async () => {
+        try {
+          const res = await apiFetch('/api/logs?limit=500');
+          if (!res.ok) return;
+          const data = await res.json();
+          if (Array.isArray(data.logs)) {
+            setLogs(data.logs);
+            writeLocalLogs(data.logs);
+          }
+        } catch (e) {
+          console.warn('Live poll failed - keeping the last known readings', e);
+        }
+      };
+      poll();
+      const pollInterval = setInterval(poll, 5000);
+      return () => clearInterval(pollInterval);
+    }
 
     const interval = setInterval(() => {
       const now = new Date();
