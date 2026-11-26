@@ -1570,12 +1570,35 @@ export default function App() {
             </div>
           </MetricCard>
 
-          {/* Gauge 3: Efficiency Circular Gauge */}
-          <EfficiencyGauge
-            title="Inverter Conversion Efficiency"
-            value={latestLog ? (latestLog.efficiency ?? 0) : stats.avgEfficiency}
-            lossW={latestLog ? (latestLog.lossWatts ?? 0) : (logs.length > 0 ? Math.round(stats.totalLossWatts / logs.length) : 0)}
-          />
+          {/* Gauge 3: Efficiency Circular Gauge (Hybrid Energy Balance: AC + Batt Charge vs PV + Batt Discharge) */}
+          {(() => {
+            if (!latestLog) {
+              return (
+                <EfficiencyGauge
+                  title="Inverter Conversion Efficiency"
+                  value={stats.avgEfficiency}
+                  lossW={logs.length > 0 ? Math.round(stats.totalLossWatts / logs.length) : 0}
+                />
+              );
+            }
+            const pvW = Number(latestLog.solarWatts) || 0;
+            const acW = Number(latestLog.inverterWatts) || 0;
+            const bv = Number(latestLog.batteryVolts) || 0;
+            const ba = Number(latestLog.batteryAmps) || 0;
+            const battChgW = ba < 0 ? bv * Math.abs(ba) : 0;
+            const battDisW = ba > 0 ? bv * ba : 0;
+            const totalIn = pvW + battDisW;
+            const usefulOut = acW + battChgW;
+            const hybridEff = totalIn > 5 ? Math.min(97.5, Math.round((usefulOut / totalIn) * 1000) / 10) : 0;
+            const hybridLoss = Math.max(0, Math.round(totalIn - usefulOut));
+            return (
+              <EfficiencyGauge
+                title="Inverter Conversion Efficiency"
+                value={hybridEff}
+                lossW={hybridLoss}
+              />
+            );
+          })()}
 
           {/* Gauge 4: Battery Storage (Conditional for Hybrid/Off-Grid) */}
           {systemMode !== 'grid-tied' && (
