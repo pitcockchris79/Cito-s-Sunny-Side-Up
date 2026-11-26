@@ -568,7 +568,7 @@ static const char MINI_UI_HTML[] PROGMEM = R"rawliteral(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Mini Sunny Side Up — ESP32-S3</title>
+<title>Cito's Sunny Side Up — Mini ESP32-S3</title>
 <style>
   *{box-sizing:border-box;margin:0;padding:0}
   body{background:#0a0b0d;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;padding:14px;max-width:960px;margin:0 auto}
@@ -596,7 +596,7 @@ static const char MINI_UI_HTML[] PROGMEM = R"rawliteral(
 </head>
 <body>
   <div class="hdr">
-    <div class="brand">Sunny Side Up <span>MINI · ESP32-S3</span></div>
+    <div class="brand">Cito's Sunny Side Up <span>MINI · ESP32-S3</span></div>
     <div id="pill" class="pill wait"><span class="dot"></span><span id="pTxt">CONNECTING...</span></div>
   </div>
 

@@ -1,9 +1,9 @@
-# Sunny Side Up — Product Launch Kit
+# Cito's Sunny Side Up — Product Launch Kit
 
 ## 1. Product Listing (Tindie / Etsy / eBay / Shopify)
 
 **Title:**
-> Sunny Side Up — Plug-and-Play Wi-Fi Monitor & Remote Settings Dongle for PowMr / SRNE Hybrid Solar Inverters (No Cloud, No Subscription)
+> Cito's Sunny Side Up — Plug-and-Play Wi-Fi Monitor & Remote Settings Dongle for PowMr / SRNE Hybrid Solar Inverters (No Cloud, No Subscription)
 
 **Suggested Price:** **$59 – $69** (BOM ~$14 → ~$45–$55 gross profit per unit)
 

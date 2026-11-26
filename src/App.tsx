@@ -1102,7 +1102,7 @@ export default function App() {
             </div>
             <div>
               <h1 className="text-sm font-bold tracking-widest text-white uppercase flex items-center gap-2">
-                Sunny Side Up <span className="text-[9px] bg-yellow-500/10 border border-yellow-500/20 px-2 py-0.5 text-yellow-500 tracking-widest font-bold">V2.1 PRO</span>
+                Cito's Sunny Side Up <span className="text-[9px] bg-yellow-500/10 border border-yellow-500/20 px-2 py-0.5 text-yellow-500 tracking-widest font-bold">V2.1 PRO</span>
               </h1>
               <p className="text-[9px] text-slate-500 uppercase tracking-widest font-bold mt-0.5">Photovoltaic Array & Grid Inverter Telemetry Index</p>
             </div>
