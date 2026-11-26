@@ -589,10 +589,20 @@ app.post("/api/analyze-performance", requireAuth, async (req, res) => {
       return res.status(400).json({ error: "No log records provided for performance analysis." });
     }
 
+    let effectiveCapacityW = Number(systemCapacityW) || 2400;
+    try {
+      if (fs.existsSync(settingsFile)) {
+        const savedCfg = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
+        if (savedCfg && Number(savedCfg.maxSolarArrayWatts) > 0) {
+          effectiveCapacityW = Number(savedCfg.maxSolarArrayWatts);
+        }
+      }
+    } catch {}
+
     if (!ai) {
       return res.json({
         timestamp: new Date().toISOString(),
-        report: buildLocalDiagnosticReport(logs, Number(systemCapacityW) || 2400),
+        report: buildLocalDiagnosticReport(logs, effectiveCapacityW),
       });
     }
 
