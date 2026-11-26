@@ -35,7 +35,42 @@ static const uint32_t POLL_MS     = 5000;
 
 static const char* KWH_FILE       = "/kwh.json";
 static const char* SPOOL_FILE     = "/pending.jsonl";
+static const char* CFG_FILE       = "/config.json";
 static const size_t MAX_SPOOL_BYTES = 2 * 1024 * 1024;
+
+// Runtime-configurable Wi-Fi & server settings (persisted in LittleFS /config.json)
+struct RuntimeConfig {
+  String wifiSsid = WIFI_SSID;
+  String wifiPass = WIFI_PASS;
+  String serverUrl = SERVER_URL;
+  String apiToken = API_TOKEN;
+} cfg;
+
+void loadConfig() {
+  if (!LittleFS.exists(CFG_FILE)) return;
+  File f = LittleFS.open(CFG_FILE, "r");
+  if (!f) return;
+  JsonDocument doc;
+  if (!deserializeJson(doc, f)) {
+    if (doc["wifiSsid"].is<const char*>()) cfg.wifiSsid = doc["wifiSsid"].as<String>();
+    if (doc["wifiPass"].is<const char*>()) cfg.wifiPass = doc["wifiPass"].as<String>();
+    if (doc["serverUrl"].is<const char*>()) cfg.serverUrl = doc["serverUrl"].as<String>();
+    if (doc["apiToken"].is<const char*>()) cfg.apiToken = doc["apiToken"].as<String>();
+  }
+  f.close();
+}
+
+void saveConfig() {
+  File f = LittleFS.open(CFG_FILE, "w");
+  if (!f) return;
+  JsonDocument doc;
+  doc["wifiSsid"] = cfg.wifiSsid;
+  doc["wifiPass"] = cfg.wifiPass;
+  doc["serverUrl"] = cfg.serverUrl;
+  doc["apiToken"] = cfg.apiToken;
+  serializeJson(doc, f);
+  f.close();
+}
 
 // ===================== STATE =====================
 WebServer web(80);
@@ -458,13 +493,13 @@ void spoolAppend(const String& line) {
 }
 
 bool postBatch(const String& jsonArrayBody) {
-  if (WiFi.status() != WL_CONNECTED) return false;
+  if (WiFi.status() != WL_CONNECTED || cfg.serverUrl.isEmpty()) return false;
   HTTPClient http;
-  http.begin(SERVER_URL);
+  http.begin(cfg.serverUrl);
   http.setTimeout(3500);
   http.addHeader("Content-Type", "application/json");
-  if (strlen(API_TOKEN) > 0) {
-    http.addHeader("Authorization", String("Bearer ") + API_TOKEN);
+  if (cfg.apiToken.length() > 0) {
+    http.addHeader("Authorization", String("Bearer ") + cfg.apiToken);
   }
   String payload = "{\"logs\":[" + jsonArrayBody + "]}";
   int code = http.POST(payload);
@@ -603,6 +638,18 @@ static const char MINI_UI_HTML[] PROGMEM = R"rawliteral(
     <canvas id="cv" width="800" height="130"></canvas>
   </div>
 
+  <details class="card" style="margin-top:12px">
+    <summary class="lbl" style="cursor:pointer;margin:0"><span>Wi-Fi &amp; Server Setup (Plug-and-Play Config)</span><span class="y">CLICK TO CONFIGURE</span></summary>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px;margin-top:10px">
+      <input id="cSsid" placeholder="Wi-Fi SSID" style="background:#0a0b0d;border:1px solid #334155;color:#fff;padding:6px 8px;font-family:inherit;font-size:11px">
+      <input id="cPass" type="password" placeholder="Wi-Fi Password" style="background:#0a0b0d;border:1px solid #334155;color:#fff;padding:6px 8px;font-family:inherit;font-size:11px">
+      <input id="cUrl" placeholder="Server URL (http://.../api/logs)" style="background:#0a0b0d;border:1px solid #334155;color:#fff;padding:6px 8px;font-family:inherit;font-size:11px">
+      <input id="cTok" placeholder="API Token (optional)" style="background:#0a0b0d;border:1px solid #334155;color:#fff;padding:6px 8px;font-family:inherit;font-size:11px">
+    </div>
+    <button onclick="saveCfg()" style="margin-top:10px;background:#eab308;color:#000;border:0;padding:6px 14px;font-family:inherit;font-size:10px;font-weight:700;text-transform:uppercase;cursor:pointer">Save &amp; Reboot ESP32</button>
+    <span id="cMsg" style="margin-left:10px;font-size:10px;color:#34d399"></span>
+  </details>
+
   <div class="foot">
     <span id="netInfo">Wi-Fi: --</span>
     <span id="syncInfo">Last Update: --</span>
@@ -674,6 +721,22 @@ async function tick() {
     draw();
   } catch (e) {}
 }
+async function saveCfg() {
+  const body = {
+    wifiSsid: document.getElementById('cSsid').value.trim(),
+    wifiPass: document.getElementById('cPass').value,
+    serverUrl: document.getElementById('cUrl').value.trim(),
+    apiToken: document.getElementById('cTok').value.trim(),
+  };
+  document.getElementById('cMsg').textContent = 'Saving & rebooting...';
+  try {
+    await fetch('/api/config', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  } catch (e) {}
+}
+fetch('/api/config').then(r=>r.json()).then(c=>{
+  if (c.wifiSsid) document.getElementById('cSsid').value = c.wifiSsid;
+  if (c.serverUrl) document.getElementById('cUrl').value = c.serverUrl;
+}).catch(()=>{});
 tick();
 setInterval(tick, 3000);
 </script>
@@ -703,6 +766,31 @@ void handleApiStatus() {
   web.send(200, "application/json", out);
 }
 
+void handleApiConfig() {
+  if (web.method() == HTTP_POST) {
+    JsonDocument doc;
+    if (!deserializeJson(doc, web.arg("plain"))) {
+      if (doc["wifiSsid"].is<const char*>()) cfg.wifiSsid = doc["wifiSsid"].as<String>();
+      if (doc["wifiPass"].is<const char*>()) cfg.wifiPass = doc["wifiPass"].as<String>();
+      if (doc["serverUrl"].is<const char*>()) cfg.serverUrl = doc["serverUrl"].as<String>();
+      if (doc["apiToken"].is<const char*>()) cfg.apiToken = doc["apiToken"].as<String>();
+      saveConfig();
+      web.send(200, "application/json", "{\"ok\":true,\"rebooting\":true}");
+      delay(400);
+      ESP.restart();
+      return;
+    }
+    web.send(400, "application/json", "{\"error\":\"invalid json\"}");
+    return;
+  }
+  JsonDocument doc;
+  doc["wifiSsid"] = cfg.wifiSsid;
+  doc["serverUrl"] = cfg.serverUrl;
+  String out;
+  serializeJson(doc, out);
+  web.send(200, "application/json", out);
+}
+
 // ===================== MAIN =====================
 void setup() {
   Serial.begin(115200);
@@ -712,6 +800,7 @@ void setup() {
   if (!LittleFS.begin(true)) {
     Serial.println("[!] LittleFS mount failed");
   } else {
+    loadConfig();
     loadKwh();
   }
 
@@ -722,14 +811,17 @@ void setup() {
   WiFi.softAP(AP_SSID, AP_PASS);
   Serial.printf("[AP] SSID=%s IP=%s\n", AP_SSID, WiFi.softAPIP().toString().c_str());
 
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  Serial.printf("[STA] Connecting to %s...\n", WIFI_SSID);
+  if (cfg.wifiSsid.length() > 0) {
+    WiFi.begin(cfg.wifiSsid.c_str(), cfg.wifiPass.c_str());
+    Serial.printf("[STA] Connecting to %s...\n", cfg.wifiSsid.c_str());
+  }
 
   configTime(0, 0, "pool.ntp.org", "time.nist.gov");
 
   web.on("/", handleRoot);
   web.on("/api/latest", handleApiLatest);
   web.on("/api/status", handleApiStatus);
+  web.on("/api/config", HTTP_ANY, handleApiConfig);
   web.begin();
 }
 
