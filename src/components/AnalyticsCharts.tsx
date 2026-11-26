@@ -281,17 +281,42 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({ logs }) => {
         </div>
       </div>
 
-      {/* Chart 6: Daily Generated vs Used Power (kWh per Day) */}
-      {dailyBars.length > 0 && (
+      {/* Chart 6: Daily Generated vs Used Power (kWh per Day) + All-Time System Totals */}
+      {dailyBars.length > 0 && (() => {
+        const totPv = dailyBars.reduce((s, d) => s + d['Generated PV (kWh)'], 0);
+        const totAc = dailyBars.reduce((s, d) => s + d['Used Inverter AC (kWh)'], 0);
+        const totMains = dailyBars.reduce((s, d) => s + d['Used Mains Grid (kWh)'], 0);
+        const totUsed = totAc + totMains;
+        return (
         <div className="bg-[#111318] border border-slate-800 p-5">
-          <div className="mb-3">
-            <h3 className="text-xs font-bold text-white uppercase tracking-widest flex items-center gap-1.5">
-              <BarChart3 size={14} className="text-yellow-500" />
-              Daily Generated vs Used Power (Last 14 Days)
-            </h3>
-            <p className="text-[10px] text-slate-500 uppercase mt-0.5">
-              Per-day solar PV generation (kWh) compared against Inverter AC and Mains Grid consumption (kWh)
-            </p>
+          <div className="mb-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+            <div>
+              <h3 className="text-xs font-bold text-white uppercase tracking-widest flex items-center gap-1.5">
+                <BarChart3 size={14} className="text-yellow-500" />
+                Daily &amp; Total System Energy (Generated vs Used kWh)
+              </h3>
+              <p className="text-[10px] text-slate-500 uppercase mt-0.5">
+                Per-day solar PV generation (kWh) compared against Inverter AC and Mains Grid consumption (kWh)
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2 text-[10px] font-mono">
+              <div className="bg-[#1A1C20] border border-yellow-500/30 px-2.5 py-1.5">
+                <span className="text-slate-500 uppercase block text-[8px]">Total Generated (PV)</span>
+                <span className="text-yellow-400 font-bold">{totPv.toFixed(3)} kWh</span>
+              </div>
+              <div className="bg-[#1A1C20] border border-emerald-500/30 px-2.5 py-1.5">
+                <span className="text-slate-500 uppercase block text-[8px]">Total Inverter AC</span>
+                <span className="text-emerald-400 font-bold">{totAc.toFixed(3)} kWh</span>
+              </div>
+              <div className="bg-[#1A1C20] border border-amber-500/30 px-2.5 py-1.5">
+                <span className="text-slate-500 uppercase block text-[8px]">Total Mains Grid</span>
+                <span className="text-amber-400 font-bold">{totMains.toFixed(3)} kWh</span>
+              </div>
+              <div className="bg-[#1A1C20] border border-sky-500/30 px-2.5 py-1.5">
+                <span className="text-slate-500 uppercase block text-[8px]">Total System Used</span>
+                <span className="text-sky-400 font-bold">{totUsed.toFixed(3)} kWh</span>
+              </div>
+            </div>
           </div>
           <div className="w-full h-64 min-w-0">
             <ResponsiveContainer width="100%" height={256} debounce={50}>
@@ -308,7 +333,8 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({ logs }) => {
             </ResponsiveContainer>
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 };
