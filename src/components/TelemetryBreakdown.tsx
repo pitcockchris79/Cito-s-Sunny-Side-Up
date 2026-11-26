@@ -63,9 +63,14 @@ export const TelemetryBreakdown: React.FC<Props> = ({ log }) => {
   const mainsAmps = extra.mainsAmps;
   const mainsVolts = extra.mainsVolts;
 
-  const invWatts = extra.inverterStageWatts;
-  const invAmps = extra.inverterStageAmps;
-  const invVolts = extra.inverterVolts;
+  const invWatts = extra.inverterStageWatts ?? log.inverterWatts;
+  const invAmps = extra.inverterStageAmps ?? log.inverterAmps;
+  const invVolts = extra.inverterVolts ?? log.inverterVolts;
+  const apparentVA = extra.acVa ?? (invVolts > 0 && invAmps > 0 ? invVolts * invAmps : undefined);
+  const powerFactor =
+    apparentVA && apparentVA > 1 && invWatts !== undefined
+      ? Math.min(1.0, Math.max(0.0, invWatts / apparentVA))
+      : undefined;
 
   const pvWatts = extra.pvWatts ?? log.solarWatts;
   const pvAmps = extra.pvAmps ?? log.solarAmps;
@@ -100,6 +105,8 @@ export const TelemetryBreakdown: React.FC<Props> = ({ log }) => {
         <Row label="MODE" value={modeLabel} />
         <Row label="OUTPUT VOLTS" value={num(invVolts, ' V', 1)} />
         <Row label="WATTS" value={num(invWatts, ' W', 0)} />
+        <Row label="APPARENT POWER" value={num(apparentVA, ' VA', 0)} />
+        <Row label="POWER FACTOR" value={num(powerFactor, '', 2)} />
         <Row label="AMPS" value={num(invAmps, ' A', 2)} />
         <Row label="AC FREQ" value={num(extra.acFreq, ' Hz', 2)} />
         <Row label="LOAD" value={num(extra.loadPct, ' %', 0)} />
