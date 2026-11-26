@@ -67,12 +67,16 @@ export const TelemetryBreakdown: React.FC<Props> = ({ log }) => {
   const invAmps = extra.inverterStageAmps;
   const invVolts = extra.inverterVolts;
 
-  const pvWatts = extra.pvWatts;
-  const pvAmps = extra.pvAmps;
-  const pvVolts = extra.pvVolts;
+  const pvWatts = extra.pvWatts ?? log.solarWatts;
+  const pvAmps = extra.pvAmps ?? log.solarAmps;
+  const pvVolts = extra.pvVolts ?? log.solarVolts;
 
   const battVolts = extra.batteryVolts ?? log.batteryVolts;
   const battAmps = extra.batteryAmps ?? log.batteryAmps;
+
+  const pvToBattVolts = extra.pvToBatteryVolts ?? (pvWatts > 0 && battVolts ? battVolts : undefined);
+  const pvToBattWatts = extra.pvToBatteryWatts ?? (pvWatts !== undefined ? pvWatts : undefined);
+  const pvToBattAmps = extra.pvToBatteryAmps ?? (pvWatts > 0 && battVolts > 0 ? pvWatts / battVolts : (pvWatts === 0 ? 0 : undefined));
 
   const modeLabel = typeof extra.mode === 'string' ? extra.mode : (bypass ? 'MAINS BYPASS' : 'UNKNOWN');
 
@@ -108,9 +112,9 @@ export const TelemetryBreakdown: React.FC<Props> = ({ log }) => {
         <Row label="WATTS IN" value={num(pvWatts, ' W', 0)} />
         <Row label="AMPS IN" value={num(pvAmps, ' A', 2)} />
         <Row label="VOLTS IN" value={num(pvVolts, ' V', 1)} />
-        <Row label="WATTS TO BATTERY" value={num(extra.pvToBatteryWatts, ' W', 0)} />
-        <Row label="AMPS TO BATTERY" value={num(extra.pvToBatteryAmps, ' A', 2)} />
-        <Row label="VOLTS TO BATTERY" value={num(extra.pvToBatteryVolts, ' V', 1)} />
+        <Row label="WATTS TO BATTERY" value={num(pvToBattWatts, ' W', 0)} />
+        <Row label="AMPS TO BATTERY" value={num(pvToBattAmps, ' A', 2)} />
+        <Row label="VOLTS TO BATTERY" value={num(pvToBattVolts, ' V', 1)} />
         <Row label="PV INPUT KWH" value={num(extra.pvKwh, ' kWh', 3)} />
       </Panel>
 
