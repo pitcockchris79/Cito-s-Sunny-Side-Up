@@ -81,6 +81,7 @@ interface Props {
   onOpenUsbModal?: () => void;
   onOpenConnectionMethodsModal?: () => void;
   onUtilityRateChange?: (rate: number) => void;
+  onSystemCapacityChange?: (watts: number) => void;
 }
 
 const FieldHint: React.FC<{ children: React.ReactNode }> = ({ children }) => (
@@ -95,6 +96,7 @@ export const SettingsModal: React.FC<Props> = ({
   onOpenUsbModal,
   onOpenConnectionMethodsModal,
   onUtilityRateChange,
+  onSystemCapacityChange,
 }) => {
   const [tab, setTab] = useState<'connection' | 'system' | 'inverter' | 'battery'>(initialTab);
   const [settings, setSettings] = useState<SystemSettings>(() => {
@@ -156,6 +158,7 @@ export const SettingsModal: React.FC<Props> = ({
     try {
       localStorage.setItem('sunny_system_settings', JSON.stringify(settings));
       if (onUtilityRateChange) onUtilityRateChange(settings.utilityRate);
+      if (onSystemCapacityChange) onSystemCapacityChange(settings.maxSolarArrayWatts);
       const res = await fetch('/api/settings', {
         method: 'POST',
         headers: authHeaders(),

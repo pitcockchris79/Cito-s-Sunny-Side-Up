@@ -1828,6 +1828,10 @@ export default function App() {
         onOpenUsbModal={() => setShowUsbModal(true)}
         onOpenConnectionMethodsModal={() => setShowConnectionMethodsModal(true)}
         onUtilityRateChange={(rate) => setUtilityRate(rate)}
+        onSystemCapacityChange={(watts) => {
+          setSystemCapacityW(watts);
+          try { localStorage.setItem('sunny_system_capacity_w', String(watts)); } catch {}
+        }}
       />
 
       <ConnectionMethodsModal 
