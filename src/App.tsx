@@ -66,7 +66,7 @@ export default function App() {
   const [showUsbModal, setShowUsbModal] = useState<boolean>(false);
   const [showSettingsModal, setShowSettingsModal] = useState<boolean>(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<'connection' | 'system' | 'inverter' | 'battery'>('connection');
-  const [activePage, setActivePage] = useState<'dashboard' | 'manual' | 'hardware'>('dashboard');
+  const [activePage, setActivePage] = useState<'dashboard' | 'manual'>('dashboard');
   const [nowClock, setNowClock] = useState<Date>(() => new Date());
 
   useEffect(() => {
@@ -1775,16 +1775,6 @@ export default function App() {
           >
             Manual Log &amp; History ({logs.length})
           </button>
-          <button
-            onClick={() => setActivePage('hardware')}
-            className={`px-4 py-2 text-[10px] font-mono font-bold uppercase tracking-widest border transition-all cursor-pointer ${
-              activePage === 'hardware'
-                ? 'bg-amber-500 text-black border-amber-400'
-                : 'bg-[#111318] text-slate-400 border-slate-800 hover:text-white hover:border-slate-600'
-            }`}
-          >
-            ESP32 Firmware &amp; Wiring Guide
-          </button>
         </div>
 
         {activePage === 'dashboard' && (
@@ -1819,12 +1809,6 @@ export default function App() {
                 onClearLogs={handleClearLogs}
               />
             </div>
-          </div>
-        )}
-
-        {activePage === 'hardware' && (
-          <div id="hardware-section" className="w-full scroll-mt-24">
-            <HardwareIntegration onOpenUsbModal={() => setShowUsbModal(true)} />
           </div>
         )}
 
