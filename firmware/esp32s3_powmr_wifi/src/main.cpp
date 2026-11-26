@@ -899,7 +899,14 @@ void pollInverter() {
     return;
   }
   inverterOnline = true;
+  // PowMr/SRNE needs a short inter-frame turnaround gap between Modbus reads
+  delay(80);
   bool hasInv = modbusReadHolding(0x0210, 16, b1);
+  if (!hasInv) {
+    delay(80);
+    hasInv = modbusReadHolding(0x0210, 16, b1);
+  }
+  delay(80);
   bool hasTmp = modbusReadHolding(0x0220, 6, b2);
 
   float battSoc = b0[0];
