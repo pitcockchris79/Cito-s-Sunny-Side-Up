@@ -947,8 +947,11 @@ void pollInverter() {
   doc["inverterVolts"] = acV;
   doc["inverterAmps"] = acA;
   doc["inverterWatts"] = acW;
-  doc["efficiency"] = (pvW > 0) ? round((acW / pvW) * 1000.0) / 10.0 : 0.0;
-  doc["lossWatts"] = max(0.0f, pvW - acW);
+  float battDisW = (battA > 0) ? (battV * battA) : 0.0f;
+  float totalDcInW = pvW + battDisW;
+  float effPct = (totalDcInW > 1.0f && acW > 0.0f) ? min(100.0f, (acW / totalDcInW) * 100.0f) : 0.0f;
+  doc["efficiency"] = round(effPct * 10.0f) / 10.0f;
+  doc["lossWatts"] = max(0.0f, totalDcInW - acW);
   doc["batteryVolts"] = battV;
   doc["batteryAmps"] = battA;
   if (battSoc >= 5) doc["batterySoC"] = battSoc;
