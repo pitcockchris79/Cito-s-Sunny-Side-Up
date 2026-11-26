@@ -1,25 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Cito's Sunny Side Up + Helios Grid — All-in-One Control Script
+# Cito's Sunny Side Up — All-in-One Control Script
 # Usage:
-#   ./start-all.sh [start|stop|restart|status] [--usb]
-#
-# By default, 'start' launches Sunny Side Up (:3100), Helios WS Bridge (:8766),
-# and Helios Grid (:3000) — ideal when your ESP32-S3 is streaming wirelessly.
-# Pass --usb if you are plugged directly into the laptop's USB port instead.
+#   ./start-all.sh [start|stop|restart|status] [--usb] [--helios]
 
 CMD="${1:-start}"
 USE_USB=false
+USE_HELIOS=false
 for arg in "$@"; do
   [[ "$arg" == "--usb" ]] && USE_USB=true
+  [[ "$arg" == "--helios" ]] && USE_HELIOS=true
 done
 
-CORE_SERVICES=(
-  "cito-sunny-side-up.service"
-  "helios-ws-bridge.service"
-  "helios-grid.service"
-)
+CORE_SERVICES=("cito-sunny-side-up.service")
+HELIOS_SERVICES=("helios-ws-bridge.service" "helios-grid.service")
 USB_SERVICE="powmr-usb-bridge.service"
 
 print_status() {
