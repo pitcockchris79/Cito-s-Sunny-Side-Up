@@ -639,6 +639,26 @@ static const char MINI_UI_HTML[] PROGMEM = R"rawliteral(
   </div>
 
   <details class="card" style="margin-top:12px">
+    <summary class="lbl" style="cursor:pointer;margin:0"><span>Inverter Settings (Direct Modbus 0x06)</span><span class="g">CLICK TO CONFIGURE</span></summary>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px;margin-top:10px;font-size:10px">
+      <label>Output Priority (0xE204)<select id="sOutP" style="width:100%;margin-top:3px;background:#0a0b0d;border:1px solid #334155;color:#fff;padding:5px;font-family:inherit"><option value="0">0 - Solar First (SOL)</option><option value="1">1 - Utility First (UTI)</option><option value="2" selected>2 - SBU (Solar->Batt->Grid)</option></select></label>
+      <label>Charger Priority (0xE20F)<select id="sChgP" style="width:100%;margin-top:3px;background:#0a0b0d;border:1px solid #334155;color:#fff;padding:5px;font-family:inherit"><option value="0">0 - Solar First (CSO)</option><option value="1">1 - Utility First</option><option value="2" selected>2 - Solar + Utility (SNU)</option><option value="3">3 - Only Solar (OSO)</option></select></label>
+      <label>Max Total Charge A (0xE001)<input id="sMaxC" type="number" value="80" min="10" max="80" step="5" style="width:100%;margin-top:3px;background:#0a0b0d;border:1px solid #334155;color:#fff;padding:5px;font-family:inherit"></label>
+      <label>Max PV Charge A (0xE20A)<input id="sPvC" type="number" value="60" min="0" max="80" step="5" style="width:100%;margin-top:3px;background:#0a0b0d;border:1px solid #334155;color:#fff;padding:5px;font-family:inherit"></label>
+      <label>Max AC Charge A (0xE205)<input id="sAcC" type="number" value="40" min="0" max="60" step="5" style="width:100%;margin-top:3px;background:#0a0b0d;border:1px solid #334155;color:#fff;padding:5px;font-family:inherit"></label>
+      <label>AC Input Range (0xE206)<select id="sAcIn" style="width:100%;margin-top:3px;background:#0a0b0d;border:1px solid #334155;color:#fff;padding:5px;font-family:inherit"><option value="0">0 - APL (Wide)</option><option value="1" selected>1 - UPS (Tight)</option></select></label>
+      <label>AC Output V (0xE208)<select id="sAcV" style="width:100%;margin-top:3px;background:#0a0b0d;border:1px solid #334155;color:#fff;padding:5px;font-family:inherit"><option value="1100">110 V</option><option value="1200" selected>120 V</option></select></label>
+      <label>AC Output Hz (0xE209)<select id="sAcHz" style="width:100%;margin-top:3px;background:#0a0b0d;border:1px solid #334155;color:#fff;padding:5px;font-family:inherit"><option value="5000">50 Hz</option><option value="6000" selected>60 Hz</option></select></label>
+      <label>Bulk Voltage 24V (0xE009)<input id="sBulk" type="number" value="27.0" step="0.1" style="width:100%;margin-top:3px;background:#0a0b0d;border:1px solid #334155;color:#fff;padding:5px;font-family:inherit"></label>
+      <label>Float Voltage 24V (0xE00A)<input id="sFloat" type="number" value="25.6" step="0.1" style="width:100%;margin-top:3px;background:#0a0b0d;border:1px solid #334155;color:#fff;padding:5px;font-family:inherit"></label>
+      <label>Low Cutoff 24V (0xE00E)<input id="sCut" type="number" value="21.8" step="0.1" style="width:100%;margin-top:3px;background:#0a0b0d;border:1px solid #334155;color:#fff;padding:5px;font-family:inherit"></label>
+      <label>Buzzer / Alarm (0xE20D)<select id="sBuz" style="width:100%;margin-top:3px;background:#0a0b0d;border:1px solid #334155;color:#fff;padding:5px;font-family:inherit"><option value="1" selected>1 - On</option><option value="0">0 - Muted</option></select></label>
+    </div>
+    <button onclick="applyInv()" style="margin-top:10px;background:#10b981;color:#000;border:0;padding:6px 14px;font-family:inherit;font-size:10px;font-weight:700;text-transform:uppercase;cursor:pointer">Write to Inverter Now</button>
+    <span id="iMsg" style="margin-left:10px;font-size:10px;color:#34d399"></span>
+  </details>
+
+  <details class="card" style="margin-top:12px">
     <summary class="lbl" style="cursor:pointer;margin:0"><span>Wi-Fi &amp; Server Setup (Plug-and-Play Config)</span><span class="y">CLICK TO CONFIGURE</span></summary>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px;margin-top:10px">
       <input id="cSsid" placeholder="Wi-Fi SSID" style="background:#0a0b0d;border:1px solid #334155;color:#fff;padding:6px 8px;font-family:inherit;font-size:11px">
@@ -721,6 +741,31 @@ async function tick() {
     draw();
   } catch (e) {}
 }
+async function applyInv() {
+  const to12 = v => Math.round((parseFloat(v) / 2.0) * 10);
+  const writes = [
+    { addr: 0xE204, value: parseInt(document.getElementById('sOutP').value) },
+    { addr: 0xE20F, value: parseInt(document.getElementById('sChgP').value) },
+    { addr: 0xE001, value: Math.round(parseFloat(document.getElementById('sMaxC').value) * 10) },
+    { addr: 0xE20A, value: Math.round(parseFloat(document.getElementById('sPvC').value) * 10) },
+    { addr: 0xE205, value: Math.round(parseFloat(document.getElementById('sAcC').value) * 10) },
+    { addr: 0xE206, value: parseInt(document.getElementById('sAcIn').value) },
+    { addr: 0xE208, value: parseInt(document.getElementById('sAcV').value) },
+    { addr: 0xE209, value: parseInt(document.getElementById('sAcHz').value) },
+    { addr: 0xE009, value: to12(document.getElementById('sBulk').value) },
+    { addr: 0xE00A, value: to12(document.getElementById('sFloat').value) },
+    { addr: 0xE00E, value: to12(document.getElementById('sCut').value) },
+    { addr: 0xE20D, value: parseInt(document.getElementById('sBuz').value) },
+  ];
+  document.getElementById('iMsg').textContent = 'Writing registers...';
+  try {
+    const r = await fetch('/api/inverter/write', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ writes }) });
+    const d = await r.json();
+    document.getElementById('iMsg').textContent = 'Applied ' + d.okCount + '/' + d.total + ' registers!';
+  } catch (e) {
+    document.getElementById('iMsg').textContent = 'Write error';
+  }
+}
 async function saveCfg() {
   const body = {
     wifiSsid: document.getElementById('cSsid').value.trim(),
@@ -764,6 +809,24 @@ void handleApiStatus() {
                ",\"batteryUsedKwh\":" + String(kwh.batteryUsedKwh, 4) +
                ",\"latest\":" + latestJson + "}";
   web.send(200, "application/json", out);
+}
+
+void handleApiInverterWrite() {
+  JsonDocument doc;
+  if (deserializeJson(doc, web.arg("plain"))) {
+    web.send(400, "application/json", "{\"error\":\"invalid json\"}");
+    return;
+  }
+  JsonArray writes = doc["writes"].as<JsonArray>();
+  int total = 0, okCount = 0;
+  for (JsonObject w : writes) {
+    uint16_t addr = w["addr"] | 0;
+    uint16_t val  = w["value"] | 0;
+    total++;
+    if (modbusWriteSingle(addr, val)) okCount++;
+    delay(100);
+  }
+  web.send(200, "application/json", "{\"ok\":true,\"okCount\":" + String(okCount) + ",\"total\":" + String(total) + "}");
 }
 
 void handleApiConfig() {
@@ -822,6 +885,7 @@ void setup() {
   web.on("/api/latest", handleApiLatest);
   web.on("/api/status", handleApiStatus);
   web.on("/api/config", HTTP_ANY, handleApiConfig);
+  web.on("/api/inverter/write", HTTP_POST, handleApiInverterWrite);
   web.begin();
 }
 
