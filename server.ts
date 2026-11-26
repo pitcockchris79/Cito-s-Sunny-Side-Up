@@ -209,6 +209,149 @@ app.post("/api/bridge/status", requireAuth, (req, res) => {
   }
 });
 
+// System & Inverter settings + Modbus write command queue
+const settingsFile = path.resolve(process.cwd(), "data", "settings.json");
+let pendingInverterCommands: Array<{ id: string; addr: number; value: number; label?: string }> = [];
+
+app.get("/api/settings", requireAuth, (_req, res) => {
+  try {
+    if (fs.existsSync(settingsFile)) {
+      const settings = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
+      return res.json({ settings, pendingCommands: pendingInverterCommands.length });
+    }
+  } catch {}
+  res.json({ settings: null, pendingCommands: pendingInverterCommands.length });
+});
+
+app.post("/api/settings", requireAuth, (req, res) => {
+  const { settings, inverterWrites } = req.body || {};
+  if (settings && typeof settings === "object") {
+    try {
+      fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
+      fs.writeFileSync(settingsFile, JSON.stringify(settings, null, 2));
+    } catch (err) {
+      console.error("Failed to save settings:", err);
+    }
+  }
+  if (Array.isArray(inverterWrites)) {
+    for (const w of inverterWrites) {
+      if (typeof w?.addr === "number" && typeof w?.value === "number") {
+        pendingInverterCommands.push({
+          id: `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          addr: w.addr,
+          value: w.value,
+          label: typeof w.label === "string" ? w.label : undefined,
+        });
+      }
+    }
+  }
+  res.json({ ok: true, queued: pendingInverterCommands.length });
+});
+
+app.get("/api/inverter/commands", requireAuth, (_req, res) => {
+  res.json({ commands: pendingInverterCommands });
+});
+
+app.post("/api/inverter/commands/ack", requireAuth, (req, res) => {
+  const results = Array.isArray(req.body?.results) ? req.body.results : [];
+  const doneIds = new Set(results.map((r: any) => r?.id));
+  pendingInverterCommands = pendingInverterCommands.filter((c) => !doneIds.has(c.id));
+  res.json({ ok: true, remaining: pendingInverterCommands.length });
+});
+
+// Live telemetry snapshot in the Helios canonical frame shape.
+//
+// The Helios Grid python bridge polls this and normalizes it onto its
+// canonical register names (pvVoltage, batterySoc, inverterWatts, ...).
+// Emitting the canonical names directly - rather than the app's camelCase
+// log fields - means no alias guessing on the far side: the bridge's alias
+// table is snake_case, so "solarVolts" would land in extraRegisters instead
+// of pvVoltage.
+//
+// Every value here comes from a real reading posted by the USB/Modbus
+// bridge. Nothing is invented: fields the hardware did not report stay null,
+// and a snapshot with no reading at all carries empty registers.
+function buildTelemetrySnapshot(): Record<string, unknown> {
+  const now = new Date().toISOString();
+  const logs = storage.mode === 'local' ? storage.listLogs(1) : [];
+  const link = storage.mode === 'local' ? storage.getLinkStatus() : null;
+  const latest = logs[0];
+
+  if (!latest) {
+    return {
+      id: 'citos-no-data',
+      hostTimestamp: now,
+      sourceHost: 'citos-sunny-side-up',
+      transport: 'modbus_usb',
+      registers: {},
+      extraRegisters: {
+        linkState: link?.state ?? 'unknown',
+        linkLastReadingAt: link?.lastReadingAt ?? null,
+        noReading: true,
+      },
+    };
+  }
+
+  const n = (v: unknown): number | null =>
+    typeof v === 'number' && Number.isFinite(v) ? v : null;
+  const extra = (latest as any).extra ?? {};
+  const ageMs = Date.now() - new Date(latest.timestamp).getTime();
+
+  return {
+    id: latest.id,
+    hostTimestamp: latest.timestamp,
+    sourceHost: 'citos-sunny-side-up',
+    transport: 'modbus_usb',
+    registers: {
+      pvVoltage: n(latest.solarVolts),
+      pvAmps: n(latest.solarAmps),
+      pvWatts: n(latest.solarWatts),
+      batteryVoltage: n(latest.batteryVolts),
+      batteryAmps: n(latest.batteryAmps),
+      batterySoc: n(latest.batterySoC),
+      inverterVolts: n(latest.inverterVolts),
+      inverterAmps: n(latest.inverterAmps),
+      inverterWatts: n(latest.inverterWatts),
+      inverterFreqHz: n(latest.gridFreq),
+      // Mains passthrough. On a bypass the inverter produces nothing and the
+      // load is fed straight from mains, so this is where that power belongs.
+      mainsWatts: n(extra.mainsWatts),
+      mainsVolts: n(extra.mainsVolts),
+      mainsAmps: n(extra.mainsAmps),
+      batteryChargeRate: n(extra.batteryChargeRate),
+      solarControllerStatus: typeof extra.mode === 'string' ? extra.mode : null,
+      solarOutputTarget:
+        extra.inverterModeCode != null ? String(extra.inverterModeCode) : null,
+    },
+    extraRegisters: {
+      efficiency: n(latest.efficiency),
+      lossWatts: n(latest.lossWatts),
+      panelTemp: n(latest.panelTemp),
+      // Load % and the heatsink temperatures live above 0x010F, so they only
+      // exist when the inverter is read over the RJ45 RS485 lane.
+      loadPercent: n(extra.loadPercent),
+      inverterHeatsinkC: n(extra.inverterHeatsinkC),
+      mpptHeatsinkC: n(extra.mpptHeatsinkC),
+      acOutputWatts: n(extra.acOutputWatts),
+      inverterStageWatts: n(extra.inverterStageWatts),
+      inverterModeCode: n(extra.inverterModeCode),
+      inverterOn: extra.inverterOn ?? null,
+      mainsBypass: extra.mainsBypass ?? null,
+      systemMode: latest.systemMode ?? null,
+      weather: latest.weather ?? null,
+      linkState: link?.state ?? 'unknown',
+      linkLastReadingAt: link?.lastReadingAt ?? null,
+      ageMs,
+      stale: ageMs > 30000,
+    },
+  };
+}
+
+// Authenticated access for clients that already hold the API token.
+app.get("/api/telemetry", requireAuth, (_req, res) => {
+  res.json(buildTelemetrySnapshot());
+});
+
 // Telemetry logs CRUD endpoints (works for local SQLite mode and USB serial ingestion)
 app.get("/api/logs", requireAuth, (req, res) => {
   try {
@@ -283,19 +426,174 @@ app.post("/api/poller/tick", requireAuth, async (req, res) => {
   }
 });
 
-// AI analysis endpoint using Gemini
+function pearsonR(xs: number[], ys: number[]): number | null {
+  if (xs.length < 3 || xs.length !== ys.length) return null;
+  const n = xs.length;
+  const mx = xs.reduce((a, b) => a + b, 0) / n;
+  const my = ys.reduce((a, b) => a + b, 0) / n;
+  let num = 0, dx2 = 0, dy2 = 0;
+  for (let i = 0; i < n; i++) {
+    const dx = xs[i] - mx;
+    const dy = ys[i] - my;
+    num += dx * dy;
+    dx2 += dx * dx;
+    dy2 += dy * dy;
+  }
+  const den = Math.sqrt(dx2 * dy2);
+  return den > 1e-9 ? num / den : null;
+}
+
+function describeCorr(r: number | null, posText: string, negText: string, flatText: string): string {
+  if (r === null) return flatText;
+  const abs = Math.abs(r);
+  const strength = abs >= 0.7 ? 'Strong' : abs >= 0.4 ? 'Moderate' : 'Weak';
+  const sign = r >= 0 ? `+${r.toFixed(2)}` : r.toFixed(2);
+  if (abs < 0.25) return `${flatText} (r = ${sign})`;
+  return `${strength} ${r > 0 ? 'positive' : 'negative'} correlation (r = ${sign}): ${r > 0 ? posText : negText}`;
+}
+
+// Local offline solar/inverter engineering & data-analyst diagnostic generator (fallback when Gemini is unavailable)
+function buildLocalDiagnosticReport(logs: any[], systemCapacityW: number): string {
+  const latest = logs[logs.length - 1] || {};
+  const extra = latest.extra || {};
+  const totalInputW = logs.reduce((s, l) => s + (Number(l.solarWatts) || 0), 0);
+  const totalOutputW = logs.reduce((s, l) => s + (Number(l.inverterWatts) || 0), 0);
+  const avgPV = totalInputW / logs.length;
+  const avgAC = totalOutputW / logs.length;
+  const peakPV = Math.max(...logs.map((l) => Number(l.solarWatts) || 0));
+  const peakAC = Math.max(...logs.map((l) => Number(l.inverterWatts) || 0));
+
+  const battV = Number(extra.batteryVolts ?? latest.batteryVolts) || 0;
+  const battSoc = Number(latest.batterySoC);
+  const mainsV = Number(extra.mainsVolts) || 0;
+  const gridHz = Number(extra.gridFreq ?? latest.gridFreq) || 0;
+  const heatsinkC = Number(extra.inverterHeatsinkC ?? extra.heatsinkTempC ?? latest.panelTemp) || 0;
+  const mpptC = Number(extra.mpptHeatsinkC ?? extra.dcdcTempC) || 0;
+  const busV = Number(extra.busVolts) || 0;
+  const mode = extra.mode || latest.systemMode || 'hybrid';
+
+  // Extract time-series vectors for correlation analysis
+  const pvSeries = logs.map((l) => Number(l.solarWatts) || 0);
+  const acSeries = logs.map((l) => Number(l.inverterWatts) || 0);
+  const battSeries = logs.map((l) => Number((l.extra || {}).batteryVolts ?? l.batteryVolts) || 0);
+  const tempSeries = logs.map((l) => Number((l.extra || {}).inverterHeatsinkC ?? (l.extra || {}).heatsinkTempC ?? l.panelTemp) || 0);
+  const mainsSeries = logs.map((l) => Number((l.extra || {}).mainsVolts) || 0);
+
+  const rPvBatt = pearsonR(pvSeries, battSeries);
+  const rAcBatt = pearsonR(acSeries, battSeries);
+  const rAcTemp = pearsonR(acSeries, tempSeries);
+  const rPvTemp = pearsonR(pvSeries, tempSeries);
+
+  const validBatt = battSeries.filter((v) => v > 0);
+  const battMin = validBatt.length ? Math.min(...validBatt) : 0;
+  const battMax = validBatt.length ? Math.max(...validBatt) : 0;
+  const validMains = mainsSeries.filter((v) => v > 0);
+  const mainsMin = validMains.length ? Math.min(...validMains) : 0;
+  const mainsMax = validMains.length ? Math.max(...validMains) : 0;
+
+  const correlations: string[] = [
+    `**PV Generation ↔ Battery Voltage:** ${describeCorr(
+      rPvBatt,
+      'Solar input is actively lifting battery bank voltage as expected during bulk/absorption charging.',
+      'Battery voltage drops even as PV rises (heavy concurrent load or high internal resistance).',
+      'Steady / insufficient variance yet (PV or battery voltage is flat in this window).'
+    )}`,
+    `**AC Load ↔ Battery Voltage Sag:** ${describeCorr(
+      rAcBatt,
+      'Battery voltage stays supported during AC loads (solar/grid assist active).',
+      'Higher AC load pulls down battery voltage — normal under discharge; watch for >1.5 V sag.',
+      'No AC load variation yet to measure battery voltage sag.'
+    )}`,
+    `**AC Load ↔ Inverter Heatsink Temp:** ${describeCorr(
+      rAcTemp,
+      'Inverter heatsink warms proportionally with AC output load (normal thermal behavior).',
+      'Heatsink cools despite load (active fan ramp-up working well).',
+      'Thermal baseline steady (no load-driven heat ramp in this window).'
+    )}`,
+    `**PV Power ↔ Thermal Rise:** ${describeCorr(
+      rPvTemp,
+      'MPPT/inverter temperature rises with solar harvest.',
+      'Temperature decouples from PV output.',
+      'PV thermal coupling flat (no solar heat load yet).'
+    )}`,
+  ];
+
+  if (validBatt.length > 1) {
+    correlations.push(`**Battery Voltage Spread:** \`${battMin.toFixed(1)} V – ${battMax.toFixed(1)} V\` (Δ ${(battMax - battMin).toFixed(2)} V across ${validBatt.length} samples).`);
+  }
+  if (validMains.length > 1) {
+    correlations.push(`**Utility Mains Spread:** \`${mainsMin.toFixed(1)} V – ${mainsMax.toFixed(1)} V\` (Δ ${(mainsMax - mainsMin).toFixed(1)} V — ${mainsMax - mainsMin < 6 ? 'very clean grid' : 'noticeable line swing'}).`);
+  }
+
+  const findings: string[] = [];
+  const recs: string[] = [];
+
+  if (battV > 0 && battV < 23.5) {
+    findings.push(`**Low Battery Voltage (${battV.toFixed(1)} V):** Approaching low-voltage warning/cutoff threshold.`);
+    recs.push('Reduce non-essential AC loads or enable utility AC charging (`0xE20F` = Solar + Utility) until battery recovers above 25.5 V.');
+  } else if (battV >= 23.5) {
+    findings.push(`**Battery Bank Healthy (${battV.toFixed(1)} V${Number.isFinite(battSoc) ? `, ${battSoc}% SoC` : ''}):** Operating cleanly within 24V nominal range.`);
+  }
+
+  if (mainsV > 0) {
+    const gridOk = mainsV >= 110 && mainsV <= 126 && (gridHz === 0 || (gridHz >= 59.5 && gridHz <= 60.5));
+    findings.push(`**Utility Grid Input (${mainsV.toFixed(1)} V / ${gridHz.toFixed(2)} Hz):** ${gridOk ? 'Stable North American 120V/60Hz utility feed.' : 'Voltage or frequency outside tight UPS window.'}`);
+  }
+
+  if (heatsinkC > 55) {
+    findings.push(`**Elevated Inverter Temp (${heatsinkC.toFixed(1)} °C):** Heatsink is running warm.`);
+    recs.push('Inspect inverter cooling fan intakes and ensure at least 20 cm clearance around vents.');
+  } else if (heatsinkC > 0) {
+    findings.push(`**Thermal Status Nominal:** Inverter heatsink at **${heatsinkC.toFixed(1)} °C**${mpptC > 0 ? `, MPPT/DC-DC at **${mpptC.toFixed(1)} °C**` : ''}.`);
+  }
+
+  if (peakPV === 0) {
+    findings.push('**Zero PV Generation in Window:** Panels are currently idle (night/pre-sunrise or PV breaker open).');
+    recs.push('Verify PV input voltage climbs after sunrise; if it remains 0 V in direct sun, check the DC PV isolator breaker and MC4 polarity.');
+  } else if (systemCapacityW > 0) {
+    const utilPct = ((peakPV / systemCapacityW) * 100).toFixed(1);
+    findings.push(`**PV Array Utilization:** Peak **${peakPV.toFixed(0)} W** (${utilPct}% of ${systemCapacityW} W rated capacity).`);
+  }
+
+  if (recs.length === 0) {
+    recs.push('Shift heavy AC appliances to peak solar hours (10:00–15:00) to maximize direct solar self-consumption.');
+    recs.push('If using LiFePO4 batteries, verify Equalization Duration (`0xE010`) is set to `0` and Charge Low-Temp Limit (`0xE016`) is `0 °C` in Settings.');
+  }
+
+  return [
+    `### 1. System Performance Executive Summary *(Data Analyst Engine)*`,
+    `- **Samples Analyzed:** ${logs.length} readings | **Current Mode:** \`${mode}\``,
+    `- **Average / Peak PV Input:** ${avgPV.toFixed(1)} W avg / ${peakPV.toFixed(0)} W peak (Array rating: ${systemCapacityW || 2400} W)`,
+    `- **Average / Peak AC Output:** ${avgAC.toFixed(1)} W avg / ${peakAC.toFixed(0)} W peak${busV > 0 ? ` | **DC Bus:** ${busV.toFixed(1)} V` : ''}`,
+    ``,
+    `### 2. Cross-Signal Data Correlations (What the Data Correlates To)`,
+    ...correlations.map((c) => `- ${c}`),
+    ``,
+    `### 3. Hardware & Telemetry Diagnostics`,
+    ...findings.map((f) => `- ${f}`),
+    ``,
+    `### 4. Energy Totals Tracked`,
+    `- **PV Input:** ${(Number(extra.pvKwh) || 0).toFixed(3)} kWh | **Inverter AC:** ${(Number(extra.acTotalKwh) || 0).toFixed(3)} kWh | **Mains Grid:** ${(Number(extra.acMainsKwh) || 0).toFixed(3)} kWh | **Battery Used:** ${(Number(extra.batteryUsedKwh) || 0).toFixed(3)} kWh`,
+    ``,
+    `### 5. Actionable Recommendations`,
+    ...recs.map((r, i) => `${i + 1}. ${r}`),
+  ].join('\n');
+}
+
+// AI analysis endpoint (uses Gemini when GEMINI_API_KEY is configured, falls back to local diagnostic engine)
 app.post("/api/analyze-performance", requireAuth, async (req, res) => {
   try {
     const { logs, systemCapacityW } = req.body;
 
-    if (!ai) {
-      return res.status(400).json({ 
-        error: "Gemini API Key is not configured. Please add your GEMINI_API_KEY in the Secrets panel." 
-      });
-    }
-
     if (!logs || !Array.isArray(logs) || logs.length === 0) {
       return res.status(400).json({ error: "No log records provided for performance analysis." });
+    }
+
+    if (!ai) {
+      return res.json({
+        timestamp: new Date().toISOString(),
+        report: buildLocalDiagnosticReport(logs, Number(systemCapacityW) || 2400),
+      });
     }
 
     // Format logs into a dense summary for Gemini to save tokens and optimize latency
@@ -384,7 +682,7 @@ Keep your language clear, encouraging, and authoritative. Do not use generic pla
     `;
 
     const response = await ai.models.generateContent({
-      model: "gemini-4-hydrogen",
+      model: "gemini-2.5-flash",
       contents: prompt,
       config: {
         systemInstruction: "You are Sunny Side Up, a smart AI diagnostic engineer for solar energy systems and grid-tie/hybrid inverters.",
@@ -394,11 +692,18 @@ Keep your language clear, encouraging, and authoritative. Do not use generic pla
 
     res.json({
       timestamp: new Date().toISOString(),
-      report: response.text || "No analysis generated. Please check your data and try again."
+      report: response.text || buildLocalDiagnosticReport(logs, Number(systemCapacityW) || 2400)
     });
 
   } catch (err: any) {
-    console.error("Gemini API Error:", err);
+    console.error("Gemini API Error (falling back to local diagnostics):", err?.message || err);
+    const { logs, systemCapacityW } = req.body || {};
+    if (Array.isArray(logs) && logs.length > 0) {
+      return res.json({
+        timestamp: new Date().toISOString(),
+        report: buildLocalDiagnosticReport(logs, Number(systemCapacityW) || 2400),
+      });
+    }
     res.status(500).json({ error: err.message || "Failed to generate AI performance report." });
   }
 });
@@ -431,6 +736,22 @@ async function startServer() {
 
   httpServer.listen(PORT, HOST, () => {
     console.log(`Solar Logger Server running on http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT} (mode: ${storageMode})`);
+  });
+
+  // Loopback-only telemetry listener.
+  //
+  // The Helios Grid python bridge polls GET /api/telemetry once a second. It
+  // sends no Authorization header, and putting a token in the URL would leak
+  // it into the process table and the logs. So the bridge talks to this
+  // second listener, which is bound to 127.0.0.1 only: no auth needed
+  // because nothing outside this machine can reach it.
+  const telemetryApp = express();
+  telemetryApp.get('/api/telemetry', (_req, res) => {
+    res.json(buildTelemetrySnapshot());
+  });
+  const telemetryPort = Number(process.env.TELEMETRY_PORT) || 3101;
+  telemetryApp.listen(telemetryPort, '127.0.0.1', () => {
+    console.log(`Telemetry snapshot listener on http://127.0.0.1:${telemetryPort}/api/telemetry`);
   });
 }
 

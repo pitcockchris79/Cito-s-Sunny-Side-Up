@@ -82,8 +82,9 @@ export const TelemetryBreakdown: React.FC<Props> = ({ log }) => {
         <Row label="OUTPUT WATTS" value={num(mainsWatts, ' W', 0)} />
         <Row label="OUTPUT AMPS" value={num(mainsAmps, ' A', 2)} />
         <Row label="OUTPUT VOLTS" value={num(mainsVolts, ' V', 1)} />
+        <Row label="GRID FREQ" value={num(extra.gridFreq ?? log.gridFreq, ' Hz', 2)} />
         <Row label="AC CHARGE CURRENT" value={num(extra.acChargeAmps, ' A', 2)} />
-        <Row label="MAINS KWH" value={num(extra.acMainsKwh, ' kWh', 2)} />
+        <Row label="MAINS KWH" value={num(extra.acMainsKwh, ' kWh', 3)} />
       </Panel>
 
       <Panel title="Inverter" tag="CONVERSION" accent="bg-emerald-500/10 text-emerald-400 border-emerald-500/20">
@@ -93,11 +94,14 @@ export const TelemetryBreakdown: React.FC<Props> = ({ log }) => {
           accent={extra.inverterOn === undefined ? undefined : (extra.inverterOn ? 'text-emerald-400' : 'text-amber-400')}
         />
         <Row label="MODE" value={modeLabel} />
+        <Row label="OUTPUT VOLTS" value={num(invVolts, ' V', 1)} />
         <Row label="WATTS" value={num(invWatts, ' W', 0)} />
         <Row label="AMPS" value={num(invAmps, ' A', 2)} />
-        <Row label="BATTERY VOLTS" value={num(battVolts, ' V', 1)} />
-        <Row label="BATTERY CURRENT" value={current(battAmps)} />
-        <Row label="OVERALL AC KWH" value={num(extra.acTotalKwh, ' kWh', 2)} />
+        <Row label="AC FREQ" value={num(extra.acFreq, ' Hz', 2)} />
+        <Row label="LOAD" value={num(extra.loadPct, ' %', 0)} />
+        <Row label="DC BUS VOLTS" value={num(extra.busVolts, ' V', 1)} />
+        <Row label="HEATSINK TEMP" value={num(extra.heatsinkTempC ?? log.panelTemp, ' °C', 1)} />
+        <Row label="OVERALL AC KWH" value={num(extra.acTotalKwh, ' kWh', 3)} />
       </Panel>
 
       <Panel title="PV Array" tag="DC INPUT" accent="bg-yellow-500/10 text-yellow-500 border-yellow-500/20">
@@ -107,14 +111,14 @@ export const TelemetryBreakdown: React.FC<Props> = ({ log }) => {
         <Row label="WATTS TO BATTERY" value={num(extra.pvToBatteryWatts, ' W', 0)} />
         <Row label="AMPS TO BATTERY" value={num(extra.pvToBatteryAmps, ' A', 2)} />
         <Row label="VOLTS TO BATTERY" value={num(extra.pvToBatteryVolts, ' V', 1)} />
-        <Row label="PV INPUT KWH" value={num(extra.pvKwh, ' kWh', 2)} />
+        <Row label="PV INPUT KWH" value={num(extra.pvKwh, ' kWh', 3)} />
       </Panel>
 
       <Panel title="Battery" tag="STORAGE" accent="bg-slate-500/10 text-slate-300 border-slate-500/20">
         <Row label="VOLTAGE" value={num(battVolts, ' V', 1)} />
         <Row label="CURRENT" value={current(battAmps)} />
         <Row label="STATE OF CHARGE" value={num(log.batterySoC, ' %', 0)} />
-        <Row label="BATTERY USED KWH" value={num(extra.batteryUsedKwh, ' kWh', 2)} />
+        <Row label="BATTERY USED KWH" value={num(extra.batteryUsedKwh, ' kWh', 3)} />
         <Row label="CHARGE CURRENT" value={current(extra.batteryChargeAmps ?? battAmps)} />
       </Panel>
     </div>

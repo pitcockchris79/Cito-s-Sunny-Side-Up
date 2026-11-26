@@ -69,6 +69,76 @@ BATTERY_ONLY = {"seen_ac": False, "only": False}
 # inverter changes state (mains bypass <-> inverter <-> PV charging).
 RAW = {"values": []}
 
+# Persistent kWh accumulator (PV, Inverter/AC total, Mains AC, Battery used).
+KWH = {
+    "pvKwh": 0.0,
+    "acTotalKwh": 0.0,
+    "acMainsKwh": 0.0,
+    "batteryUsedKwh": 0.0,
+    "lastTs": None,
+    "lastSaved": 0.0,
+}
+
+
+def load_kwh_state(path: str) -> None:
+    if not path or not os.path.exists(path):
+        return
+    try:
+        with open(path, "r") as fh:
+            saved = json.load(fh)
+        for k in ("pvKwh", "acTotalKwh", "acMainsKwh", "batteryUsedKwh"):
+            v = saved.get(k)
+            if isinstance(v, (int, float)) and v >= 0:
+                KWH[k] = float(v)
+        print("[i] loaded kWh state from %s (PV=%.3f, AC=%.3f, Mains=%.3f, Batt=%.3f)" % (
+            path, KWH["pvKwh"], KWH["acTotalKwh"], KWH["acMainsKwh"], KWH["batteryUsedKwh"]))
+    except Exception as err:
+        print("[!] could not load kWh state (%s): %s" % (path, err))
+
+
+def save_kwh_state(path: str) -> None:
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump({
+                "pvKwh": round(KWH["pvKwh"], 6),
+                "acTotalKwh": round(KWH["acTotalKwh"], 6),
+                "acMainsKwh": round(KWH["acMainsKwh"], 6),
+                "batteryUsedKwh": round(KWH["batteryUsedKwh"], 6),
+                "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }, fh, indent=2)
+        os.replace(tmp, path)
+        KWH["lastSaved"] = time.time()
+    except Exception as err:
+        print("[!] could not save kWh state (%s): %s" % (path, err))
+
+
+def update_kwh(solar_w: float, ac_w: float, mains_w: float, batt_v: float, batt_a: float, state_path: str) -> None:
+    now = time.time()
+    prev = KWH["lastTs"]
+    KWH["lastTs"] = now
+    if prev is None:
+        return
+    dt = now - prev
+    # Ignore negative or huge gaps (e.g. laptop sleep / long disconnect)
+    if dt <= 0 or dt > 60.0:
+        return
+    hrs = dt / 3600.0
+    if solar_w > 0:
+        KWH["pvKwh"] += (solar_w * hrs) / 1000.0
+    if ac_w > 0:
+        KWH["acTotalKwh"] += (ac_w * hrs) / 1000.0
+    if mains_w > 0:
+        KWH["acMainsKwh"] += (mains_w * hrs) / 1000.0
+    # Positive battery_amps in this bridge = discharging
+    if batt_v and batt_a and batt_a > 0:
+        KWH["batteryUsedKwh"] += (batt_v * batt_a * hrs) / 1000.0
+    if state_path and (now - KWH["lastSaved"] >= 30.0):
+        save_kwh_state(state_path)
+
 # Registers that are signed 16-bit. 0x0102 is the battery current: 65330
 # is -66 raw = -6.6 A (charging), not +6533 A.
 SIGNED_FIELDS = {"battery_amps"}
@@ -437,6 +507,41 @@ def read_qpigs(ser, timeout):
     return None
 
 
+def read_srne_inverter_block(ser, slave, timeout) -> dict:
+    """Read SRNE/PowMr inverter AC, grid, load & temp registers (0x0210-0x0225).
+
+    On the PowMr LMV3K24V-H over direct USB, 0x0100-0x010F only carries
+    battery & PV data, while 0x0210-0x0225 carries the live inverter AC,
+    mains/grid, frequency, load, DC bus, and temperature telemetry.
+    """
+    out = {}
+    b1 = _modbus_read(ser, slave, 0x0210, 16, timeout)
+    if b1 and len(b1) >= 32:
+        regs = [int.from_bytes(b1[2 * i:2 * i + 2], "big") for i in range(16)]
+        out["machine_state"] = regs[0]            # 0x0210
+        out["bus_volts"] = round(regs[2] * 0.1, 1)         # 0x0212
+        out["mains_volts"] = round(regs[3] * 0.1, 1)       # 0x0213
+        out["mains_amps"] = round(regs[4] * 0.1, 2)        # 0x0214
+        out["grid_freq"] = round(regs[5] * 0.01, 2)        # 0x0215
+        out["ac_volts"] = round(regs[6] * 0.1, 1)          # 0x0216
+        out["ac_amps"] = round(regs[7] * 0.1, 2)           # 0x0217
+        out["ac_freq"] = round(regs[8] * 0.01, 2)          # 0x0218
+        out["ac_charge_amps"] = round(regs[9] * 0.1, 2)    # 0x0219
+        out["ac_charge_watts"] = float(regs[10])           # 0x021A
+        out["ac_watts"] = float(regs[11])                  # 0x021B
+        out["ac_va"] = float(regs[12])                     # 0x021C
+        out["load_pct"] = float(regs[15])                  # 0x021F
+
+    b2 = _modbus_read(ser, slave, 0x0220, 6, timeout)
+    if b2 and len(b2) >= 12:
+        tregs = [int.from_bytes(b2[2 * i:2 * i + 2], "big") for i in range(6)]
+        out["dcdc_temp_c"] = round(tregs[0] * 0.1, 1)      # 0x0220
+        out["heatsink_c"] = round(tregs[1] * 0.1, 1)       # 0x0221
+        out["temp3_c"] = round(tregs[2] * 0.1, 1)          # 0x0222
+        out["temp4_c"] = round(tregs[3] * 0.1, 1)          # 0x0223
+    return out
+
+
 def poll_once(ser, args, active_protocol):
     """One read attempt -> (values, map_name, protocol) or (None, None, None)."""
     if active_protocol in (None, "modbus"):
@@ -447,6 +552,21 @@ def poll_once(ser, args, active_protocol):
             if map_name != ACTIVE_MAP["name"]:
                 print("[i] register map: %s -> %s" % (ACTIVE_MAP["name"] or "none", map_name))
                 ACTIVE_MAP["name"] = map_name
+            # Also read SRNE PV registers (0x0107-0x0109) if present in 0x0100 block
+            if len(RAW["values"]) >= 10:
+                pv_v = round(RAW["values"][7] * 0.1, 1)
+                pv_a = round(RAW["values"][8] * 0.1, 2)
+                pv_w = float(RAW["values"][9])
+                if not values.get("solar_volts") and pv_v:
+                    values["solar_volts"] = pv_v
+                if not values.get("solar_amps") and pv_a:
+                    values["solar_amps"] = pv_a
+                if not values.get("solar_watts") and pv_w:
+                    values["solar_watts"] = pv_w
+            # Read the 0x0210-0x0225 inverter/AC/temperature block
+            inv_extra = read_srne_inverter_block(ser, args.slave, args.timeout)
+            if inv_extra:
+                values.update(inv_extra)
             return values, map_name, "modbus"
     if active_protocol in (None, "qpigs"):
         text = read_qpigs(ser, args.timeout)
@@ -490,22 +610,104 @@ def build_entry(values: dict, protocol: str, map_name: str) -> dict:
         entry["batteryAmps"] = round(values["battery_amps"], 1)
     # Free-form telemetry bag: the UI renders whatever keys are present.
     extra = {}
+    machine_state = values.get("machine_state")
     mode_code = values.get("mode_code")
-    if mode_code is not None:
+    if machine_state is not None:
+        ms = int(machine_state)
+        state_names = {
+            0: "POWER ON", 1: "STANDBY", 2: "INIT", 3: "SOFT START",
+            4: "MAINS BYPASS", 5: "INVERTER / BATTERY", 6: "HYBRID / MIXED", 7: "FAULT",
+        }
+        extra["machineState"] = ms
+        extra["inverterModeCode"] = int(mode_code) if mode_code is not None else ms
+        extra["mode"] = state_names.get(ms, "STATE %d" % ms)
+        extra["mainsBypass"] = (ms == 4)
+        extra["inverterOn"] = ms in (5, 6)
+    elif mode_code is not None:
         code = int(mode_code)
         extra["inverterModeCode"] = code
         extra["inverterOn"] = code != 2
         extra["mode"] = {1: "INVERTER / BATTERY", 2: "MAINS BYPASS"}.get(code, "UNKNOWN")
         extra["mainsBypass"] = (code == 2)
+
+    if values.get("battery_volts") is not None:
+        extra["batteryVolts"] = round(values["battery_volts"], 1)
     if values.get("battery_amps") is not None:
-        extra["batteryAmps"] = round(values["battery_amps"], 1)
+        ba = round(values["battery_amps"], 1)
+        extra["batteryAmps"] = ba
+        # Positive charging rate in amps (0 when idle/discharging)
+        extra["batteryChargeRate"] = round(max(0.0, -ba), 2)
+
+    # Mains / Grid AC side
+    mains_v = values.get("mains_volts")
+    mains_a = values.get("mains_amps")
+    if mains_v is not None:
+        extra["mainsVolts"] = round(mains_v, 1)
+    if mains_a is not None:
+        extra["mainsAmps"] = round(mains_a, 2)
+    if values.get("ac_charge_amps") is not None:
+        extra["acChargeAmps"] = round(values["ac_charge_amps"], 2)
+    if values.get("grid_freq") is not None:
+        extra["gridFreq"] = round(values["grid_freq"], 2)
+
+    mains_w = None
+    if extra.get("mainsBypass") and values.get("ac_watts") is not None:
+        mains_w = round(values["ac_watts"], 1)
+    elif mains_v is not None and mains_a is not None:
+        mains_w = round(mains_v * mains_a, 1)
+    if mains_w is not None:
+        extra["mainsWatts"] = mains_w
+
+    # Inverter / AC output side
+    if values.get("ac_volts") is not None:
+        extra["inverterVolts"] = round(values["ac_volts"], 1)
+    if values.get("ac_amps") is not None:
+        extra["inverterStageAmps"] = round(values["ac_amps"], 2)
+    if values.get("ac_freq") is not None:
+        extra["acFreq"] = round(values["ac_freq"], 2)
+    if values.get("load_pct") is not None:
+        lp = round(values["load_pct"], 1)
+        extra["loadPct"] = lp
+        extra["loadPercent"] = lp
+    if values.get("bus_volts") is not None:
+        extra["busVolts"] = round(values["bus_volts"], 1)
+    if values.get("dcdc_temp_c") is not None:
+        dt_c = round(values["dcdc_temp_c"], 1)
+        extra["dcdcTempC"] = dt_c
+        extra["mpptHeatsinkC"] = dt_c
+    if values.get("heatsink_c") is not None:
+        ht_c = round(values["heatsink_c"], 1)
+        extra["heatsinkTempC"] = ht_c
+        extra["inverterHeatsinkC"] = ht_c
+
     ac_watts_val = values.get("ac_watts")
     if ac_watts_val is not None:
         extra["acOutputWatts"] = round(ac_watts_val, 1)
-        if extra.get("mainsBypass"):
-            extra["mainsWatts"] = round(ac_watts_val, 1)
-        else:
+        if not extra.get("mainsBypass"):
             extra["inverterStageWatts"] = round(ac_watts_val, 1)
+        elif "inverterStageWatts" not in extra:
+            extra["inverterStageWatts"] = 0.0
+
+    # PV array side
+    extra["pvVolts"] = round(solar_v, 1)
+    extra["pvAmps"] = round(solar_a, 2)
+    extra["pvWatts"] = round(solar_w, 1)
+    if solar_w > 0:
+        extra["solarOutputTarget"] = "BATTERY + LOAD" if ac_w > 0 else "BATTERY"
+    else:
+        extra["solarOutputTarget"] = "IDLE"
+    if values.get("battery_volts") is not None and solar_w > 0:
+        bv = values["battery_volts"]
+        extra["pvToBatteryVolts"] = round(bv, 1)
+        extra["pvToBatteryWatts"] = round(solar_w, 1)
+        extra["pvToBatteryAmps"] = round(solar_w / bv, 2) if bv > 0 else 0.0
+
+    # Accumulated kWh counters
+    extra["pvKwh"] = round(KWH["pvKwh"], 3)
+    extra["acTotalKwh"] = round(KWH["acTotalKwh"], 3)
+    extra["acMainsKwh"] = round(KWH["acMainsKwh"], 3)
+    extra["batteryUsedKwh"] = round(KWH["batteryUsedKwh"], 3)
+
     if extra:
         entry["extra"] = extra
     if values.get("battery_soc") is not None and values["battery_soc"] >= 5:
@@ -530,6 +732,99 @@ def build_entry(values: dict, protocol: str, map_name: str) -> dict:
     return entry
 
 
+def modbus_write_single(ser, slave: int, addr: int, value: int, timeout: float) -> bool:
+    """Modbus RTU function 0x06 (Write Single Register)."""
+    req = modbus_request(slave, 0x06, addr, value)
+    ser.reset_input_buffer()
+    ser.write(req)
+    ser.flush()
+    deadline = time.time() + timeout
+    buf = bytearray()
+    while time.time() < deadline:
+        chunk = ser.read(16)
+        if chunk:
+            buf.extend(chunk)
+            if len(buf) >= 8 and buf[0] == slave and buf[1] == 0x06:
+                return True
+            if len(buf) >= 5 and buf[0] == slave and buf[1] == 0x86:
+                return False
+    return False
+
+
+def process_pending_writes(ser, args) -> None:
+    """Poll /api/inverter/commands for queued Modbus 0x06 register writes."""
+    if not args.api or args.dry_run:
+        return
+    base_url = args.api.rsplit("/api/", 1)[0]
+    cmd_url = base_url + "/api/inverter/commands"
+    headers = {"Content-Type": "application/json"}
+    if args.token:
+        headers["Authorization"] = "Bearer %s" % args.token
+    try:
+        resp = requests.get(cmd_url, headers=headers, timeout=2)
+        if resp.status_code != 200:
+            return
+        cmds = resp.json().get("commands", [])
+        if not cmds:
+            return
+        results = []
+        for cmd in cmds:
+            addr = int(cmd["addr"])
+            val = int(cmd["value"])
+            ok = modbus_write_single(ser, args.slave, addr, val, args.timeout)
+            print("[i] Modbus write 0x%04X = %d (%s): %s" % (addr, val, cmd.get("label", ""), "OK" if ok else "FAILED"))
+            results.append({"id": cmd.get("id"), "addr": addr, "value": val, "ok": ok})
+            time.sleep(0.15)
+        requests.post(cmd_url + "/ack", json={"results": results}, headers=headers, timeout=2)
+    except Exception:
+        pass
+
+
+def spool_append(spool_path: str, entry: dict) -> None:
+    if not spool_path:
+        return
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(spool_path)), exist_ok=True)
+        with open(spool_path, "a") as fh:
+            fh.write(json.dumps(entry) + "\n")
+    except Exception:
+        pass
+
+
+def flush_spool(args, spool_path: str) -> None:
+    """Replay any buffered offline readings once the API is reachable again."""
+    if not spool_path or not os.path.exists(spool_path):
+        return
+    try:
+        with open(spool_path, "r") as fh:
+            lines = [ln.strip() for ln in fh if ln.strip()]
+        if not lines:
+            return
+        batch = []
+        for ln in lines[:100]:
+            try:
+                batch.append(json.loads(ln))
+            except Exception:
+                pass
+        if not batch:
+            return
+        headers = {"Content-Type": "application/json"}
+        if args.token:
+            headers["Authorization"] = "Bearer %s" % args.token
+        resp = requests.post(args.api, json={"logs": batch}, headers=headers, timeout=5)
+        if resp.status_code < 400:
+            remaining = lines[100:]
+            if remaining:
+                with open(spool_path + ".tmp", "w") as fh:
+                    fh.write("\n".join(remaining) + "\n")
+                os.replace(spool_path + ".tmp", spool_path)
+            else:
+                os.remove(spool_path)
+            print("[i] synced %d buffered offline readings (%d remaining)" % (len(batch), len(remaining)))
+    except Exception:
+        pass
+
+
 def post_entry(args, entry) -> bool:
     headers = {"Content-Type": "application/json"}
     if args.token:
@@ -541,10 +836,13 @@ def post_entry(args, entry) -> bool:
             return False
         if resp.status_code >= 400:
             print("[!] API returned HTTP %s" % resp.status_code)
+            spool_append(args.spool_file, entry)
             return False
+        flush_spool(args, args.spool_file)
         return True
     except Exception as err:
-        print("[!] POST failed: %s" % err)
+        print("[!] POST failed (buffered offline): %s" % err)
+        spool_append(args.spool_file, entry)
         return False
 
 
@@ -589,7 +887,12 @@ def main():
                    help="server endpoint that receives the live link state")
     p.add_argument("--usb-pid", default=os.environ.get("POWMR_USB_PID", "7523,5523"),
                    help="USB product ids to pin, in preference order (7523=CH340 direct USB, 5523=CH341 RS485 dongle)")
+    p.add_argument("--kwh-state", default=os.environ.get("POWMR_KWH_STATE", os.path.expanduser("~/.local/share/sunny-side-up/kwh_state.json")),
+                   help="path to persist accumulated PV/Inverter/Mains kWh counters")
+    p.add_argument("--spool-file", default=os.environ.get("POWMR_SPOOL_FILE", os.path.expanduser("~/.local/share/sunny-side-up/pending_logs.jsonl")),
+                   help="local offline buffer for readings when API is unreachable")
     args = p.parse_args()
+    load_kwh_state(args.kwh_state)
 
     print("=" * 70)
     print(" SUNNY SIDE UP - POWMR LMV3K24V-H USB BRIDGE")
@@ -640,6 +943,8 @@ def main():
                     continue
 
             values, map_name, used = poll_once(ser, args, active_protocol)
+            if used == "modbus":
+                process_pending_writes(ser, args)
 
             if values is None:
                 silent_rounds += 1
@@ -663,6 +968,19 @@ def main():
                 print("[i] protocol locked to %s" % used.upper())
 
             entry = build_entry(values, used, map_name)
+            extra_bag = entry.get("extra", {})
+            update_kwh(
+                entry.get("solarWatts", 0.0),
+                entry.get("inverterWatts", 0.0),
+                extra_bag.get("mainsWatts", 0.0),
+                entry.get("batteryVolts", 0.0),
+                entry.get("batteryAmps", 0.0),
+                args.kwh_state,
+            )
+            extra_bag["pvKwh"] = round(KWH["pvKwh"], 3)
+            extra_bag["acTotalKwh"] = round(KWH["acTotalKwh"], 3)
+            extra_bag["acMainsKwh"] = round(KWH["acMainsKwh"], 3)
+            extra_bag["batteryUsedKwh"] = round(KWH["batteryUsedKwh"], 3)
             BACKOFF["seconds"] = 5
             # Consecutive reads with every AC/PV register at zero => this port
             # only carries battery telemetry.
@@ -701,6 +1019,7 @@ def main():
 
         except KeyboardInterrupt:
             print("\nShutting down bridge...")
+            save_kwh_state(args.kwh_state)
             break
         except serial.SerialException as err:
             note_flap(err)

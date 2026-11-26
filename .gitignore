@@ -10,3 +10,7 @@ data/
 __pycache__/
 *.pyc
 src-tauri/target/
+
+# ESP32 PlatformIO build artifacts & local secrets
+.pio/
+firmware/**/secrets.h

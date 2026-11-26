@@ -11,6 +11,7 @@ import { HardwareIntegration } from './components/HardwareIntegration';
 import { DesktopInstallModal } from './components/DesktopInstallModal';
 import { ConnectionMethodsModal } from './components/ConnectionMethodsModal';
 import { UsbInverterModal } from './components/UsbInverterModal';
+import { SettingsModal } from './components/SettingsModal';
 import { 
   Sun, 
   Zap, 
@@ -63,6 +64,15 @@ export default function App() {
   const [showInstallModal, setShowInstallModal] = useState<boolean>(false);
   const [showConnectionMethodsModal, setShowConnectionMethodsModal] = useState<boolean>(false);
   const [showUsbModal, setShowUsbModal] = useState<boolean>(false);
+  const [showSettingsModal, setShowSettingsModal] = useState<boolean>(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'connection' | 'system' | 'inverter' | 'battery'>('connection');
+  const [activePage, setActivePage] = useState<'dashboard' | 'manual' | 'hardware'>('dashboard');
+  const [nowClock, setNowClock] = useState<Date>(() => new Date());
+
+  useEffect(() => {
+    const id = setInterval(() => setNowClock(new Date()), 1000);
+    return () => clearInterval(id);
+  }, []);
   const [storageMode, setStorageMode] = useState<StorageMode>(() => {
     const saved = localStorage.getItem('solar_logger_storage_mode');
     return (saved as StorageMode) || 'firebase';
@@ -1100,19 +1110,6 @@ export default function App() {
 
           {/* Quick controls in header */}
           <div className="flex flex-wrap items-center gap-2">
-            <div
-              className={`text-[10px] font-mono font-bold px-3.5 py-2 flex items-center gap-1.5 uppercase border ${
-                linkState === 'connected'
-                  ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/40'
-                  : linkState === 'degraded'
-                    ? 'bg-amber-500/10 text-amber-400 border-amber-500/40'
-                    : 'bg-red-500/10 text-red-400 border-red-500/40'
-              }`}
-              title={linkTitle}
-            >
-              <Usb size={12} className={linkState === 'connected' ? 'animate-pulse' : ''} />
-              {linkLabel}
-            </div>
             <button
               onClick={() => setAutoRefresh(!autoRefresh)}
               className={`text-[10px] font-mono font-bold px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer border ${
@@ -1125,30 +1122,55 @@ export default function App() {
               {autoRefresh ? "● LIVE STREAM" : "AUTO REFRESH"}
             </button>
 
-            <button
-              onClick={() => setShowConfig(!showConfig)}
-              className="text-[10px] font-mono font-bold text-slate-300 bg-[#1A1C20] hover:bg-slate-800 border border-slate-800 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer"
+            <div
+              className="text-[10px] font-mono font-bold text-slate-300 bg-[#1A1C20] border border-slate-800 px-3 py-1.5 flex flex-col justify-center leading-tight uppercase tracking-wider"
+              title="Current local date/time and last telemetry sync timestamp"
             >
-              <Settings size={12} />
-              Array Limit: {systemCapacityW}W
-            </button>
+              <span>{nowClock.toLocaleDateString()} · {nowClock.toLocaleTimeString()}</span>
+              <span className="text-[8px] text-slate-500 mt-0.5">
+                LAST SYNC:{' '}
+                {latestLog?.timestamp
+                  ? `${new Date(latestLog.timestamp).toLocaleDateString()} · ${new Date(latestLog.timestamp).toLocaleTimeString()}`
+                  : 'NEVER'}
+              </span>
+            </div>
+
+            {(() => {
+              const latest = latestLog;
+              const ageMs = latest?.timestamp ? Date.now() - new Date(latest.timestamp).getTime() : Infinity;
+              const isLive = ageMs < 45000;
+              const notes = String(latest?.notes || '');
+              const id = String(latest?.id || '');
+              const connType = id.startsWith('esp32-') || notes.includes('ESP32')
+                ? 'WIRELESS (ESP32-S3)'
+                : id.startsWith('usb-') || notes.includes('MODBUS')
+                ? 'USB DIRECT'
+                : latest
+                ? 'MANUAL / API'
+                : 'NO LINK';
+              return (
+                <button
+                  onClick={() => { setSettingsInitialTab('connection'); setShowSettingsModal(true); }}
+                  className={`text-[10px] font-mono font-bold px-3.5 py-2 flex items-center gap-1.5 border transition-all uppercase cursor-pointer ${
+                    isLive
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/50 hover:bg-emerald-500/25'
+                      : 'bg-amber-500/10 text-amber-300 border-amber-500/40 hover:bg-amber-500/20'
+                  }`}
+                  title="Click to configure connection method (ESP32-S3 Wi-Fi, Direct USB, Web Serial, RS485)"
+                >
+                  <span className={`w-2 h-2 rounded-full ${isLive ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
+                  {isLive ? `ONLINE · ${connType}` : `OFFLINE (${connType})`}
+                </button>
+              );
+            })()}
 
             <button
-              onClick={() => setShowConnectionMethodsModal(true)}
-              className="text-[10px] font-mono font-bold text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/40 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer"
-              title="View all 10 supported hardware, network, and cloud connection methods"
+              onClick={() => { setSettingsInitialTab('system'); setShowSettingsModal(true); }}
+              className="text-[10px] font-mono font-bold text-slate-200 bg-[#1A1C20] hover:bg-slate-800 border border-slate-700 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer"
+              title="Configure connection method, battery type, solar array size, date/time, and inverter Modbus settings"
             >
-              <Radio size={12} className="text-amber-400" />
-              CONNECTIONS
-            </button>
-
-            <button
-              onClick={() => setShowUsbModal(true)}
-              className="text-[10px] font-mono font-bold text-yellow-300 bg-yellow-500/15 hover:bg-yellow-500/25 border border-yellow-500/50 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer shadow-sm shadow-yellow-500/15"
-              title="Direct Web Serial link for PowMr 24V 3000W Inverter via standard USB printer cable"
-            >
-              <Usb size={12} className="text-yellow-400 animate-pulse" />
-              USB DIRECT LINK
+              <Settings size={12} className="text-yellow-400" />
+              SETTINGS
             </button>
 
             <button
@@ -1731,44 +1753,80 @@ export default function App() {
           </div>
         )}
 
-        {/* Dynamic Section Layout */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-          
-          {/* Left Column: Log Form */}
-          <div className="lg:col-span-4 min-w-0 h-fit">
-            <InverterForm systemMode={systemMode} onAddLog={handleAddLog} />
-            <div className="mt-6 p-4 bg-[#111318] border border-slate-800 flex items-start gap-2.5">
-              <Info size={14} className="text-slate-500 mt-0.5 shrink-0" />
-              <div>
-                <h4 className="text-[10px] font-bold text-slate-300 uppercase">Conversion Physics</h4>
-                <p className="text-[9px] text-slate-500 uppercase leading-normal mt-1">
-                  Inverters map high voltage Direct Current (DC) from solar arrays to standard domestic Alternating Current (AC) matching the utility grid. Conversion efficiency indicates minimal heat dissipation losses.
-                </p>
-              </div>
-            </div>
-          </div>
+        {/* Top-Level Page Navigation */}
+        <div className="flex flex-wrap items-center gap-2 border-b border-slate-800 pb-3">
+          <button
+            onClick={() => setActivePage('dashboard')}
+            className={`px-4 py-2 text-[10px] font-mono font-bold uppercase tracking-widest border transition-all cursor-pointer ${
+              activePage === 'dashboard'
+                ? 'bg-yellow-500 text-black border-yellow-400'
+                : 'bg-[#111318] text-slate-400 border-slate-800 hover:text-white hover:border-slate-600'
+            }`}
+          >
+            Live Dashboard &amp; Charts
+          </button>
+          <button
+            onClick={() => setActivePage('manual')}
+            className={`px-4 py-2 text-[10px] font-mono font-bold uppercase tracking-widest border transition-all cursor-pointer ${
+              activePage === 'manual'
+                ? 'bg-emerald-500 text-black border-emerald-400'
+                : 'bg-[#111318] text-slate-400 border-slate-800 hover:text-white hover:border-slate-600'
+            }`}
+          >
+            Manual Log &amp; History ({logs.length})
+          </button>
+          <button
+            onClick={() => setActivePage('hardware')}
+            className={`px-4 py-2 text-[10px] font-mono font-bold uppercase tracking-widest border transition-all cursor-pointer ${
+              activePage === 'hardware'
+                ? 'bg-amber-500 text-black border-amber-400'
+                : 'bg-[#111318] text-slate-400 border-slate-800 hover:text-white hover:border-slate-600'
+            }`}
+          >
+            ESP32 Firmware &amp; Wiring Guide
+          </button>
+        </div>
 
-          {/* Right Column: Charts and AI diagnostic */}
-          <div className="lg:col-span-8 min-w-0 space-y-8">
+        {activePage === 'dashboard' && (
+          <div className="space-y-8">
             <AnalyticsCharts logs={logs} />
             <AIAnalyst logs={logs} systemCapacityW={systemCapacityW} />
           </div>
+        )}
 
-        </div>
+        {activePage === 'manual' && (
+          <div className="space-y-8">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+              <div className="lg:col-span-5 min-w-0">
+                <InverterForm systemMode={systemMode} onAddLog={handleAddLog} />
+              </div>
+              <div className="lg:col-span-7 min-w-0">
+                <div className="p-5 bg-[#111318] border border-slate-800 flex items-start gap-3">
+                  <Info size={16} className="text-yellow-500 mt-0.5 shrink-0" />
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-200 uppercase tracking-wider">Manual Telemetry &amp; Conversion Physics</h4>
+                    <p className="text-[10px] text-slate-400 uppercase leading-relaxed mt-1.5">
+                      Use this page to manually record inverter readings, inspect every raw sample written by the USB bridge, or clear/export historical logs. Live automated polling continues in the background.
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div className="w-full">
+              <LogTable
+                logs={logs}
+                onDeleteLog={handleDeleteLog}
+                onClearLogs={handleClearLogs}
+              />
+            </div>
+          </div>
+        )}
 
-        {/* ESP32 Hardware Specs and Firmware Console Section */}
-        <div id="hardware-section" className="w-full scroll-mt-24">
-          <HardwareIntegration onOpenUsbModal={() => setShowUsbModal(true)} />
-        </div>
-
-        {/* Logs Registry Table - Full Width */}
-        <div className="w-full">
-          <LogTable 
-            logs={logs} 
-            onDeleteLog={handleDeleteLog} 
-            onClearLogs={handleClearLogs} 
-          />
-        </div>
+        {activePage === 'hardware' && (
+          <div id="hardware-section" className="w-full scroll-mt-24">
+            <HardwareIntegration onOpenUsbModal={() => setShowUsbModal(true)} />
+          </div>
+        )}
 
       </main>
 
@@ -1779,6 +1837,15 @@ export default function App() {
       />
 
       {/* Supported Connection Methods Explorer Modal */}
+      <SettingsModal
+        isOpen={showSettingsModal}
+        onClose={() => setShowSettingsModal(false)}
+        initialTab={settingsInitialTab}
+        onOpenUsbModal={() => setShowUsbModal(true)}
+        onOpenConnectionMethodsModal={() => setShowConnectionMethodsModal(true)}
+        onUtilityRateChange={(rate) => setUtilityRate(rate)}
+      />
+
       <ConnectionMethodsModal 
         isOpen={showConnectionMethodsModal} 
         onClose={() => setShowConnectionMethodsModal(false)} 
