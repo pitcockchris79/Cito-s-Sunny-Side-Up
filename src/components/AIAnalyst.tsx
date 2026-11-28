@@ -67,7 +67,13 @@ export const AIAnalyst: React.FC<AIAnalystProps> = ({ logs, systemCapacityW }) =
         signal: controller.signal,
       });
 
-      const data = await response.json();
+      const rawText = await response.text();
+      let data: any = {};
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        throw new Error(`HTTP ${response.status}: Server returned non-JSON response.`);
+      }
 
       if (!response.ok) {
         throw new Error(data.error || `HTTP ${response.status}: Failed to generate AI performance report.`);

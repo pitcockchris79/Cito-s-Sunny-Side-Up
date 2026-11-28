@@ -24,7 +24,13 @@ if (!isLoopbackHost && !API_TOKEN) {
   console.warn(`[security] WARNING: Server is bound to ${HOST} without API_TOKEN! Set API_TOKEN in .env.local before exposing on a LAN.`);
 }
 
-app.use(express.json({ limit: '5mb' }));
+app.use(express.json({ limit: '25mb' }));
+app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (err && req.path.startsWith('/api/')) {
+    return res.status(err.status || 400).json({ error: err.message || 'Invalid JSON request payload' });
+  }
+  next(err);
+});
 
 // Optional Bearer token check (enforced only when API_TOKEN is configured)
 const requireAuth: express.RequestHandler = (req, res, next) => {
@@ -58,17 +64,20 @@ if (pollerConfig.enabled) {
 }
 
 
-// Initialize Gemini SDK with telemetry header
-const ai = process.env.GEMINI_API_KEY 
-  ? new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        }
+// Initialize Gemini SDK with telemetry header (mutable so first-run onboarding can hot-reload it)
+const createGeminiClient = (key?: string) => {
+  const k = (key || '').trim();
+  if (!k) return null;
+  return new GoogleGenAI({
+    apiKey: k,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
       }
-    })
-  : null;
+    }
+  });
+};
+let ai: GoogleGenAI | null = createGeminiClient(process.env.GEMINI_API_KEY);
 
 // Generate realistic seed data for the last 48 hours to give the app immediate high-fidelity visualization
 const generateSeedData = () => {
@@ -229,10 +238,107 @@ app.get("/api/settings", requireAuth, (_req, res) => {
   try {
     if (fs.existsSync(settingsFile)) {
       const settings = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
-      return res.json({ settings, pendingCommands: pendingInverterCommands.length });
+      return res.json({
+        settings,
+        pendingCommands: pendingInverterCommands.length,
+        onboardingCompleted: Boolean(settings?.onboardingCompleted),
+        hasGeminiKey: Boolean(ai),
+        devDiagnostics: String(process.env.DEV_DIAGNOSTICS || "").toLowerCase() === "true",
+      });
     }
   } catch {}
-  res.json({ settings: null, pendingCommands: pendingInverterCommands.length });
+  res.json({
+    settings: null,
+    pendingCommands: pendingInverterCommands.length,
+    onboardingCompleted: false,
+    hasGeminiKey: Boolean(ai),
+    devDiagnostics: String(process.env.DEV_DIAGNOSTICS || "").toLowerCase() === "true",
+  });
+});
+
+// First-run customer onboarding: saves profile, hardware specs, weather config,
+// and optionally writes GEMINI_API_KEY / GEMINI_MODEL to .env.local + hot-reloads AI client.
+app.post("/api/onboarding", requireAuth, (req, res) => {
+  try {
+    const {
+      username,
+      email,
+      inverterModel,
+      maxSolarArrayWatts,
+      batteryType,
+      batteryNominalVolts,
+      batteryCapacityAh,
+      utilityRate,
+      weatherProvider,
+      weatherLat,
+      weatherLon,
+      weatherApiKey,
+      geminiApiKey,
+      geminiModel,
+    } = req.body || {};
+
+    let existing: Record<string, any> = {};
+    try {
+      if (fs.existsSync(settingsFile)) {
+        existing = JSON.parse(fs.readFileSync(settingsFile, "utf8")) || {};
+      }
+    } catch {}
+
+    const merged = {
+      ...existing,
+      ownerName: typeof username === "string" ? username.trim() : existing.ownerName || "",
+      ownerEmail: typeof email === "string" ? email.trim() : existing.ownerEmail || "",
+      inverterModel: typeof inverterModel === "string" ? inverterModel.trim() : existing.inverterModel || "PowMr LMV3K24V-H",
+      maxSolarArrayWatts: Number(maxSolarArrayWatts) > 0 ? Number(maxSolarArrayWatts) : (existing.maxSolarArrayWatts || 2600),
+      batteryType: batteryType || existing.batteryType || "LiFePO4",
+      batteryNominalVolts: Number(batteryNominalVolts) > 0 ? Number(batteryNominalVolts) : (existing.batteryNominalVolts || 24),
+      batteryCapacityAh: Number(batteryCapacityAh) >= 0 ? Number(batteryCapacityAh) : (existing.batteryCapacityAh || 100),
+      utilityRate: Number(utilityRate) >= 0 ? Number(utilityRate) : (existing.utilityRate || 0.16),
+      weatherProvider: weatherProvider || existing.weatherProvider || "open-meteo",
+      weatherLat: Number.isFinite(Number(weatherLat)) ? Number(weatherLat) : (existing.weatherLat ?? 43.6156),
+      weatherLon: Number.isFinite(Number(weatherLon)) ? Number(weatherLon) : (existing.weatherLon ?? -84.2472),
+      weatherApiKey: typeof weatherApiKey === "string" ? weatherApiKey.trim() : (existing.weatherApiKey || ""),
+      geminiModel: typeof geminiModel === "string" && geminiModel.trim() ? geminiModel.trim() : (existing.geminiModel || "gemini-3.5-flash-lite"),
+      onboardingCompleted: true,
+      onboardingCompletedAt: new Date().toISOString(),
+    };
+
+    fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
+    fs.writeFileSync(settingsFile, JSON.stringify(merged, null, 2));
+    weatherCache = null;
+
+    // Persist GEMINI_API_KEY / GEMINI_MODEL to .env.local and hot-reload Gemini SDK
+    const envLocalPath = path.resolve(process.cwd(), ".env.local");
+    let envText = fs.existsSync(envLocalPath) ? fs.readFileSync(envLocalPath, "utf8") : "";
+    const upsertEnv = (k: string, v: string) => {
+      const re = new RegExp(`^${k}=.*$`, "m");
+      if (re.test(envText)) {
+        envText = envText.replace(re, `${k}=${v}`);
+      } else {
+        envText = (envText.endsWith("\n") || envText.length === 0 ? envText : envText + "\n") + `${k}=${v}\n`;
+      }
+    };
+
+    if (typeof geminiApiKey === "string" && geminiApiKey.trim()) {
+      const cleanKey = geminiApiKey.trim();
+      upsertEnv("GEMINI_API_KEY", cleanKey);
+      process.env.GEMINI_API_KEY = cleanKey;
+      ai = createGeminiClient(cleanKey);
+    }
+    if (typeof geminiModel === "string" && geminiModel.trim()) {
+      const cleanModel = geminiModel.trim();
+      upsertEnv("GEMINI_MODEL", cleanModel);
+      process.env.GEMINI_MODEL = cleanModel;
+    }
+    if ((typeof geminiApiKey === "string" && geminiApiKey.trim()) || (typeof geminiModel === "string" && geminiModel.trim())) {
+      fs.writeFileSync(envLocalPath, envText);
+    }
+
+    res.json({ ok: true, settings: merged, hasGeminiKey: Boolean(ai) });
+  } catch (err: any) {
+    console.error("[onboarding] Failed:", err);
+    res.status(500).json({ error: err?.message || "Failed to save onboarding settings" });
+  }
 });
 
 app.post("/api/settings", requireAuth, (req, res) => {
@@ -469,7 +575,23 @@ app.get("/api/logs", requireAuth, (req, res) => {
   try {
     if (storage.mode === 'local') {
       const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : undefined;
-      const logs = storage.listLogs(limit);
+      const allFlag = req.query.all === '1' || req.query.all === 'true';
+      const maxPoints = req.query.maxPoints
+        ? parseInt(req.query.maxPoints as string, 10)
+        : (!limit && !allFlag ? 4000 : undefined);
+
+      let logs = storage.listLogs(limit);
+
+      // Keep the newest 200 raw readings intact and evenly downsample older history
+      // so the browser stays fast even with 500k+ rows in SQLite.
+      if (maxPoints && maxPoints > 200 && logs.length > maxPoints) {
+        const newestRaw = logs.slice(0, 200);
+        const older = logs.slice(200);
+        const budget = maxPoints - 200;
+        const step = Math.ceil(older.length / budget);
+        const sampledOlder = older.filter((_, idx) => idx % step === 0 || idx === older.length - 1);
+        logs = [...newestRaw, ...sampledOlder];
+      }
       return res.json({ logs });
     }
     res.json({ logs: [] });
@@ -485,8 +607,27 @@ app.post("/api/logs", requireAuth, (req, res) => {
       return res.status(400).json({ error: "Invalid payload: 'logs' must be an array." });
     }
     if (storage.mode === 'local') {
-      storage.upsertLogs(logs);
-      return res.json({ ok: true, count: logs.length });
+      // Auto-tag incoming logs with cached Open-Meteo weather condition if omitted/unknown
+      const cachedCond = weatherCache?.payload?.current?.condition?.toLowerCase() || '';
+      const mappedWeather =
+        cachedCond.includes('clear') ? 'sunny' :
+        cachedCond.includes('partly') ? 'cloudy' :
+        cachedCond.includes('overcast') || cachedCond.includes('fog') || cachedCond.includes('cloud') ? 'overcast' :
+        cachedCond.includes('rain') || cachedCond.includes('snow') || cachedCond.includes('thunder') ? 'rainy' :
+        undefined;
+
+      const enriched = logs.map((l: any) => {
+        const eff = Number(l?.efficiency);
+        const safeEff = Number.isFinite(eff) ? Math.max(0, Math.min(98, eff)) : 0;
+        const curW = String(l?.weather || '').toLowerCase();
+        return {
+          ...l,
+          efficiency: safeEff,
+          weather: (!curW || curW === 'unknown') && mappedWeather ? mappedWeather : l.weather,
+        };
+      });
+      storage.upsertLogs(enriched);
+      return res.json({ ok: true, count: enriched.length });
     }
     res.json({ ok: true, count: logs.length, note: "Cloud/Firestore mode active" });
   } catch (err: any) {
@@ -588,20 +729,31 @@ app.post("/api/analyze-performance", requireAuth, async (req, res) => {
         ? logs.filter((_, idx) => idx % step === 0 || idx === logs.length - 1)
         : logs;
     const summaryCsv = [
-      "date,time,mode,soc%,dcV,dcA,dcW,acV,acA,acW,eff%,lossW,tempC",
+      "date,time,mode,soc%,battV,battA,pvV,pvA,pvW,acV,acA,acW,eff%,lossW,tempC",
       ...recentLogs.map((l: any) => {
         const d = new Date(l.timestamp);
         const dt = d.toLocaleDateString([], { month: 'short', day: '2-digit' });
         const tm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
         const soc = l.batterySoC !== undefined ? l.batterySoC : "";
-        return `${dt},${tm},${l.systemMode || "hybrid"},${soc},${l.solarVolts},${l.solarAmps},${l.solarWatts},${l.inverterVolts},${l.inverterAmps},${l.inverterWatts},${l.efficiency},${l.lossWatts},${l.panelTemp ?? ""}`;
+        const bv = l.batteryVolts !== undefined ? l.batteryVolts : "";
+        const ba = l.batteryAmps !== undefined ? l.batteryAmps : "";
+        return `${dt},${tm},${l.systemMode || "hybrid"},${soc},${bv},${ba},${l.solarVolts},${l.solarAmps},${l.solarWatts},${l.inverterVolts},${l.inverterAmps},${l.inverterWatts},${l.efficiency},${l.lossWatts},${l.panelTemp ?? ""}`;
       }),
     ].join("\n");
 
     // Calculate aggregated metrics for the AI prompt
+    // Average efficiency ONLY across active conversion rows (0 < eff <= 98) so
+    // idle/nighttime 0% rows and pre-fix >98% outliers never drag avgEff down to ~10%.
     const totalInputW = logs.reduce((sum, l) => sum + (Number(l.solarWatts) || 0), 0);
     const totalOutputW = logs.reduce((sum, l) => sum + (Number(l.inverterWatts) || 0), 0);
-    const avgEff = logs.reduce((sum, l) => sum + (Number(l.efficiency) || 0), 0) / logs.length;
+    const activeEffLogs = logs.filter((l: any) => {
+      const e = Number(l.efficiency);
+      return Number.isFinite(e) && e > 0 && e <= 98;
+    });
+    const avgEff =
+      activeEffLogs.length > 0
+        ? activeEffLogs.reduce((sum, l: any) => sum + Number(l.efficiency), 0) / activeEffLogs.length
+        : 0;
     let peakDC = 0;
     let peakAC = 0;
     for (const l of logs) {
@@ -613,9 +765,18 @@ app.post("/api/analyze-performance", requireAuth, async (req, res) => {
     const avgLoss = logs.reduce((sum, l) => sum + (Number(l.lossWatts) || 0), 0) / logs.length;
 
     const weatherCounts = logs.reduce((acc: any, l) => {
-      acc[l.weather || 'unknown'] = (acc[l.weather || 'unknown'] || 0) + 1;
+      const w = String(l.weather || '').toLowerCase();
+      if (w && w !== 'unknown') {
+        acc[w] = (acc[w] || 0) + 1;
+      }
       return acc;
     }, {});
+    const weatherSummary =
+      Object.keys(weatherCounts).length > 0
+        ? JSON.stringify(weatherCounts)
+        : weatherCache?.payload?.current
+        ? `Live sky: ${weatherCache.payload.current.condition} (${weatherCache.payload.current.cloudCoverPct}% clouds, ${weatherCache.payload.current.irradianceWm2} W/m²)`
+        : "Not logged on historical rows";
 
     const modeCounts = logs.reduce((acc: any, l) => {
       const mode = l.systemMode || 'grid-tied';
@@ -644,9 +805,58 @@ app.post("/api/analyze-performance", requireAuth, async (req, res) => {
       ? `${savedSettings.batteryNominalVolts}V ${savedSettings.batteryType || "Battery"}${savedSettings.batteryCapacityAh > 0 ? ` (${savedSettings.batteryCapacityAh} Ah)` : ""}`
       : "Unknown";
 
+    const isDevDiagnostics = String(process.env.DEV_DIAGNOSTICS || "").toLowerCase() === "true";
+
+    // Pre-scan 100% of the selected window for telemetry/firmware anomalies (used in Dev Debug mode)
+    let gapCount = 0;
+    let zeroInvVCount = 0;
+    let impossibleEffCount = 0;
+    let zeroBattAWhileInverting = 0;
+    let modeTransitions = 0;
+    let prevTsScan: number | null = null;
+    let prevModeScan: string | null = null;
+    for (const l of logs as any[]) {
+      const ts = new Date(l.timestamp).getTime();
+      if (prevTsScan !== null && Number.isFinite(ts) && (ts - prevTsScan) > 90_000) gapCount++;
+      if (Number.isFinite(ts)) prevTsScan = ts;
+      const ex = l.extra || {};
+      const m = typeof ex.mode === "string" ? ex.mode : (ex.mainsBypass ? "MAINS BYPASS" : "INVERTER / BATTERY");
+      if (prevModeScan && m !== prevModeScan) modeTransitions++;
+      prevModeScan = m;
+      if ((Number(l.inverterWatts) || 0) === 0 && (Number(l.inverterVolts) || 0) === 0 && (Number(l.solarWatts) || 0) > 10) zeroInvVCount++;
+      if ((Number(l.efficiency) || 0) > 98) impossibleEffCount++;
+      if (!ex.mainsBypass && (Number(l.inverterWatts) || 0) > 20 && Math.abs(Number(l.batteryAmps) || 0) < 0.2) zeroBattAWhileInverting++;
+    }
+
+    const systemInstruction = isDevDiagnostics
+      ? "You are Sunny Side Up's AI diagnostic engine running in DUAL MODE on a local development box. First, output the exact polished, customer-friendly Production Report that a paying homeowner ($75 plug-and-play hardware customer) would receive from these live metrics. Then, clearly separated below a horizontal rule, output a concise Developer Debug Audit inspecting the exact same data and customer report for firmware/Modbus/metric anomalies and code mitigations."
+      : "You are Sunny Side Up, a smart AI diagnostic engineer for solar energy systems and grid-tie/hybrid inverters. Write a clear, reassuring, actionable report for a homeowner monitoring their solar & battery system.";
+
+    const ownerGreeting = savedSettings.ownerName ? `Prepared for: ${savedSettings.ownerName}\n` : "";
+    const devAppendSection = isDevDiagnostics
+      ? `
+
+---
+
+## 🧪 DEV BOX ONLY — Telemetry & Metric Integrity Debug Audit
+*(This section is hidden in production builds and only appears when \`DEV_DIAGNOSTICS=true\`.)*
+
+Pre-scanned Window Anomaly Counters (across all ${logs.length} records):
+- Telemetry disconnect gaps (>90s): ${gapCount}
+- Rows with PV active but AC Volts/Watts = 0 (possible 0x0210 read drop): ${zeroInvVCount}
+- Rows with efficiency > 98% (physically impossible / unmetered DC input): ${impossibleEffCount}
+- Rows with batteryAmps ~0A while actively inverting (0x0102 discharge blind spot): ${zeroBattAWhileInverting}
+- Mode transitions (Bypass <-> Inverter): ${modeTransitions}
+
+In this Dev-Only section:
+1. Audit the raw metrics AND the customer report you just wrote above—call out any numbers that could confuse or mislead a paying customer.
+2. Separate **likely firmware/Modbus/software bugs** from **real electrical/solar/battery issues**.
+3. List concrete **code, Modbus register (0x0100/0x0210/0x0220), or UI filtering fixes/mitigations**.
+`
+      : "";
+
     const prompt = `
-You are an expert solar power engineer, inverter hardware diagnostic tool, and system consultant.
-Analyze the following solar installation logs. The system has a rated DC solar array capacity of ${effectiveCapacityW} Watts and a ${batteryProfile} battery bank.
+${ownerGreeting}Analyze the following solar installation telemetry. The system has a rated DC solar array capacity of ${effectiveCapacityW} Watts, a ${batteryProfile} battery bank, and inverter model ${savedSettings.inverterModel || "Hybrid Inverter"}.
 
 Aggregated Metrics:
 - Total Log Entries: ${logs.length}
@@ -656,33 +866,28 @@ Aggregated Metrics:
 - Peak Solar Array DC Power: ${peakDC} W
 - Peak Inverter AC Power Output: ${peakAC} W
 - Average System Power Loss: ${avgLoss.toFixed(1)} W
-- Weather conditions recorded: ${JSON.stringify(weatherCounts)}
+- Weather conditions recorded: ${weatherSummary}
 - System modes recorded: ${JSON.stringify(modeCounts)}
 - Average Battery State of Charge (SoC): ${avgBatterySoC}
 
 Detailed Log Entries (evenly sampled CSV across window ${range}):
 ${summaryCsv}
 
-Provide a highly professional, expert-level, and visually structured solar health diagnostic report in clean Markdown format with the following sections:
+First, produce the **Production Customer Report** in clean Markdown with these 4 sections (written for a real homeowner who bought Sunny Side Up — zero internal Modbus hex addresses or dev jargon in sections 1–4):
 
 ### 1. 📊 System Performance Executive Summary
-Provide a high-level summary of the overall health of the system. Compare performance across the logged system modes (such as off-grid, hybrid, and grid-tied). Note whether conversion levels look normal and whether generation curves conform to expected patterns.
+High-level summary of overall solar & inverter health, generation patterns, and mode behavior.
 
 ### 2. ⚡ Inverter Efficiency & Mode Diagnostic
-Explain the conversion efficiency metrics. Note if the average efficiency (${avgEff.toFixed(1)}%) is optimal for typical string/micro-inverters (optimal is usually 94%-98%). 
-Detail how the inverter behaves during different system topologies:
-- Grid-tied: Power feedback directly into the public grid.
-- Hybrid: Energy management buffer, battery charging/discharging loops.
-- Off-grid: Independent standalone behavior, lack of grid frequency locking, and load limits.
-Analyze if efficiency changes under high loads, elevated panel/ambient temperatures, or low-voltage start-ups. Look for thermal throttling or inverter clipping.
+Explain the conversion efficiency (${avgEff.toFixed(1)}%) relative to a typical 24V/48V hybrid inverter (85%–93% depending on load), thermal performance, and load headroom.
 
-### 3. 🔍 Anomalies, Batteries & Bottlenecks
-Identify potential issues if any exist (such as: excessive conversion losses, sub-optimal voltage thresholds, battery over-discharge risks, potential shading patterns, dirty panels causing reduced current, or grid voltage instability). Be highly specific based on the data points.
+### 3. 🔍 Batteries, Grid & Bottlenecks
+Highlight battery health/voltage behavior, shading or weather impacts, and any grid stability notes based strictly on the logged data.
 
 ### 4. 💡 Actionable Optimization Recommendations
-Provide 3-4 highly specific and actionable recommendations to improve performance, maintain battery health (if SoC is present), or optimize energy usage. Mention cleaning, venting, load shifting (running heavy loads during peak generation), or physical adjustments (tilt/azimuth).
-
-Keep your language clear, encouraging, and authoritative. Do not use generic placeholders.
+Provide 3–4 practical, homeowner-friendly recommendations to maximize solar harvest and protect battery life.
+${devAppendSection}
+Keep your language clear, accurate, and grounded in the actual numbers. Do not use generic placeholders.
     `;
 
     const t0 = Date.now();
@@ -702,7 +907,7 @@ Keep your language clear, encouraging, and authoritative. Do not use generic pla
           model: modelName,
           contents: prompt,
           config: {
-            systemInstruction: "You are Sunny Side Up, a smart AI diagnostic engineer for solar energy systems and grid-tie/hybrid inverters.",
+            systemInstruction,
             temperature: 0.5,
           }
         });
@@ -763,6 +968,22 @@ async function startServer() {
   httpServer.listen(PORT, HOST, () => {
     console.log(`Solar Logger Server running on http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT} (mode: ${storageMode})`);
   });
+
+  // Periodic SQLite history compaction: keep raw 5s readings for 72h, roll older data into 5-min averages
+  if (storage.mode === 'local' && typeof storage.rollupOldLogs === 'function') {
+    const runRollup = () => {
+      try {
+        const res = storage.rollupOldLogs!(72, 5);
+        if (res.compacted > 0) {
+          console.log(`[storage] Rolled up ${res.compacted} old rows (>72h) into ${res.buckets} 5-min buckets.`);
+        }
+      } catch (err) {
+        console.warn('[storage] Rollup skipped:', err);
+      }
+    };
+    setTimeout(runRollup, 15_000);
+    setInterval(runRollup, 6 * 60 * 60 * 1000);
+  }
 }
 
 startServer();

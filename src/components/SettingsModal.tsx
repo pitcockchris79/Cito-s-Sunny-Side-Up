@@ -104,6 +104,7 @@ interface Props {
     pageWidth: 'standard' | 'wide' | 'full';
     highContrast: boolean;
   }) => void;
+  onOpenSetupWizard?: () => void;
 }
 
 const FieldHint: React.FC<{ children: React.ReactNode }> = ({ children }) => (
@@ -120,6 +121,7 @@ export const SettingsModal: React.FC<Props> = ({
   onUtilityRateChange,
   onSolarCapacityChange,
   onVisualsChange,
+  onOpenSetupWizard,
 }) => {
   const [tab, setTab] = useState<'connection' | 'system' | 'inverter' | 'battery'>(initialTab);
   const [settings, setSettings] = useState<SystemSettings>(() => {
@@ -624,11 +626,23 @@ export const SettingsModal: React.FC<Props> = ({
                   </div>
                 </div>
               </div>
-              <div className="flex justify-end pt-2">
+              <div className="flex items-center justify-between pt-2">
+                {onOpenSetupWizard ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenSetupWizard();
+                    }}
+                    className="px-3 py-1.5 bg-[#151821] hover:bg-slate-800 border border-slate-700 text-slate-300 font-bold uppercase tracking-wider text-[10px] cursor-pointer"
+                  >
+                    Re-run First-Run Setup Wizard
+                  </button>
+                ) : <span />}
                 <button
                   onClick={saveSystemSettings}
                   disabled={saving}
-                  className="px-4 py-1.5 bg-yellow-500 hover:bg-yellow-400 text-black font-bold uppercase tracking-wider text-[10px] disabled:opacity-50"
+                  className="px-4 py-1.5 bg-yellow-500 hover:bg-yellow-400 text-black font-bold uppercase tracking-wider text-[10px] disabled:opacity-50 cursor-pointer"
                 >
                   {saving ? 'Saving...' : 'Save System Settings'}
                 </button>

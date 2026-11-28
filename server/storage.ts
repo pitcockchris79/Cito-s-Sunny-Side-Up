@@ -36,6 +36,7 @@ export interface Storage {
   deleteAllLogs(): void;
   upsertLinkStatus(status: LinkStatus): void;
   getLinkStatus(): LinkStatus | null;
+  rollupOldLogs?(olderThanHours?: number, bucketMinutes?: number): { compacted: number; buckets: number };
   close(): void;
 }
 
@@ -149,6 +150,82 @@ class SqliteStorage implements Storage {
       ? (this.db.prepare(sql).all(limit) as any[])
       : (this.db.prepare(sql).all() as any[]);
     return rows.map(rowToLog);
+  }
+
+  /**
+   * Compact raw 5-second rows older than `olderThanHours` (default 72h) into
+   * `bucketMinutes`-minute averages (default 5m) so SQLite stays small and fast
+   * across months/years while preserving full 5s resolution for the last 72h.
+   */
+  rollupOldLogs(olderThanHours = 72, bucketMinutes = 5): { compacted: number; buckets: number } {
+    const cutoffIso = new Date(Date.now() - olderThanHours * 3_600_000).toISOString();
+    const oldRows = this.db
+      .prepare("SELECT * FROM logs WHERE timestamp < ? AND id NOT LIKE 'rollup-%' ORDER BY timestamp ASC")
+      .all(cutoffIso) as any[];
+
+    if (oldRows.length < 20) return { compacted: 0, buckets: 0 };
+
+    const bucketMs = bucketMinutes * 60_000;
+    const buckets = new Map<number, any[]>();
+    for (const r of oldRows) {
+      const ts = new Date(r.timestamp).getTime();
+      if (!Number.isFinite(ts)) continue;
+      const bKey = Math.floor(ts / bucketMs) * bucketMs;
+      const arr = buckets.get(bKey);
+      if (arr) arr.push(r);
+      else buckets.set(bKey, [r]);
+    }
+
+    const avg = (arr: any[], col: string) => {
+      let s = 0;
+      let c = 0;
+      for (const r of arr) {
+        const v = Number(r[col]);
+        if (Number.isFinite(v)) { s += v; c++; }
+      }
+      return c > 0 ? Math.round((s / c) * 100) / 100 : null;
+    };
+
+    const rolled: LogEntry[] = [];
+    for (const [bKey, rows] of buckets.entries()) {
+      const last = rows[rows.length - 1];
+      rolled.push({
+        id: `rollup-${bKey}`,
+        timestamp: new Date(bKey).toISOString(),
+        solarVolts: avg(rows, 'solar_volts') ?? 0,
+        solarAmps: avg(rows, 'solar_amps') ?? 0,
+        solarWatts: Math.round(avg(rows, 'solar_watts') ?? 0),
+        inverterVolts: avg(rows, 'inverter_volts') ?? 0,
+        inverterAmps: avg(rows, 'inverter_amps') ?? 0,
+        inverterWatts: Math.round(avg(rows, 'inverter_watts') ?? 0),
+        efficiency: Math.min(98, avg(rows, 'efficiency') ?? 0),
+        lossWatts: Math.round(avg(rows, 'loss_watts') ?? 0),
+        panelTemp: avg(rows, 'panel_temp') ?? undefined,
+        gridFreq: avg(rows, 'grid_freq') ?? undefined,
+        batterySoC: avg(rows, 'battery_soc') !== null ? Math.round(avg(rows, 'battery_soc')!) : undefined,
+        batteryVolts: avg(rows, 'battery_volts') ?? undefined,
+        batteryAmps: avg(rows, 'battery_amps') ?? undefined,
+        extra: safeParseExtra(last.extra),
+        systemMode: last.system_mode || 'hybrid',
+        weather: last.weather || 'unknown',
+        notes: `Rolled up (${rows.length} samples / ${bucketMinutes}m avg)`,
+        userId: last.user_id || undefined,
+      });
+    }
+
+    this.db.exec('BEGIN');
+    try {
+      this.upsertLogs(rolled);
+      this.db
+        .prepare("DELETE FROM logs WHERE timestamp < ? AND id NOT LIKE 'rollup-%'")
+        .run(cutoffIso);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    return { compacted: oldRows.length, buckets: rolled.length };
   }
 
   upsertLogs(logs: LogEntry[]): void {

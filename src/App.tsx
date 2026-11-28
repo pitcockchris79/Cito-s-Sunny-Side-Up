@@ -13,6 +13,7 @@ import { ConnectionMethodsModal } from './components/ConnectionMethodsModal';
 import { UsbInverterModal } from './components/UsbInverterModal';
 import { SettingsModal } from './components/SettingsModal';
 import { SystemEventsLog } from './components/SystemEventsLog';
+import { FirstRunWizard } from './components/FirstRunWizard';
 import { 
   Sun, 
   Zap, 
@@ -113,6 +114,20 @@ export default function App() {
   const [showConnectionMethodsModal, setShowConnectionMethodsModal] = useState<boolean>(false);
   const [showUsbModal, setShowUsbModal] = useState<boolean>(false);
   const [showSettingsModal, setShowSettingsModal] = useState<boolean>(false);
+  const [showFirstRunWizard, setShowFirstRunWizard] = useState<boolean>(false);
+
+  // Check if this is a fresh customer first-run (no onboardingCompleted flag yet)
+  useEffect(() => {
+    if (localStorage.getItem('sunny_onboarding_done') === '1') return;
+    apiFetch('/api/settings')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && !data.onboardingCompleted) {
+          setShowFirstRunWizard(true);
+        }
+      })
+      .catch(() => {});
+  }, []);
   const [settingsInitialTab, setSettingsInitialTab] = useState<'connection' | 'system' | 'inverter' | 'battery'>('connection');
   const [activePage, setActivePage] = useState<'dashboard' | 'events' | 'manual' | 'hardware'>('dashboard');
   const [nowClock, setNowClock] = useState<Date>(() => new Date());
@@ -1916,6 +1931,16 @@ export default function App() {
         onUtilityRateChange={(rate) => setUtilityRate(rate)}
         onSolarCapacityChange={(watts) => updateSystemCapacity(watts)}
         onVisualsChange={(v) => setVisuals(v)}
+        onOpenSetupWizard={() => setShowFirstRunWizard(true)}
+      />
+
+      <FirstRunWizard
+        isOpen={showFirstRunWizard}
+        onClose={() => setShowFirstRunWizard(false)}
+        onComplete={({ maxSolarArrayWatts, utilityRate: rate }) => {
+          updateSystemCapacity(maxSolarArrayWatts);
+          setUtilityRate(rate);
+        }}
       />
 
       <ConnectionMethodsModal 

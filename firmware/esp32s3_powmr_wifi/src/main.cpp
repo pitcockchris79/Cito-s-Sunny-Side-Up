@@ -25,6 +25,7 @@
 #include <ArduinoJson.h>
 #include <ArduinoOTA.h>
 #include <Update.h>
+#include <Preferences.h>
 #include <time.h>
 #include <esp_task_wdt.h>
 #include <esp_system.h>
@@ -55,6 +56,36 @@ RTC_NOINIT_ATTR static uint32_t rtcWdtMagic;
 RTC_NOINIT_ATTR static uint32_t rtcWdtRebootCount;
 RTC_NOINIT_ATTR static uint8_t  rtcWdtCooldownActive;
 static const uint32_t RTC_WDT_MAGIC_VAL = 0x57445431;
+
+// ===================== RUNTIME CONFIG (NVS Preferences, fallback to secrets.h) =====================
+Preferences prefs;
+String cfgWifiSsid;
+String cfgWifiPass;
+String cfgServerBase; // e.g. http://192.168.0.101:3100
+String cfgApiToken;
+String cfgOtaPass;
+
+static String deriveBaseUrl(const char* fullLogsUrl) {
+  String s = String(fullLogsUrl);
+  int idx = s.indexOf("/api/");
+  if (idx > 0) return s.substring(0, idx);
+  return s;
+}
+
+static void loadRuntimeConfig() {
+  prefs.begin("ssu", true);
+  cfgWifiSsid   = prefs.getString("wifi_ssid", WIFI_SSID);
+  cfgWifiPass   = prefs.getString("wifi_pass", WIFI_PASS);
+  cfgServerBase = prefs.getString("srv_base", deriveBaseUrl(SERVER_URL));
+  cfgApiToken   = prefs.getString("api_token", API_TOKEN);
+  cfgOtaPass    = prefs.getString("ota_pass", OTA_PASS);
+  prefs.end();
+  while (cfgServerBase.endsWith("/")) cfgServerBase.remove(cfgServerBase.length() - 1);
+}
+
+static String urlLogs()   { return cfgServerBase + "/api/logs"; }
+static String urlCmds()   { return cfgServerBase + "/api/inverter/commands"; }
+static String urlCmdAck() { return cfgServerBase + "/api/inverter/commands/ack"; }
 
 // ===================== STATE =====================
 WebServer web(80);
@@ -404,10 +435,10 @@ bool modbusWriteSingle(uint16_t addr, uint16_t value) {
 void processPendingCommands() {
   if (WiFi.status() != WL_CONNECTED || !inverterOnline) return;
   HTTPClient http;
-  http.begin(CMD_URL);
+  http.begin(urlCmds());
   http.setTimeout(2500);
-  if (strlen(API_TOKEN) > 0) {
-    http.addHeader("Authorization", String("Bearer ") + API_TOKEN);
+  if (cfgApiToken.length() > 0) {
+    http.addHeader("Authorization", "Bearer " + cfgApiToken);
   }
   int code = http.GET();
   if (code != 200) {
@@ -441,11 +472,11 @@ void processPendingCommands() {
   String ackPayload;
   serializeJson(ackDoc, ackPayload);
   HTTPClient ackHttp;
-  ackHttp.begin(CMD_ACK_URL);
+  ackHttp.begin(urlCmdAck());
   ackHttp.setTimeout(2500);
   ackHttp.addHeader("Content-Type", "application/json");
-  if (strlen(API_TOKEN) > 0) {
-    ackHttp.addHeader("Authorization", String("Bearer ") + API_TOKEN);
+  if (cfgApiToken.length() > 0) {
+    ackHttp.addHeader("Authorization", "Bearer " + cfgApiToken);
   }
   ackHttp.POST(ackPayload);
   ackHttp.end();
@@ -514,11 +545,11 @@ void spoolAppend(const String& line) {
 int postBatchCode(const String& jsonArrayBody) {
   if (WiFi.status() != WL_CONNECTED) return -1;
   HTTPClient http;
-  http.begin(SERVER_URL);
+  http.begin(urlLogs());
   http.setTimeout(3500);
   http.addHeader("Content-Type", "application/json");
-  if (strlen(API_TOKEN) > 0) {
-    http.addHeader("Authorization", String("Bearer ") + API_TOKEN);
+  if (cfgApiToken.length() > 0) {
+    http.addHeader("Authorization", "Bearer " + cfgApiToken);
   }
   String payload = "{\"logs\":[" + jsonArrayBody + "]}";
   int code = http.POST(payload);
@@ -627,6 +658,7 @@ static const char MINI_UI_HTML[] PROGMEM = R"rawliteral(
   <div class="hdr">
     <div class="brand">Sunny Side Up <span>MINI · ESP32-S3</span></div>
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <a href="/setup" class="pill" style="color:#38bdf8;border-color:rgba(56,189,248,.4);text-decoration:none">WI-FI SETUP</a>
       <a href="/logs" class="pill" style="color:#94a3b8;text-decoration:none">SYSTEM LOGS</a>
       <a href="/update" class="pill" style="color:#eab308;border-color:rgba(234,179,8,.4);text-decoration:none">OTA UPDATE</a>
       <div id="pill" class="pill wait"><span class="dot"></span><span id="pTxt">CONNECTING...</span></div>
@@ -915,10 +947,16 @@ function upload() {
 )rawliteral";
 
 void handleOtaPage() {
+  if (cfgOtaPass.length() > 0 && !web.authenticate("admin", cfgOtaPass.c_str())) {
+    return web.requestAuthentication();
+  }
   web.send_P(200, "text/html", OTA_UI_HTML);
 }
 
 void handleOtaUpload() {
+  if (cfgOtaPass.length() > 0 && !web.authenticate("admin", cfgOtaPass.c_str())) {
+    return;
+  }
   HTTPUpload& upload = web.upload();
   esp_task_wdt_reset();
   if (upload.status == UPLOAD_FILE_START) {
@@ -943,6 +981,9 @@ void handleOtaUpload() {
 }
 
 void handleOtaDone() {
+  if (cfgOtaPass.length() > 0 && !web.authenticate("admin", cfgOtaPass.c_str())) {
+    return web.requestAuthentication();
+  }
   bool ok = !Update.hasError();
   web.send(ok ? 200 : 500, "text/plain", ok ? "OK" : "FAIL");
   if (ok) {
@@ -951,9 +992,124 @@ void handleOtaDone() {
   }
 }
 
+static const char SETUP_UI_HTML[] PROGMEM = R"rawliteral(
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Wi-Fi &amp; Server Setup — Sunny Side Up ESP32-S3</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:#0a0b0d;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;padding:14px;max-width:640px;margin:0 auto}
+  .hdr{display:flex;justify-content:space-between;align-items:center;gap:8px;background:#111318;border:1px solid #1e293b;padding:12px 14px;margin-bottom:14px}
+  .brand{font-size:13px;font-weight:700;letter-spacing:.12em;color:#fff;text-transform:uppercase}
+  .brand span{color:#38bdf8;font-size:10px;border:1px solid rgba(56,189,248,.35);background:rgba(56,189,248,.1);padding:2px 6px;margin-left:6px}
+  .card{background:#111318;border:1px solid #1e293b;padding:18px;display:flex;flex-direction:column;gap:12px}
+  label{display:flex;flex-direction:column;gap:5px;font-size:10px;font-weight:700;color:#94a3b8;text-transform:uppercase}
+  input{background:#0a0b0d;border:1px solid #334155;padding:9px 10px;color:#fff;font-family:inherit;font-size:12px}
+  .btn{font-family:inherit;font-size:11px;font-weight:700;padding:9px 14px;border:1px solid #334155;background:#1a1c20;color:#e2e8f0;text-transform:uppercase;text-decoration:none;cursor:pointer}
+  .btn.pri{background:#10b981;color:#0a0b0d;border-color:#059669}
+  #msg{font-size:11px;color:#94a3b8}
+</style>
+</head>
+<body>
+  <div class="hdr">
+    <div class="brand">Wi-Fi &amp; Server Setup <span>NVS</span></div>
+    <a href="/" class="btn">&larr; Dashboard</a>
+  </div>
+  <form class="card" onsubmit="saveCfg(event)">
+    <label>Home Wi-Fi SSID<input id="ssid" required placeholder="Your Wi-Fi Name"></label>
+    <label>Wi-Fi Password<input id="pass" type="password" placeholder="Leave blank to keep existing"></label>
+    <label>Sunny Side Up Server URL<input id="srv" required placeholder="http://192.168.1.100:3100"></label>
+    <label>Server API Token (Optional)<input id="tok" type="password" placeholder="Leave blank if API_TOKEN disabled"></label>
+    <label>OTA / Setup Admin Password<input id="ota" type="password" placeholder="Leave blank to keep existing"></label>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px">
+      <span id="msg">Stored permanently in ESP32 NVS flash.</span>
+      <button class="btn pri" type="submit">Save &amp; Reboot</button>
+    </div>
+  </form>
+<script>
+fetch('/api/config').then(r=>r.json()).then(c=>{
+  document.getElementById('ssid').value = c.wifiSsid || '';
+  document.getElementById('srv').value = c.serverBase || '';
+}).catch(()=>{});
+async function saveCfg(e) {
+  e.preventDefault();
+  document.getElementById('msg').textContent = 'Saving to NVS...';
+  const r = await fetch('/api/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      wifiSsid: document.getElementById('ssid').value.trim(),
+      wifiPass: document.getElementById('pass').value,
+      serverBase: document.getElementById('srv').value.trim(),
+      apiToken: document.getElementById('tok').value,
+      otaPass: document.getElementById('ota').value,
+    })
+  });
+  if (r.ok) {
+    document.getElementById('msg').textContent = 'Saved! Rebooting ESP32-S3...';
+    setTimeout(() => location.href = '/', 6000);
+  } else {
+    document.getElementById('msg').textContent = 'Save failed (HTTP ' + r.status + ')';
+  }
+}
+</script>
+</body>
+</html>
+)rawliteral";
+
+void handleSetupPage() {
+  web.send_P(200, "text/html", SETUP_UI_HTML);
+}
+
+void handleApiConfigGet() {
+  JsonDocument doc;
+  doc["wifiSsid"] = cfgWifiSsid;
+  doc["serverBase"] = cfgServerBase;
+  doc["hasApiToken"] = cfgApiToken.length() > 0;
+  doc["hasOtaPass"] = cfgOtaPass.length() > 0;
+  String out;
+  serializeJson(doc, out);
+  web.send(200, "application/json", out);
+}
+
+void handleApiConfigPost() {
+  JsonDocument doc;
+  if (deserializeJson(doc, web.arg("plain"))) {
+    web.send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
+    return;
+  }
+  String ssid = doc["wifiSsid"] | "";
+  String pass = doc["wifiPass"] | "";
+  String srv  = doc["serverBase"] | "";
+  String tok  = doc["apiToken"] | "";
+  String ota  = doc["otaPass"] | "";
+  if (ssid.isEmpty() || srv.isEmpty()) {
+    web.send(400, "application/json", "{\"error\":\"wifiSsid and serverBase are required\"}");
+    return;
+  }
+  while (srv.endsWith("/")) srv.remove(srv.length() - 1);
+
+  prefs.begin("ssu", false);
+  prefs.putString("wifi_ssid", ssid);
+  if (pass.length() > 0) prefs.putString("wifi_pass", pass);
+  prefs.putString("srv_base", srv);
+  if (tok.length() > 0) prefs.putString("api_token", tok);
+  if (ota.length() > 0) prefs.putString("ota_pass", ota);
+  prefs.end();
+
+  sysLog("[CFG] Updated NVS Wi-Fi/Server config (SSID=%s, SRV=%s) — rebooting", ssid.c_str(), srv.c_str());
+  saveKwh();
+  web.send(200, "application/json", "{\"ok\":true}");
+  delay(300);
+  ESP.restart();
+}
+
 void initArduinoOta() {
   ArduinoOTA.setHostname(OTA_HOSTNAME);
-  ArduinoOTA.setPassword(OTA_PASS);
+  ArduinoOTA.setPassword(cfgOtaPass.c_str());
   ArduinoOTA.onStart([]() {
     sysLog("[OTA] ArduinoOTA update starting...");
     saveKwh();
@@ -1035,7 +1191,7 @@ static void checkConnectionWatchdog() {
       lastWifiReconnectTryMs = now;
       sysLog("[WDT] Wi-Fi STA down — attempting reconnect...");
       WiFi.disconnect(false);
-      WiFi.begin(WIFI_SSID, WIFI_PASS);
+      WiFi.begin(cfgWifiSsid.c_str(), cfgWifiPass.c_str());
     }
   }
 
@@ -1075,23 +1231,28 @@ void setup() {
   InvSerial.begin(9600, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
   initUsbHost();
 
+  loadRuntimeConfig();
+
   WiFi.persistent(false);
   WiFi.setAutoReconnect(true);
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP(AP_SSID, AP_PASS);
   sysLog("[AP] SSID=%s IP=%s", AP_SSID, WiFi.softAPIP().toString().c_str());
 
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  sysLog("[STA] Connecting to %s...", WIFI_SSID);
+  WiFi.begin(cfgWifiSsid.c_str(), cfgWifiPass.c_str());
+  sysLog("[STA] Connecting to %s -> %s", cfgWifiSsid.c_str(), cfgServerBase.c_str());
 
   configTime(0, 0, "pool.ntp.org", "time.nist.gov");
 
   web.on("/", handleRoot);
+  web.on("/setup", HTTP_GET, handleSetupPage);
   web.on("/logs", handleLogsPage);
   web.on("/update", HTTP_GET, handleOtaPage);
   web.on("/update", HTTP_POST, handleOtaDone, handleOtaUpload);
   web.on("/api/latest", handleApiLatest);
   web.on("/api/status", handleApiStatus);
+  web.on("/api/config", HTTP_GET, handleApiConfigGet);
+  web.on("/api/config", HTTP_POST, handleApiConfigPost);
   web.on("/api/logs", handleApiLogs);
   web.on("/api/logs/clear", HTTP_POST, handleApiLogsClear);
   web.begin();
@@ -1144,7 +1305,10 @@ void pollInverter() {
   float acV        = hasInv ? b1[6] * 0.1f : 0;
   float acA        = hasInv ? b1[7] * 0.1f : 0;
   float acHz       = hasInv ? b1[8] * 0.01f : 0;
-  float acChgA     = hasInv ? b1[9] * 0.1f : 0;
+  // On PowMr LMV3K24V-H, 0x0219 (b1[9]) mirrors inverter output current, not grid
+  // charging current. Only report AC charge current when mains is actually drawing amps.
+  float rawAcChgA  = hasInv ? b1[14] * 0.1f : 0;
+  float acChgA     = (mainsA >= 0.1f) ? rawAcChgA : 0.0f;
   float acW        = hasInv ? b1[11] : 0;
   float loadPct    = hasInv ? b1[15] : 0;
 
@@ -1203,17 +1367,20 @@ void pollInverter() {
   doc["efficiency"] = effPct;
   doc["lossWatts"] = lossW;
 
-  // On PowMr LMV3K24V-H, 0x0102 often reports 0.0A during battery discharge
-  // (it only measures the charger leg). When actively inverting off DC bus
-  // (not mains bypass) and 0x0102 reads ~0A while (AC + loss) > PV, derive
-  // true battery discharge current from DC-bus energy balance:
+  // On PowMr LMV3K24V-H, 0x0102 often under-reports or drops to 0.0A during battery
+  // discharge (it only measures part of the charger leg). When actively inverting off
+  // DC bus (!mainsBypass, mainsAmps == 0) and (AC + loss) > PV, derive true battery
+  // discharge current whenever 0x0102 contradicts or severely under-reports the deficit:
   //   I_batt = ((P_ac + P_loss) - P_pv) / V_batt
   bool battAmpsEstimated = false;
-  if (!mainsBypass && invOutW > 5.0f && fabs(battA) < 0.2f && battV > 10.0f) {
+  if (!mainsBypass && mainsA < 0.1f && invOutW > 5.0f && battV > 10.0f) {
     float deficitW = (invOutW + lossW) - pvW;
-    if (deficitW > 10.0f) {
-      battA = round((deficitW / battV) * 10.0f) / 10.0f; // positive = discharging
-      battAmpsEstimated = true;
+    if (deficitW > 15.0f) {
+      float expectedDischA = deficitW / battV;
+      if (battA < expectedDischA * 0.65f) {
+        battA = round(expectedDischA * 10.0f) / 10.0f; // positive = discharging
+        battAmpsEstimated = true;
+      }
     }
   }
 

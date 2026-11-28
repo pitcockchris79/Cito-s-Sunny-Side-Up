@@ -103,7 +103,10 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({ logs }) => {
         'Battery Net (A)': netBattAmps,
         'Battery Net (W)': netBattWatts,
         'Inverter Load (%)': Number(extra.loadPct) || 0,
-        'Efficiency (%)': Number(log.efficiency) || 0,
+        'Efficiency (%)': (() => {
+          const e = Number(log.efficiency);
+          return Number.isFinite(e) && e > 0 && e <= 98 ? e : 0;
+        })(),
         'Mains Volts (V)': Number(extra.mainsVolts) || 0,
         'Grid Freq (Hz)': Number(extra.gridFreq ?? log.gridFreq) || 0,
         'Inverter Heatsink (°C)': Number(extra.inverterHeatsinkC ?? extra.heatsinkTempC ?? log.panelTemp) || 0,
