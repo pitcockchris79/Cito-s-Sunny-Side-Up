@@ -1,5 +1,6 @@
 import React from 'react';
 import { LogEntry } from '../types';
+import { apparentPowerVA, powerFactor, estimateBatteryCapacity } from '../lib/metrics';
 
 /**
  * Full inverter telemetry breakdown.
@@ -13,7 +14,16 @@ type Bag = Record<string, any>;
 
 interface Props {
   log: LogEntry | null;
+  logs?: LogEntry[];
 }
+
+const formatRuntime = (hours: number | null): string => {
+  if (hours === null || !Number.isFinite(hours) || hours <= 0) return '--';
+  if (hours >= 48) return `${(hours / 24).toFixed(1)}d`;
+  const h = Math.floor(hours);
+  const m = Math.round((hours - h) * 60);
+  return h > 0 ? `${h}h ${m}m` : `${m}m`;
+};
 
 const num = (v: any, unit: string, digits = 1): string => {
   if (v === undefined || v === null || typeof v !== 'number' || !isFinite(v)) return '--';
@@ -26,10 +36,10 @@ const current = (v: any): string => {
   return `${v < 0 ? 'CHARGING' : 'DISCHARGING'} ${Math.abs(v).toFixed(1)} A`;
 };
 
-const Row: React.FC<{ label: string; value: string; accent?: string }> = ({ label, value, accent }) => (
-  <div className="flex justify-between items-center text-[10px] py-0.5 border-b border-slate-800/40 last:border-0">
-    <span className="uppercase text-slate-500 tracking-wider">{label}</span>
-    <span className={`font-mono font-bold ${accent || (value === '--' ? 'text-slate-600' : 'text-slate-200')}`}>{value}</span>
+const Row: React.FC<{ label: string; value: string; accent?: string; valueClass?: string }> = ({ label, value, accent, valueClass }) => (
+  <div className="flex justify-between items-baseline text-xs py-1 border-b border-slate-800/40 last:border-0">
+    <span className="uppercase text-slate-400 tracking-wider text-[10px] font-semibold">{label}</span>
+    <span className={`font-mono font-bold ${valueClass || 'text-sm'} ${accent || (value === '--' ? 'text-slate-600' : 'text-white')}`}>{value}</span>
   </div>
 );
 
@@ -43,7 +53,21 @@ const Panel: React.FC<{ title: string; tag: string; accent: string; children: Re
   </div>
 );
 
-export const TelemetryBreakdown: React.FC<Props> = ({ log }) => {
+export const TelemetryBreakdown: React.FC<Props> = ({ log, logs = [] }) => {
+  const batteryEstimate = React.useMemo(() => {
+    let ratedAh = 100;
+    let nominalVolts = 24;
+    try {
+      const saved = localStorage.getItem('sunny_system_settings');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (typeof parsed.batteryCapacityAh === 'number' && parsed.batteryCapacityAh > 0) ratedAh = parsed.batteryCapacityAh;
+        if (typeof parsed.batteryNominalVolts === 'number' && parsed.batteryNominalVolts > 0) nominalVolts = parsed.batteryNominalVolts;
+      }
+    } catch {}
+    return estimateBatteryCapacity(logs, { ratedAh, nominalVolts });
+  }, [logs]);
+
   if (!log) {
     return (
       <div className="bg-[#111318]/50 border border-slate-800/80 p-6 text-[10px] font-mono uppercase tracking-widest text-slate-500">
@@ -76,14 +100,26 @@ export const TelemetryBreakdown: React.FC<Props> = ({ log }) => {
 
   const modeLabel = typeof extra.mode === 'string' ? extra.mode : (bypass ? 'MAINS BYPASS' : 'UNKNOWN');
 
+  const mainsVA = apparentPowerVA(mainsVolts, mainsAmps);
+  const mainsPF = powerFactor(mainsWatts, mainsVolts, mainsAmps);
+  const invVA = apparentPowerVA(invVolts, invAmps);
+  const invPF = powerFactor(invWatts, invVolts, invAmps);
+
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-4 gap-4">
       <Panel title="Mains AC" tag="GRID SIDE" accent="bg-amber-500/10 text-amber-400 border-amber-500/20">
         <Row label="OUTPUT WATTS" value={num(mainsWatts, ' W', 0)} />
         <Row label="OUTPUT AMPS" value={num(mainsAmps, ' A', 2)} />
         <Row label="OUTPUT VOLTS" value={num(mainsVolts, ' V', 1)} />
+        <Row label="APPARENT POWER" value={num(mainsVA, ' VA', 0)} />
+        <Row
+          label="POWER FACTOR"
+          value={mainsPF !== null ? mainsPF.toFixed(2) : '--'}
+          accent={mainsPF !== null ? (mainsPF >= 0.85 ? 'text-emerald-400' : mainsPF >= 0.6 ? 'text-amber-400' : 'text-rose-400') : undefined}
+        />
+        <Row label="GRID FREQ" value={num(extra.gridFreq ?? log.gridFreq, ' Hz', 2)} />
         <Row label="AC CHARGE CURRENT" value={num(extra.acChargeAmps, ' A', 2)} />
-        <Row label="MAINS KWH" value={num(extra.acMainsKwh, ' kWh', 2)} />
+        <Row label="MAINS KWH" value={num(extra.acMainsKwh, ' kWh', 3)} />
       </Panel>
 
       <Panel title="Inverter" tag="CONVERSION" accent="bg-emerald-500/10 text-emerald-400 border-emerald-500/20">
@@ -93,11 +129,20 @@ export const TelemetryBreakdown: React.FC<Props> = ({ log }) => {
           accent={extra.inverterOn === undefined ? undefined : (extra.inverterOn ? 'text-emerald-400' : 'text-amber-400')}
         />
         <Row label="MODE" value={modeLabel} />
+        <Row label="OUTPUT VOLTS" value={num(invVolts, ' V', 1)} />
         <Row label="WATTS" value={num(invWatts, ' W', 0)} />
         <Row label="AMPS" value={num(invAmps, ' A', 2)} />
-        <Row label="BATTERY VOLTS" value={num(battVolts, ' V', 1)} />
-        <Row label="BATTERY CURRENT" value={current(battAmps)} />
-        <Row label="OVERALL AC KWH" value={num(extra.acTotalKwh, ' kWh', 2)} />
+        <Row label="APPARENT POWER" value={num(invVA, ' VA', 0)} />
+        <Row
+          label="POWER FACTOR"
+          value={invPF !== null ? invPF.toFixed(2) : '--'}
+          accent={invPF !== null ? (invPF >= 0.85 ? 'text-emerald-400' : invPF >= 0.6 ? 'text-amber-400' : 'text-rose-400') : undefined}
+        />
+        <Row label="AC FREQ" value={num(extra.acFreq, ' Hz', 2)} />
+        <Row label="LOAD" value={num(extra.loadPct, ' %', 0)} />
+        <Row label="DC BUS VOLTS" value={num(extra.busVolts, ' V', 1)} />
+        <Row label="HEATSINK TEMP" value={num(extra.heatsinkTempC ?? log.panelTemp, ' °C', 1)} />
+        <Row label="OVERALL AC KWH" value={num(extra.acTotalKwh, ' kWh', 3)} />
       </Panel>
 
       <Panel title="PV Array" tag="DC INPUT" accent="bg-yellow-500/10 text-yellow-500 border-yellow-500/20">
@@ -107,15 +152,51 @@ export const TelemetryBreakdown: React.FC<Props> = ({ log }) => {
         <Row label="WATTS TO BATTERY" value={num(extra.pvToBatteryWatts, ' W', 0)} />
         <Row label="AMPS TO BATTERY" value={num(extra.pvToBatteryAmps, ' A', 2)} />
         <Row label="VOLTS TO BATTERY" value={num(extra.pvToBatteryVolts, ' V', 1)} />
-        <Row label="PV INPUT KWH" value={num(extra.pvKwh, ' kWh', 2)} />
+        <Row label="PV INPUT KWH" value={num(extra.pvKwh, ' kWh', 3)} />
       </Panel>
 
       <Panel title="Battery" tag="STORAGE" accent="bg-slate-500/10 text-slate-300 border-slate-500/20">
-        <Row label="VOLTAGE" value={num(battVolts, ' V', 1)} />
+        <Row
+          label="VOLTAGE"
+          value={num(battVolts, ' V', 1)}
+          accent={battVolts !== undefined && battVolts !== null ? 'text-yellow-400' : undefined}
+          valueClass="text-lg font-extrabold"
+        />
         <Row label="CURRENT" value={current(battAmps)} />
         <Row label="STATE OF CHARGE" value={num(log.batterySoC, ' %', 0)} />
-        <Row label="BATTERY USED KWH" value={num(extra.batteryUsedKwh, ' kWh', 2)} />
+        <Row label="BATTERY USED KWH" value={num(extra.batteryUsedKwh, ' kWh', 3)} />
         <Row label="CHARGE CURRENT" value={current(extra.batteryChargeAmps ?? battAmps)} />
+        <Row
+          label="EST. BANK CAPACITY"
+          value={
+            batteryEstimate.estimatedAh !== null
+              ? `${batteryEstimate.estimatedAh.toFixed(1)} Ah · ${batteryEstimate.estimatedKwh?.toFixed(2)} kWh`
+              : `LEARNING (${batteryEstimate.observedAhSwung.toFixed(1)} Ah)`
+          }
+          accent={batteryEstimate.estimatedAh !== null ? 'text-sky-400' : 'text-slate-400'}
+        />
+        <Row
+          label="EST. HEALTH (SOH)"
+          value={
+            batteryEstimate.sohPct !== null
+              ? `${batteryEstimate.sohPct.toFixed(0)}% (${batteryEstimate.cyclesAnalyzed} cyc)`
+              : '--'
+          }
+          accent={
+            batteryEstimate.sohPct !== null
+              ? batteryEstimate.sohPct >= 85
+                ? 'text-emerald-400'
+                : batteryEstimate.sohPct >= 70
+                ? 'text-amber-400'
+                : 'text-rose-400'
+              : undefined
+          }
+        />
+        <Row
+          label="EST. RUNTIME"
+          value={formatRuntime(batteryEstimate.runtimeHours)}
+          accent={batteryEstimate.runtimeHours !== null ? 'text-emerald-400' : undefined}
+        />
       </Panel>
     </div>
   );

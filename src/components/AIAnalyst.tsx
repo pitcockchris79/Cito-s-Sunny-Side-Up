@@ -14,6 +14,8 @@ export const AIAnalyst: React.FC<AIAnalystProps> = ({ logs, systemCapacityW }) =
   const [report, setReport] = useState<AIAnalysisReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loadingStep, setLoadingStep] = useState<number>(0);
+  const [range, setRange] = useState<'1H' | '6H' | '24H' | '7D' | 'ALL'>('24H');
+  const abortRef = React.useRef<AbortController | null>(null);
 
   const loadingTips = [
     "Reading voltage registers and DC current logs...",
@@ -37,6 +39,13 @@ export const AIAnalyst: React.FC<AIAnalystProps> = ({ logs, systemCapacityW }) =
     return () => clearInterval(interval);
   }, [loading]);
 
+  const handleCancel = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setLoading(false);
+    setError("Diagnostic scan cancelled.");
+  };
+
   const handleGenerateReport = async () => {
     if (logs.length === 0) return;
     
@@ -44,23 +53,37 @@ export const AIAnalyst: React.FC<AIAnalystProps> = ({ logs, systemCapacityW }) =
     setError(null);
     setReport(null);
 
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const timeoutId = setTimeout(() => controller.abort(), 90000);
+
     try {
+      // In local mode the server reads 100% of SQLite directly; send a lightweight
+      // fallback slice only for cloud/Firebase mode so the browser upload stays tiny.
+      const payloadLogs = logs.length > 500 ? logs.slice(-500) : logs;
       const response = await apiFetch("/api/analyze-performance", {
         method: "POST",
-        body: JSON.stringify({ logs, systemCapacityW })
+        body: JSON.stringify({ logs: payloadLogs, systemCapacityW, range }),
+        signal: controller.signal,
       });
 
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(data.error || "Failed to generate AI performance report.");
+        throw new Error(data.error || `HTTP ${response.status}: Failed to generate AI performance report.`);
       }
 
       setReport(data);
     } catch (err: any) {
       console.error(err);
-      setError(err.message || "An unexpected error occurred during diagnostics.");
+      if (err?.name === "AbortError") {
+        setError("Diagnostic timed out after 90s. Check server console for Gemini API errors.");
+      } else {
+        setError(err.message || "An unexpected error occurred during diagnostics.");
+      }
     } finally {
+      clearTimeout(timeoutId);
+      abortRef.current = null;
       setLoading(false);
     }
   };
@@ -78,14 +101,40 @@ export const AIAnalyst: React.FC<AIAnalystProps> = ({ logs, systemCapacityW }) =
           </p>
         </div>
 
-        {logs.length > 0 && !loading && (
-          <button
-            onClick={handleGenerateReport}
-            className="text-[10px] font-mono font-bold text-slate-950 bg-yellow-500 hover:bg-yellow-400 px-4 py-2.5 transition-all cursor-pointer flex items-center gap-2 uppercase"
-          >
-            <Sparkles size={12} />
-            {report ? "RE-RUN AUDIT" : "RUN DIAGNOSTIC"}
-          </button>
+        {logs.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1 bg-[#0A0B0D] border border-slate-800 p-1">
+              {(['1H', '6H', '24H', '7D', 'ALL'] as const).map((r) => (
+                <button
+                  key={r}
+                  type="button"
+                  disabled={loading}
+                  onClick={() => setRange(r)}
+                  className={`px-2.5 py-1 text-[10px] font-mono font-bold uppercase transition-colors cursor-pointer disabled:opacity-50 ${
+                    range === r ? 'bg-yellow-500 text-slate-950' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {r}
+                </button>
+              ))}
+            </div>
+            {loading ? (
+              <button
+                onClick={handleCancel}
+                className="text-[10px] font-mono font-bold text-rose-300 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/40 px-4 py-2.5 transition-all cursor-pointer uppercase"
+              >
+                CANCEL SCAN
+              </button>
+            ) : (
+              <button
+                onClick={handleGenerateReport}
+                className="text-[10px] font-mono font-bold text-slate-950 bg-yellow-500 hover:bg-yellow-400 px-4 py-2.5 transition-all cursor-pointer flex items-center gap-2 uppercase"
+              >
+                <Sparkles size={12} />
+                {report ? `RE-RUN (${range})` : `RUN DIAGNOSTIC (${range})`}
+              </button>
+            )}
+          </div>
         )}
       </div>
 

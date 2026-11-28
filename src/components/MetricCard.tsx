@@ -39,12 +39,12 @@ export const MetricCard: React.FC<MetricCardProps> = ({
         </div>
         
         <div className={`border-l-2 ${accentColorClass} pl-4 py-1 mt-3`}>
-          <p className="text-5xl font-mono font-light text-white tracking-tighter">
+          <p className="text-5xl sm:text-6xl font-mono font-extrabold text-white tracking-tighter leading-none">
             {value}
-            {unit && <span className="text-xl text-slate-500 ml-1 font-sans">{unit}</span>}
+            {unit && <span className="text-2xl font-bold text-slate-400 ml-1.5 font-sans">{unit}</span>}
           </p>
           {description && (
-            <p className="text-[10px] text-slate-500 uppercase mt-1 italic tracking-wide">
+            <p className="text-xs font-semibold text-slate-300 uppercase mt-2 tracking-wide">
               {description}
             </p>
           )}
@@ -87,8 +87,8 @@ export const EfficiencyGauge: React.FC<SemiGaugeProps> = ({ value, title, lossW 
   }
 
   // Circular gauge config
-  const radius = 52;
-  const strokeWidth = 8;
+  const radius = 44;
+  const strokeWidth = 7;
   const normalizedRadius = radius - strokeWidth * 2;
   const circumference = normalizedRadius * 2 * Math.PI;
   const strokeDashoffset = circumference - (Math.min(100, Math.max(0, value)) / 100) * circumference;
@@ -97,21 +97,21 @@ export const EfficiencyGauge: React.FC<SemiGaugeProps> = ({ value, title, lossW 
   const safeLossW = Number.isFinite(lossW) ? lossW : 0;
 
   return (
-    <div className="bg-[#111318] border border-slate-800 p-5 flex flex-col sm:flex-row items-center justify-between gap-6 h-full">
-      <div className="flex-1 w-full">
+    <div className="bg-[#111318] border border-slate-800 p-5 flex flex-col sm:flex-row items-center justify-between gap-3 h-full overflow-hidden">
+      <div className="flex-1 min-w-0 w-full">
         <div className="flex justify-between items-center mb-3">
           <span className="text-[10px] font-bold uppercase tracking-widest text-slate-500">{title}</span>
         </div>
         
-        <div className="flex items-baseline gap-2 mt-2">
-          <span className="text-4xl font-mono text-white tracking-tighter">{safeValue.toFixed(1)}%</span>
-          <span className={`text-[8px] font-mono px-2 py-0.5 border ${badgeBg}`}>
+        <div className="flex flex-wrap items-baseline gap-2 mt-2">
+          <span className="text-4xl font-mono font-extrabold text-white tracking-tighter leading-none">{safeValue.toFixed(1)}%</span>
+          <span className={`text-[9px] font-mono font-bold px-2 py-0.5 border ${badgeBg}`}>
             {badgeText}
           </span>
         </div>
         
-        <p className="text-[10px] text-slate-500 mt-4 uppercase">
-          CONVERSION LOSS: <span className="text-rose-400 font-mono font-bold">{safeLossW.toLocaleString()} W</span>
+        <p className="text-xs text-slate-400 mt-4 uppercase">
+          CONVERSION LOSS: <span className="text-rose-400 font-mono font-extrabold text-sm">{safeLossW.toLocaleString()} W</span>
         </p>
       </div>
 

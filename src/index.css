@@ -42,3 +42,17 @@
   font-weight: 700;
 }
 
+/* Accessibility: High-Contrast Mode */
+html[data-high-contrast="true"] body {
+  background-color: #000000;
+  color: #ffffff;
+}
+html[data-high-contrast="true"] .text-slate-500,
+html[data-high-contrast="true"] .text-slate-400 {
+  color: #e2e8f0 !important;
+}
+html[data-high-contrast="true"] .border-slate-800,
+html[data-high-contrast="true"] .border-slate-800\/80 {
+  border-color: #64748b !important;
+}
+

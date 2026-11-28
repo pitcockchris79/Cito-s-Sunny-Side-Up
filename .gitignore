@@ -10,3 +10,5 @@ data/
 __pycache__/
 *.pyc
 src-tauri/target/
+firmware/**/.pio/
+firmware/**/include/secrets.h

@@ -18,7 +18,11 @@ if (envFiles.length > 0) {
 const app = express();
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const API_TOKEN = (process.env.API_TOKEN || '').trim();
-const HOST = process.env.HOST || '0.0.0.0';
+const HOST = process.env.HOST || '127.0.0.1';
+const isLoopbackHost = HOST === '127.0.0.1' || HOST === 'localhost' || HOST === '::1';
+if (!isLoopbackHost && !API_TOKEN) {
+  console.warn(`[security] WARNING: Server is bound to ${HOST} without API_TOKEN! Set API_TOKEN in .env.local before exposing on a LAN.`);
+}
 
 app.use(express.json({ limit: '5mb' }));
 
@@ -209,6 +213,257 @@ app.post("/api/bridge/status", requireAuth, (req, res) => {
   }
 });
 
+// System & Inverter settings + Modbus write command queue (60s TTL, deduped by register)
+const settingsFile = path.resolve(process.cwd(), "data", "settings.json");
+const COMMAND_TTL_MS = 60_000;
+let pendingInverterCommands: Array<{ id: string; addr: number; value: number; label?: string; queuedAt: number }> = [];
+let weatherCache: { key: string; fetchedAt: number; payload: any } | null = null;
+
+const pruneExpiredCommands = () => {
+  const cutoff = Date.now() - COMMAND_TTL_MS;
+  pendingInverterCommands = pendingInverterCommands.filter((c) => c.queuedAt >= cutoff);
+};
+
+app.get("/api/settings", requireAuth, (_req, res) => {
+  pruneExpiredCommands();
+  try {
+    if (fs.existsSync(settingsFile)) {
+      const settings = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
+      return res.json({ settings, pendingCommands: pendingInverterCommands.length });
+    }
+  } catch {}
+  res.json({ settings: null, pendingCommands: pendingInverterCommands.length });
+});
+
+app.post("/api/settings", requireAuth, (req, res) => {
+  pruneExpiredCommands();
+  const { settings, inverterWrites } = req.body || {};
+  if (settings && typeof settings === "object") {
+    try {
+      fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
+      fs.writeFileSync(settingsFile, JSON.stringify(settings, null, 2));
+      weatherCache = null; // invalidate weather cache when settings change
+    } catch (err) {
+      console.error("Failed to save settings:", err);
+    }
+  }
+  if (Array.isArray(inverterWrites)) {
+    const now = Date.now();
+    for (const w of inverterWrites) {
+      if (typeof w?.addr === "number" && typeof w?.value === "number" && Number.isFinite(w.addr) && Number.isFinite(w.value)) {
+        // Deduplicate by register address so newer writes supersede stale ones
+        pendingInverterCommands = pendingInverterCommands.filter((c) => c.addr !== w.addr);
+        pendingInverterCommands.push({
+          id: `cmd-${now}-${Math.random().toString(36).slice(2, 7)}`,
+          addr: w.addr,
+          value: w.value,
+          label: typeof w.label === "string" ? w.label : undefined,
+          queuedAt: now,
+        });
+      }
+    }
+  }
+  res.json({ ok: true, queued: pendingInverterCommands.length });
+});
+
+app.get("/api/inverter/commands", requireAuth, (_req, res) => {
+  pruneExpiredCommands();
+  res.json({ commands: pendingInverterCommands });
+});
+
+app.post("/api/inverter/commands/ack", requireAuth, (req, res) => {
+  const results = Array.isArray(req.body?.results) ? req.body.results : [];
+  const doneIds = new Set(results.map((r: any) => r?.id));
+  pendingInverterCommands = pendingInverterCommands.filter((c) => !doneIds.has(c.id));
+  res.json({ ok: true, remaining: pendingInverterCommands.length });
+});
+
+// Weather & Self-Learning PV Forecast endpoint (Open-Meteo default or OpenWeatherMap)
+const wmoCondition = (code: number): string => {
+  if (code === 0) return "Clear Sky";
+  if (code <= 2) return "Partly Cloudy";
+  if (code === 3) return "Overcast";
+  if (code >= 45 && code <= 48) return "Fog";
+  if (code >= 51 && code <= 67) return "Rain";
+  if (code >= 71 && code <= 77) return "Snow";
+  if (code >= 80 && code <= 82) return "Rain Showers";
+  if (code >= 95) return "Thunderstorm";
+  return "Cloudy";
+};
+
+app.get("/api/weather", requireAuth, async (_req, res) => {
+  try {
+    let cfg: Record<string, any> = {};
+    try {
+      if (fs.existsSync(settingsFile)) {
+        cfg = JSON.parse(fs.readFileSync(settingsFile, "utf8")) || {};
+      }
+    } catch {}
+
+    const provider = String(cfg.weatherProvider || "open-meteo");
+    if (provider === "disabled") {
+      return res.json({ enabled: false });
+    }
+
+    const lat = Number.isFinite(Number(cfg.weatherLat)) ? Number(cfg.weatherLat) : 43.6156;
+    const lon = Number.isFinite(Number(cfg.weatherLon)) ? Number(cfg.weatherLon) : -84.2472;
+    const arrayWatts = Number(cfg.maxSolarArrayWatts) > 0 ? Number(cfg.maxSolarArrayWatts) : 2600;
+    const apiKey = String(cfg.weatherApiKey || "").trim();
+    const cacheKey = `${provider}:${lat.toFixed(4)}:${lon.toFixed(4)}:${arrayWatts}`;
+
+    let rawWeather: {
+      current: { tempC: number; cloudCoverPct: number; irradianceWm2: number; condition: string };
+      hourly: Array<{ iso: string; hourLabel: string; dayKey: string; tempC: number; cloudCoverPct: number; irradianceWm2: number; condition: string }>;
+    };
+
+    if (weatherCache && weatherCache.key === cacheKey && Date.now() - weatherCache.fetchedAt < 15 * 60 * 1000) {
+      rawWeather = weatherCache.payload;
+    } else if (provider === "openweathermap" && apiKey) {
+      const url = `https://api.openweathermap.org/data/2.5/forecast?lat=${lat}&lon=${lon}&appid=${encodeURIComponent(apiKey)}&units=metric`;
+      const r = await fetch(url);
+      if (!r.ok) throw new Error(`OpenWeatherMap HTTP ${r.status}`);
+      const owm: any = await r.json();
+      const list = Array.isArray(owm?.list) ? owm.list.slice(0, 16) : [];
+      const hourly = list.map((item: any) => {
+        const d = new Date((item.dt || 0) * 1000);
+        const hr = d.getHours();
+        const clouds = Number(item.clouds?.all) || 0;
+        // Approximate clear-sky irradiance curve (W/m²) modulated by cloud cover
+        const sunElev = Math.max(0, Math.sin(((hr - 6) / 12) * Math.PI));
+        const irr = Math.round(900 * sunElev * (1 - 0.75 * Math.pow(clouds / 100, 3)));
+        return {
+          iso: d.toISOString(),
+          hourLabel: d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+          dayKey: d.toISOString().slice(0, 10),
+          tempC: Number(item.main?.temp) || 0,
+          cloudCoverPct: clouds,
+          irradianceWm2: irr,
+          condition: String(item.weather?.[0]?.description || "Cloudy"),
+        };
+      });
+      const first = hourly[0] || { tempC: 0, cloudCoverPct: 0, irradianceWm2: 0, condition: "Unknown" };
+      rawWeather = {
+        current: {
+          tempC: first.tempC,
+          cloudCoverPct: first.cloudCoverPct,
+          irradianceWm2: first.irradianceWm2,
+          condition: first.condition,
+        },
+        hourly,
+      };
+      weatherCache = { key: cacheKey, fetchedAt: Date.now(), payload: rawWeather };
+    } else {
+      const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,cloud_cover,weather_code,shortwave_radiation&hourly=temperature_2m,cloud_cover,shortwave_radiation,weather_code&forecast_days=2&timezone=auto`;
+      const r = await fetch(url);
+      if (!r.ok) throw new Error(`Open-Meteo HTTP ${r.status}`);
+      const om: any = await r.json();
+      const times: string[] = Array.isArray(om?.hourly?.time) ? om.hourly.time : [];
+      const temps: number[] = Array.isArray(om?.hourly?.temperature_2m) ? om.hourly.temperature_2m : [];
+      const clouds: number[] = Array.isArray(om?.hourly?.cloud_cover) ? om.hourly.cloud_cover : [];
+      const rads: number[] = Array.isArray(om?.hourly?.shortwave_radiation) ? om.hourly.shortwave_radiation : [];
+      const codes: number[] = Array.isArray(om?.hourly?.weather_code) ? om.hourly.weather_code : [];
+
+      const hourly = times.map((t, idx) => {
+        const d = new Date(t);
+        return {
+          iso: t,
+          hourLabel: Number.isNaN(d.getTime()) ? t.slice(11, 16) : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+          dayKey: t.slice(0, 10),
+          tempC: Number(temps[idx]) || 0,
+          cloudCoverPct: Number(clouds[idx]) || 0,
+          irradianceWm2: Math.max(0, Math.round(Number(rads[idx]) || 0)),
+          condition: wmoCondition(Number(codes[idx]) || 0),
+        };
+      });
+
+      rawWeather = {
+        current: {
+          tempC: Number(om?.current?.temperature_2m) || 0,
+          cloudCoverPct: Number(om?.current?.cloud_cover) || 0,
+          irradianceWm2: Math.max(0, Math.round(Number(om?.current?.shortwave_radiation) || 0)),
+          condition: wmoCondition(Number(om?.current?.weather_code) || 0),
+        },
+        hourly,
+      };
+      weatherCache = { key: cacheKey, fetchedAt: Date.now(), payload: rawWeather };
+    }
+
+    // Self-learning PV forecast: correlate actual logged solarWatts by hour with irradiance
+    const actualByHourKey = new Map<string, { sum: number; count: number }>();
+    const logs = storage.mode === "local" ? storage.listLogs() : [];
+    for (const l of logs) {
+      if (!l?.timestamp) continue;
+      const d = new Date(l.timestamp);
+      if (Number.isNaN(d.getTime())) continue;
+      // Local YYYY-MM-DDTHH bucket
+      const pad = (n: number) => String(n).padStart(2, "0");
+      const key = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}`;
+      const cur = actualByHourKey.get(key) || { sum: 0, count: 0 };
+      cur.sum += Math.max(0, Number(l.solarWatts) || 0);
+      cur.count += 1;
+      actualByHourKey.set(key, cur);
+    }
+
+    // Learn empirical array derate factor from matched daylight hours (irradiance >= 80 W/m²)
+    const ratios: number[] = [];
+    for (const h of rawWeather.hourly) {
+      const hrKey = h.iso.slice(0, 13);
+      const act = actualByHourKey.get(hrKey);
+      if (act && act.count > 0 && h.irradianceWm2 >= 80) {
+        const avgW = act.sum / act.count;
+        const theoreticalW = arrayWatts * (h.irradianceWm2 / 1000);
+        if (theoreticalW > 20 && avgW > 5) {
+          const ratio = avgW / theoreticalW;
+          if (ratio >= 0.15 && ratio <= 1.15) ratios.push(ratio);
+        }
+      }
+    }
+
+    const defaultDerate = 0.78;
+    let learnedDerate = defaultDerate;
+    if (ratios.length > 0) {
+      ratios.sort((a, b) => a - b);
+      const med = ratios[Math.floor(ratios.length / 2)];
+      // Smoothly blend empirical median with default as more daylight hours are observed
+      const weight = Math.min(0.85, ratios.length / 10);
+      learnedDerate = Math.max(0.25, Math.min(1.0, defaultDerate * (1 - weight) + med * weight));
+    }
+
+    const enrichedHourly = rawWeather.hourly.map((h) => {
+      const hrKey = h.iso.slice(0, 13);
+      const act = actualByHourKey.get(hrKey);
+      const actualPvWatts = act && act.count > 0 ? Math.round(act.sum / act.count) : null;
+      const forecastPvWatts = Math.round(arrayWatts * (h.irradianceWm2 / 1000) * learnedDerate);
+      return { ...h, actualPvWatts, forecastPvWatts };
+    });
+
+    const days = Array.from(new Set(enrichedHourly.map((h) => h.dayKey)));
+    const todayKey = days[0] || "";
+    const tomorrowKey = days[1] || "";
+    const sumKwh = (day: string) =>
+      Math.round(
+        (enrichedHourly.filter((h) => h.dayKey === day).reduce((s, h) => s + h.forecastPvWatts, 0) / 1000) * 100
+      ) / 100;
+
+    res.json({
+      enabled: true,
+      provider,
+      lat,
+      lon,
+      arrayWatts,
+      current: rawWeather.current,
+      learnedDeratePct: Math.round(learnedDerate * 100),
+      learnedHours: ratios.length,
+      todayForecastKwh: sumKwh(todayKey),
+      tomorrowForecastKwh: sumKwh(tomorrowKey),
+      hourly: enrichedHourly,
+    });
+  } catch (err: any) {
+    console.error("[weather] Fetch failed:", err?.message || err);
+    res.status(502).json({ enabled: true, error: err?.message || "Failed to fetch weather data" });
+  }
+});
+
 // Telemetry logs CRUD endpoints (works for local SQLite mode and USB serial ingestion)
 app.get("/api/logs", requireAuth, (req, res) => {
   try {
@@ -286,7 +541,7 @@ app.post("/api/poller/tick", requireAuth, async (req, res) => {
 // AI analysis endpoint using Gemini
 app.post("/api/analyze-performance", requireAuth, async (req, res) => {
   try {
-    const { logs, systemCapacityW } = req.body;
+    const { logs: bodyLogs, systemCapacityW, range = 'ALL' } = req.body || {};
 
     if (!ai) {
       return res.status(400).json({ 
@@ -294,37 +549,68 @@ app.post("/api/analyze-performance", requireAuth, async (req, res) => {
       });
     }
 
-    if (!logs || !Array.isArray(logs) || logs.length === 0) {
+    // In local SQLite mode, analyze 100% of the database directly on the server
+    // instead of forcing the browser to upload megabytes of JSON.
+    const allLogs =
+      storage.mode === 'local'
+        ? storage.listLogs().reverse()
+        : Array.isArray(bodyLogs)
+        ? bodyLogs
+        : [];
+
+    if (allLogs.length === 0) {
       return res.status(400).json({ error: "No log records provided for performance analysis." });
     }
 
-    // Format logs into a dense summary for Gemini to save tokens and optimize latency
-    const recentLogs = logs.slice(-50); // Analyze up to 50 logs
-    const summaryData = recentLogs.map(l => ({
-      time: new Date(l.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      date: new Date(l.timestamp).toLocaleDateString([], { month: 'short', day: '2-digit' }),
-      mode: l.systemMode || "grid-tied",
-      battSoC: l.batterySoC !== undefined ? `${l.batterySoC}%` : "N/A",
-      dc_V: l.solarVolts,
-      dc_A: l.solarAmps,
-      dc_W: l.solarWatts,
-      ac_V: l.inverterVolts,
-      ac_A: l.inverterAmps,
-      ac_W: l.inverterWatts,
-      eff: l.efficiency,
-      loss: l.lossWatts,
-      temp: l.panelTemp,
-      weather: l.weather,
-      notes: l.notes || ""
-    }));
+    const rangeMsMap: Record<string, number> = {
+      '1H': 60 * 60 * 1000,
+      '6H': 6 * 60 * 60 * 1000,
+      '24H': 24 * 60 * 60 * 1000,
+      '7D': 7 * 24 * 60 * 60 * 1000,
+    };
+    const windowMs = rangeMsMap[String(range).toUpperCase()];
+    let logs = allLogs;
+    if (windowMs) {
+      const latestTs = new Date(allLogs[allLogs.length - 1].timestamp).getTime();
+      if (Number.isFinite(latestTs)) {
+        const cutoff = latestTs - windowMs;
+        const filtered = allLogs.filter((l: any) => new Date(l.timestamp).getTime() >= cutoff);
+        if (filtered.length > 0) logs = filtered;
+      }
+    }
+
+    // Evenly sample up to 40 points across the selected window in compact CSV format
+    // so Gemini processes the full curve in a few seconds instead of timing out.
+    const maxSamples = 40;
+    const step = logs.length > maxSamples ? Math.ceil(logs.length / maxSamples) : 1;
+    const recentLogs =
+      step > 1
+        ? logs.filter((_, idx) => idx % step === 0 || idx === logs.length - 1)
+        : logs;
+    const summaryCsv = [
+      "date,time,mode,soc%,dcV,dcA,dcW,acV,acA,acW,eff%,lossW,tempC",
+      ...recentLogs.map((l: any) => {
+        const d = new Date(l.timestamp);
+        const dt = d.toLocaleDateString([], { month: 'short', day: '2-digit' });
+        const tm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        const soc = l.batterySoC !== undefined ? l.batterySoC : "";
+        return `${dt},${tm},${l.systemMode || "hybrid"},${soc},${l.solarVolts},${l.solarAmps},${l.solarWatts},${l.inverterVolts},${l.inverterAmps},${l.inverterWatts},${l.efficiency},${l.lossWatts},${l.panelTemp ?? ""}`;
+      }),
+    ].join("\n");
 
     // Calculate aggregated metrics for the AI prompt
-    const totalInputW = logs.reduce((sum, l) => sum + l.solarWatts, 0);
-    const totalOutputW = logs.reduce((sum, l) => sum + l.inverterWatts, 0);
-    const avgEff = logs.reduce((sum, l) => sum + l.efficiency, 0) / logs.length;
-    const peakDC = Math.max(...logs.map(l => l.solarWatts));
-    const peakAC = Math.max(...logs.map(l => l.inverterWatts));
-    const avgLoss = logs.reduce((sum, l) => sum + l.lossWatts, 0) / logs.length;
+    const totalInputW = logs.reduce((sum, l) => sum + (Number(l.solarWatts) || 0), 0);
+    const totalOutputW = logs.reduce((sum, l) => sum + (Number(l.inverterWatts) || 0), 0);
+    const avgEff = logs.reduce((sum, l) => sum + (Number(l.efficiency) || 0), 0) / logs.length;
+    let peakDC = 0;
+    let peakAC = 0;
+    for (const l of logs) {
+      const s = Number(l.solarWatts) || 0;
+      const i = Number(l.inverterWatts) || 0;
+      if (s > peakDC) peakDC = s;
+      if (i > peakAC) peakAC = i;
+    }
+    const avgLoss = logs.reduce((sum, l) => sum + (Number(l.lossWatts) || 0), 0) / logs.length;
 
     const weatherCounts = logs.reduce((acc: any, l) => {
       acc[l.weather || 'unknown'] = (acc[l.weather || 'unknown'] || 0) + 1;
@@ -342,9 +628,25 @@ app.post("/api/analyze-performance", requireAuth, async (req, res) => {
       ? (batteryLogs.reduce((sum, l) => sum + (l.batterySoC || 0), 0) / batteryLogs.length).toFixed(1) + "%"
       : "N/A";
 
+    // Load real hardware specs from data/settings.json so AI Diagnostics always uses
+    // the configured solar array rating and battery bank profile (not a hardcoded 4000W).
+    let savedSettings: Record<string, any> = {};
+    try {
+      if (fs.existsSync(settingsFile)) {
+        savedSettings = JSON.parse(fs.readFileSync(settingsFile, "utf8")) || {};
+      }
+    } catch {}
+    const effectiveCapacityW =
+      (typeof savedSettings.maxSolarArrayWatts === "number" && savedSettings.maxSolarArrayWatts > 0)
+        ? savedSettings.maxSolarArrayWatts
+        : (typeof systemCapacityW === "number" && systemCapacityW > 0 ? systemCapacityW : 4000);
+    const batteryProfile = savedSettings.batteryNominalVolts
+      ? `${savedSettings.batteryNominalVolts}V ${savedSettings.batteryType || "Battery"}${savedSettings.batteryCapacityAh > 0 ? ` (${savedSettings.batteryCapacityAh} Ah)` : ""}`
+      : "Unknown";
+
     const prompt = `
 You are an expert solar power engineer, inverter hardware diagnostic tool, and system consultant.
-Analyze the following solar installation logs. The system has an estimated DC solar capacity of ${systemCapacityW || 4000} Watts.
+Analyze the following solar installation logs. The system has a rated DC solar array capacity of ${effectiveCapacityW} Watts and a ${batteryProfile} battery bank.
 
 Aggregated Metrics:
 - Total Log Entries: ${logs.length}
@@ -358,8 +660,8 @@ Aggregated Metrics:
 - System modes recorded: ${JSON.stringify(modeCounts)}
 - Average Battery State of Charge (SoC): ${avgBatterySoC}
 
-Detailed Log Entries (recent samples):
-${JSON.stringify(summaryData, null, 2)}
+Detailed Log Entries (evenly sampled CSV across window ${range}):
+${summaryCsv}
 
 Provide a highly professional, expert-level, and visually structured solar health diagnostic report in clean Markdown format with the following sections:
 
@@ -383,14 +685,43 @@ Provide 3-4 highly specific and actionable recommendations to improve performanc
 Keep your language clear, encouraging, and authoritative. Do not use generic placeholders.
     `;
 
-    const response = await ai.models.generateContent({
-      model: "gemini-4-hydrogen",
-      contents: prompt,
-      config: {
-        systemInstruction: "You are Sunny Side Up, a smart AI diagnostic engineer for solar energy systems and grid-tie/hybrid inverters.",
-        temperature: 0.7,
+    const t0 = Date.now();
+    const primaryModel = (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim();
+    const candidateModels = Array.from(
+      new Set([primaryModel, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash"])
+    );
+
+    let response: any = null;
+    let usedModel = primaryModel;
+    let lastErr: any = null;
+
+    for (const modelName of candidateModels) {
+      try {
+        console.log(`[AI] Running ${modelName} on ${logs.length} records (range=${range}, sampled=${recentLogs.length})...`);
+        const callPromise = ai.models.generateContent({
+          model: modelName,
+          contents: prompt,
+          config: {
+            systemInstruction: "You are Sunny Side Up, a smart AI diagnostic engineer for solar energy systems and grid-tie/hybrid inverters.",
+            temperature: 0.5,
+          }
+        });
+        const timeoutPromise = new Promise((_, reject) =>
+          setTimeout(() => reject(new Error(`${modelName} timed out after 20s`)), 20000)
+        );
+        response = await Promise.race([callPromise, timeoutPromise]);
+        usedModel = modelName;
+        break;
+      } catch (err: any) {
+        lastErr = err;
+        console.warn(`[AI] ${modelName} failed (${err?.status || err?.code || err?.message}), trying next fallback...`);
       }
-    });
+    }
+
+    if (!response) {
+      throw lastErr || new Error("All Gemini models are currently unavailable.");
+    }
+    console.log(`[AI] Completed with ${usedModel} in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
 
     res.json({
       timestamp: new Date().toISOString(),

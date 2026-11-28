@@ -11,6 +11,8 @@ import { HardwareIntegration } from './components/HardwareIntegration';
 import { DesktopInstallModal } from './components/DesktopInstallModal';
 import { ConnectionMethodsModal } from './components/ConnectionMethodsModal';
 import { UsbInverterModal } from './components/UsbInverterModal';
+import { SettingsModal } from './components/SettingsModal';
+import { SystemEventsLog } from './components/SystemEventsLog';
 import { 
   Sun, 
   Zap, 
@@ -51,7 +53,54 @@ import { detectMode, StorageMode } from './lib/storage';
 
 export default function App() {
   const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [systemCapacityW, setSystemCapacityW] = useState<number>(4000);
+  const [systemCapacityW, setSystemCapacityW] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem('sunny_system_settings');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (typeof parsed.maxSolarArrayWatts === 'number' && parsed.maxSolarArrayWatts > 0) {
+          return parsed.maxSolarArrayWatts;
+        }
+      }
+    } catch {}
+    return 4000;
+  });
+  const [visuals, setVisuals] = useState<{
+    uiScale: 'normal' | 'large' | 'xlarge';
+    pageWidth: 'standard' | 'wide' | 'full';
+    highContrast: boolean;
+  }>(() => {
+    try {
+      const saved = localStorage.getItem('sunny_system_settings');
+      if (saved) {
+        const p = JSON.parse(saved);
+        return {
+          uiScale: p.uiScale === 'large' || p.uiScale === 'xlarge' ? p.uiScale : 'normal',
+          pageWidth: p.pageWidth === 'wide' || p.pageWidth === 'full' ? p.pageWidth : 'standard',
+          highContrast: Boolean(p.highContrast),
+        };
+      }
+    } catch {}
+    return { uiScale: 'normal', pageWidth: 'standard', highContrast: false };
+  });
+
+  useEffect(() => {
+    const px = visuals.uiScale === 'xlarge' ? '21px' : visuals.uiScale === 'large' ? '18.5px' : '16px';
+    document.documentElement.style.fontSize = px;
+    if (visuals.highContrast) {
+      document.documentElement.dataset.highContrast = 'true';
+    } else {
+      delete document.documentElement.dataset.highContrast;
+    }
+  }, [visuals]);
+
+  const containerWidthClass =
+    visuals.pageWidth === 'full'
+      ? 'max-w-full'
+      : visuals.pageWidth === 'wide'
+      ? 'max-w-[1600px]'
+      : 'max-w-7xl';
+
   const [showConfig, setShowConfig] = useState<boolean>(false);
   const [seeding, setSeeding] = useState<boolean>(false);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(false);
@@ -63,6 +112,15 @@ export default function App() {
   const [showInstallModal, setShowInstallModal] = useState<boolean>(false);
   const [showConnectionMethodsModal, setShowConnectionMethodsModal] = useState<boolean>(false);
   const [showUsbModal, setShowUsbModal] = useState<boolean>(false);
+  const [showSettingsModal, setShowSettingsModal] = useState<boolean>(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'connection' | 'system' | 'inverter' | 'battery'>('connection');
+  const [activePage, setActivePage] = useState<'dashboard' | 'events' | 'manual' | 'hardware'>('dashboard');
+  const [nowClock, setNowClock] = useState<Date>(() => new Date());
+
+  useEffect(() => {
+    const id = setInterval(() => setNowClock(new Date()), 1000);
+    return () => clearInterval(id);
+  }, []);
   const [storageMode, setStorageMode] = useState<StorageMode>(() => {
     const saved = localStorage.getItem('solar_logger_storage_mode');
     return (saved as StorageMode) || 'firebase';
@@ -368,9 +426,18 @@ export default function App() {
           if (logsRes.ok) {
             const data = await logsRes.json();
             if (Array.isArray(data.logs)) {
-              const sorted = sortLogsAscending(data.logs);
-              setLogs(sorted);
-              writeLocalLogs(sorted);
+              setLogs((prev) => {
+                const byId = new Map<string, LogEntry>();
+                for (const item of prev) {
+                  if (item?.id) byId.set(item.id, item);
+                }
+                for (const item of data.logs) {
+                  if (item?.id) byId.set(item.id, item);
+                }
+                const merged = sortLogsAscending(Array.from(byId.values()));
+                writeLocalLogs(merged.slice(-500));
+                return merged;
+              });
             }
           }
           if (linkRes.ok) {
@@ -480,12 +547,7 @@ export default function App() {
         notes: modeNotes
       };
       
-      if (storageMode === 'local') {
-        apiFetch('/api/logs', {
-          method: 'POST',
-          body: JSON.stringify({ logs: [newLiveLog] })
-        }).catch(() => {});
-      } else if (auth.currentUser) {
+      if (auth.currentUser) {
         const { id, ...logData } = newLiveLog;
         const cleanedLogData: Record<string, any> = {};
         Object.entries(logData).forEach(([key, val]) => {
@@ -1084,7 +1146,7 @@ export default function App() {
     <div className="min-h-screen bg-[#0A0B0D] text-slate-100 font-mono antialiased pb-16">
       {/* Top Professional Header */}
       <header className="sticky top-0 z-50 bg-[#111318] border-b border-slate-800/80 px-6 py-4">
-        <div className="max-w-7xl mx-auto flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div className={`${containerWidthClass} mx-auto flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4`}>
           
           <div className="flex items-center gap-3">
             <div className="p-2.5 bg-[#1A1C20] border border-slate-800 text-yellow-500">
@@ -1100,19 +1162,6 @@ export default function App() {
 
           {/* Quick controls in header */}
           <div className="flex flex-wrap items-center gap-2">
-            <div
-              className={`text-[10px] font-mono font-bold px-3.5 py-2 flex items-center gap-1.5 uppercase border ${
-                linkState === 'connected'
-                  ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/40'
-                  : linkState === 'degraded'
-                    ? 'bg-amber-500/10 text-amber-400 border-amber-500/40'
-                    : 'bg-red-500/10 text-red-400 border-red-500/40'
-              }`}
-              title={linkTitle}
-            >
-              <Usb size={12} className={linkState === 'connected' ? 'animate-pulse' : ''} />
-              {linkLabel}
-            </div>
             <button
               onClick={() => setAutoRefresh(!autoRefresh)}
               className={`text-[10px] font-mono font-bold px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer border ${
@@ -1125,30 +1174,57 @@ export default function App() {
               {autoRefresh ? "● LIVE STREAM" : "AUTO REFRESH"}
             </button>
 
-            <button
-              onClick={() => setShowConfig(!showConfig)}
-              className="text-[10px] font-mono font-bold text-slate-300 bg-[#1A1C20] hover:bg-slate-800 border border-slate-800 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer"
+            <div
+              className="font-mono text-white bg-[#1A1C20] border border-slate-700 px-4 py-2 flex flex-col justify-center leading-tight uppercase tracking-wider"
+              title="Current local date/time and last telemetry sync timestamp"
             >
-              <Settings size={12} />
-              Array Limit: {systemCapacityW}W
-            </button>
+              <span className="text-sm sm:text-base font-extrabold tracking-wide text-white">
+                {nowClock.toLocaleDateString()} · {nowClock.toLocaleTimeString()}
+              </span>
+              <span className="text-[10px] font-semibold text-slate-400 mt-0.5">
+                LAST SYNC:{' '}
+                {latestLog?.timestamp
+                  ? `${new Date(latestLog.timestamp).toLocaleDateString()} · ${new Date(latestLog.timestamp).toLocaleTimeString()}`
+                  : 'NEVER'}
+              </span>
+            </div>
+
+            {(() => {
+              const latest = latestLog;
+              const ageMs = latest?.timestamp ? Date.now() - new Date(latest.timestamp).getTime() : Infinity;
+              const isLive = ageMs < 45000;
+              const notes = String(latest?.notes || '');
+              const id = String(latest?.id || '');
+              const connType = id.startsWith('esp32-') || notes.includes('ESP32')
+                ? 'WIRELESS (ESP32-S3)'
+                : id.startsWith('usb-') || notes.includes('MODBUS')
+                ? 'USB DIRECT'
+                : latest
+                ? 'MANUAL / API'
+                : 'NO LINK';
+              return (
+                <button
+                  onClick={() => { setSettingsInitialTab('connection'); setShowSettingsModal(true); }}
+                  className={`text-[10px] font-mono font-bold px-3.5 py-2 flex items-center gap-1.5 border transition-all uppercase cursor-pointer ${
+                    isLive
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/50 hover:bg-emerald-500/25'
+                      : 'bg-amber-500/10 text-amber-300 border-amber-500/40 hover:bg-amber-500/20'
+                  }`}
+                  title="Click to configure connection method (ESP32-S3 Wi-Fi, Direct USB, Web Serial, RS485)"
+                >
+                  <span className={`w-2 h-2 rounded-full ${isLive ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
+                  {isLive ? `ONLINE · ${connType}` : `OFFLINE (${connType})`}
+                </button>
+              );
+            })()}
 
             <button
-              onClick={() => setShowConnectionMethodsModal(true)}
-              className="text-[10px] font-mono font-bold text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/40 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer"
-              title="View all 10 supported hardware, network, and cloud connection methods"
+              onClick={() => { setSettingsInitialTab('system'); setShowSettingsModal(true); }}
+              className="text-[10px] font-mono font-bold text-slate-200 bg-[#1A1C20] hover:bg-slate-800 border border-slate-700 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer"
+              title="Configure connection method, battery type, solar array size, date/time, and inverter Modbus settings"
             >
-              <Radio size={12} className="text-amber-400" />
-              CONNECTIONS
-            </button>
-
-            <button
-              onClick={() => setShowUsbModal(true)}
-              className="text-[10px] font-mono font-bold text-yellow-300 bg-yellow-500/15 hover:bg-yellow-500/25 border border-yellow-500/50 px-3.5 py-2 flex items-center gap-1.5 transition-all uppercase cursor-pointer shadow-sm shadow-yellow-500/15"
-              title="Direct Web Serial link for PowMr 24V 3000W Inverter via standard USB printer cable"
-            >
-              <Usb size={12} className="text-yellow-400 animate-pulse" />
-              USB DIRECT LINK
+              <Settings size={12} className="text-yellow-400" />
+              SETTINGS
             </button>
 
             <button
@@ -1379,7 +1455,7 @@ export default function App() {
       )}
 
       {/* Main Container */}
-      <main className="max-w-7xl mx-auto px-6 mt-8 space-y-8">
+      <main className={`${containerWidthClass} mx-auto px-6 mt-8 space-y-8`}>
         
         {/* Topology Mode Banner */}
         <div className="bg-[#111318] border border-slate-800 p-5 flex flex-col md:flex-row md:items-center justify-between gap-5">
@@ -1510,13 +1586,13 @@ export default function App() {
                     : 'NO PV INPUT DETECTED'))
               : "NO READINGS REGISTERED"}
           >
-            <div className="flex justify-between items-center text-[10px] text-slate-500">
-              <span className="uppercase">PEAK DC PRODUCTION:</span>
-              <span className="font-bold text-slate-200">{(stats.peakSolarWatts ?? 0).toLocaleString()} W</span>
+            <div className="flex justify-between items-baseline text-xs text-slate-400">
+              <span className="uppercase text-[10px] font-semibold">PEAK DC PRODUCTION:</span>
+              <span className="font-extrabold text-sm text-white">{(stats.peakSolarWatts ?? 0).toLocaleString()} W</span>
             </div>
-            <div className="flex justify-between items-center text-[10px] text-slate-500 mt-1.5">
-              <span className="uppercase">AVERAGE DC CURRENT:</span>
-              <span className="font-bold text-slate-200">{(stats.avgSolarWatts ?? 0).toLocaleString()} W</span>
+            <div className="flex justify-between items-baseline text-xs text-slate-400 mt-1.5">
+              <span className="uppercase text-[10px] font-semibold">AVERAGE DC CURRENT:</span>
+              <span className="font-extrabold text-sm text-white">{(stats.avgSolarWatts ?? 0).toLocaleString()} W</span>
             </div>
           </MetricCard>
 
@@ -1538,13 +1614,13 @@ export default function App() {
                     : 'INVERTER IDLE - NO AC OUTPUT'))
               : "NO READINGS REGISTERED"}
           >
-            <div className="flex justify-between items-center text-[10px] text-slate-500">
-              <span className="uppercase">PEAK AC LOAD:</span>
-              <span className="font-bold text-slate-200">{(stats.peakInverterWatts ?? 0).toLocaleString()} W</span>
+            <div className="flex justify-between items-baseline text-xs text-slate-400">
+              <span className="uppercase text-[10px] font-semibold">PEAK AC LOAD:</span>
+              <span className="font-extrabold text-sm text-white">{(stats.peakInverterWatts ?? 0).toLocaleString()} W</span>
             </div>
-            <div className="flex justify-between items-center text-[10px] text-slate-500 mt-1.5">
-              <span className="uppercase">AVERAGE AC LOAD:</span>
-              <span className="font-bold text-slate-200">{(stats.avgInverterWatts ?? 0).toLocaleString()} W</span>
+            <div className="flex justify-between items-baseline text-xs text-slate-400 mt-1.5">
+              <span className="uppercase text-[10px] font-semibold">AVERAGE AC LOAD:</span>
+              <span className="font-extrabold text-sm text-white">{(stats.avgInverterWatts ?? 0).toLocaleString()} W</span>
             </div>
           </MetricCard>
 
@@ -1578,15 +1654,15 @@ export default function App() {
                   style={{ width: `${latestLog?.batterySoC !== undefined ? latestLog.batterySoC : 72}%` }}
                 />
               </div>
-              <div className="flex justify-between items-center text-[10px] text-slate-500 mt-2">
-                <span className="uppercase">BANK VOLTS:</span>
-                <span className="font-bold text-slate-200">
+              <div className="flex justify-between items-baseline text-xs text-slate-400 mt-3">
+                <span className="uppercase text-[10px] font-semibold">BANK VOLTS:</span>
+                <span className="text-2xl font-mono font-extrabold text-yellow-400 tracking-tight">
                   {latestLog?.batteryVolts !== undefined ? `${latestLog.batteryVolts.toFixed(1)}V` : 'NO DATA'}
                 </span>
               </div>
-              <div className="flex justify-between items-center text-[10px] text-slate-500 mt-1">
-                <span className="uppercase">BANK CURRENT:</span>
-                <span className="font-bold text-slate-200">
+              <div className="flex justify-between items-baseline text-xs text-slate-400 mt-1.5">
+                <span className="uppercase text-[10px] font-semibold">BANK CURRENT:</span>
+                <span className="font-extrabold text-sm text-white">
                   {latestLog?.batteryAmps !== undefined
                     ? (Math.abs(latestLog.batteryAmps) < 0.2
                         ? 'IDLE'
@@ -1594,9 +1670,9 @@ export default function App() {
                     : '--'}
                 </span>
               </div>
-              <div className="flex justify-between items-center text-[10px] text-slate-500 mt-1">
-                <span className="uppercase">HEATSINK:</span>
-                <span className="font-bold text-slate-200">
+              <div className="flex justify-between items-baseline text-xs text-slate-400 mt-1.5">
+                <span className="uppercase text-[10px] font-semibold">HEATSINK:</span>
+                <span className="font-extrabold text-sm text-white">
                   {latestLog?.panelTemp !== undefined ? `${latestLog.panelTemp}°C` : '--'}
                 </span>
               </div>
@@ -1606,7 +1682,7 @@ export default function App() {
 
         {/* Full inverter telemetry breakdown */}
         <div className="mt-6">
-          <TelemetryBreakdown log={latestLog} />
+          <TelemetryBreakdown log={latestLog} logs={logs} />
         </div>
 
         {/* Environmental & Financial Impact Dashboard */}
@@ -1638,7 +1714,7 @@ export default function App() {
                 </div>
                 
                 <div className="border-l-2 border-emerald-500 pl-4 py-1">
-                  <p className="text-4xl sm:text-5xl font-mono font-light text-white tracking-tighter">
+                  <p className="text-4xl sm:text-5xl font-mono font-extrabold text-white tracking-tighter">
                     <span className="text-slate-500 text-2xl sm:text-3xl font-sans mr-0.5">$</span>
                     {(totalKWh * utilityRate).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </p>
@@ -1681,7 +1757,7 @@ export default function App() {
                 </div>
                 
                 <div className="border-l-2 border-yellow-500 pl-4 py-1">
-                  <p className="text-4xl sm:text-5xl font-mono font-light text-white tracking-tighter">
+                  <p className="text-4xl sm:text-5xl font-mono font-extrabold text-white tracking-tighter">
                     {(totalKWh * 0.39).toLocaleString(undefined, { maximumFractionDigits: 2 })}
                     <span className="text-lg sm:text-xl text-slate-500 ml-1.5 font-sans">KG CO₂</span>
                   </p>
@@ -1731,44 +1807,96 @@ export default function App() {
           </div>
         )}
 
-        {/* Dynamic Section Layout */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-          
-          {/* Left Column: Log Form */}
-          <div className="lg:col-span-4 min-w-0 h-fit">
-            <InverterForm systemMode={systemMode} onAddLog={handleAddLog} />
-            <div className="mt-6 p-4 bg-[#111318] border border-slate-800 flex items-start gap-2.5">
-              <Info size={14} className="text-slate-500 mt-0.5 shrink-0" />
-              <div>
-                <h4 className="text-[10px] font-bold text-slate-300 uppercase">Conversion Physics</h4>
-                <p className="text-[9px] text-slate-500 uppercase leading-normal mt-1">
-                  Inverters map high voltage Direct Current (DC) from solar arrays to standard domestic Alternating Current (AC) matching the utility grid. Conversion efficiency indicates minimal heat dissipation losses.
-                </p>
-              </div>
-            </div>
-          </div>
+        {/* Top-Level Page Navigation */}
+        <div className="flex flex-wrap items-center gap-2 border-b border-slate-800 pb-3">
+          <button
+            onClick={() => setActivePage('dashboard')}
+            className={`px-4 py-2 text-[10px] font-mono font-bold uppercase tracking-widest border transition-all cursor-pointer ${
+              activePage === 'dashboard'
+                ? 'bg-yellow-500 text-black border-yellow-400'
+                : 'bg-[#111318] text-slate-400 border-slate-800 hover:text-white hover:border-slate-600'
+            }`}
+          >
+            Live Dashboard &amp; Charts
+          </button>
+          <button
+            onClick={() => setActivePage('events')}
+            className={`px-4 py-2 text-[10px] font-mono font-bold uppercase tracking-widest border transition-all cursor-pointer ${
+              activePage === 'events'
+                ? 'bg-rose-500 text-black border-rose-400'
+                : 'bg-[#111318] text-slate-400 border-slate-800 hover:text-white hover:border-slate-600'
+            }`}
+          >
+            System Events &amp; Faults
+          </button>
+          <button
+            onClick={() => setActivePage('manual')}
+            className={`px-4 py-2 text-[10px] font-mono font-bold uppercase tracking-widest border transition-all cursor-pointer ${
+              activePage === 'manual'
+                ? 'bg-emerald-500 text-black border-emerald-400'
+                : 'bg-[#111318] text-slate-400 border-slate-800 hover:text-white hover:border-slate-600'
+            }`}
+          >
+            Manual Log &amp; History ({logs.length})
+          </button>
+          <button
+            onClick={() => setActivePage('hardware')}
+            className={`px-4 py-2 text-[10px] font-mono font-bold uppercase tracking-widest border transition-all cursor-pointer ${
+              activePage === 'hardware'
+                ? 'bg-amber-500 text-black border-amber-400'
+                : 'bg-[#111318] text-slate-400 border-slate-800 hover:text-white hover:border-slate-600'
+            }`}
+          >
+            ESP32 Firmware &amp; Wiring Guide
+          </button>
+        </div>
 
-          {/* Right Column: Charts and AI diagnostic */}
-          <div className="lg:col-span-8 min-w-0 space-y-8">
+        {activePage === 'dashboard' && (
+          <div className="space-y-8">
             <AnalyticsCharts logs={logs} />
             <AIAnalyst logs={logs} systemCapacityW={systemCapacityW} />
           </div>
+        )}
 
-        </div>
+        {activePage === 'events' && (
+          <div className="w-full">
+            <SystemEventsLog logs={logs} />
+          </div>
+        )}
 
-        {/* ESP32 Hardware Specs and Firmware Console Section */}
-        <div id="hardware-section" className="w-full scroll-mt-24">
-          <HardwareIntegration onOpenUsbModal={() => setShowUsbModal(true)} />
-        </div>
+        {activePage === 'manual' && (
+          <div className="space-y-8">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+              <div className="lg:col-span-5 min-w-0">
+                <InverterForm systemMode={systemMode} onAddLog={handleAddLog} />
+              </div>
+              <div className="lg:col-span-7 min-w-0">
+                <div className="p-5 bg-[#111318] border border-slate-800 flex items-start gap-3">
+                  <Info size={16} className="text-yellow-500 mt-0.5 shrink-0" />
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-200 uppercase tracking-wider">Manual Telemetry &amp; Conversion Physics</h4>
+                    <p className="text-[10px] text-slate-400 uppercase leading-relaxed mt-1.5">
+                      Use this page to manually record inverter readings, inspect every raw sample written by the USB bridge, or clear/export historical logs. Live automated polling continues in the background.
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div className="w-full">
+              <LogTable
+                logs={logs}
+                onDeleteLog={handleDeleteLog}
+                onClearLogs={handleClearLogs}
+              />
+            </div>
+          </div>
+        )}
 
-        {/* Logs Registry Table - Full Width */}
-        <div className="w-full">
-          <LogTable 
-            logs={logs} 
-            onDeleteLog={handleDeleteLog} 
-            onClearLogs={handleClearLogs} 
-          />
-        </div>
+        {activePage === 'hardware' && (
+          <div id="hardware-section" className="w-full scroll-mt-24">
+            <HardwareIntegration onOpenUsbModal={() => setShowUsbModal(true)} />
+          </div>
+        )}
 
       </main>
 
@@ -1779,6 +1907,17 @@ export default function App() {
       />
 
       {/* Supported Connection Methods Explorer Modal */}
+      <SettingsModal
+        isOpen={showSettingsModal}
+        onClose={() => setShowSettingsModal(false)}
+        initialTab={settingsInitialTab}
+        onOpenUsbModal={() => setShowUsbModal(true)}
+        onOpenConnectionMethodsModal={() => setShowConnectionMethodsModal(true)}
+        onUtilityRateChange={(rate) => setUtilityRate(rate)}
+        onSolarCapacityChange={(watts) => updateSystemCapacity(watts)}
+        onVisualsChange={(v) => setVisuals(v)}
+      />
+
       <ConnectionMethodsModal 
         isOpen={showConnectionMethodsModal} 
         onClose={() => setShowConnectionMethodsModal(false)} 

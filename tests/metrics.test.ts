@@ -5,6 +5,9 @@ import {
   aggregateStats,
   totalKWh,
   isBatteryAssisted,
+  apparentPowerVA,
+  powerFactor,
+  estimateBatteryCapacity,
 } from '../src/lib/metrics';
 
 describe('efficiency()', () => {
@@ -156,5 +159,43 @@ describe('totalKWh()', () => {
   });
   it('clamps a single negative log to 0 (single-sample path)', () => {
     expect(totalKWh([{ timestamp: '2026-07-18T10:00:00Z', inverterWatts: -500 }])).toBe(0);
+  });
+});
+
+describe('apparentPowerVA() & powerFactor()', () => {
+  it('computes apparent VA and power factor for normal loads', () => {
+    expect(apparentPowerVA(120, 5)).toBe(600);
+    expect(powerFactor(540, 120, 5)).toBe(0.9);
+  });
+  it('returns null below noise floor (default 30 VA)', () => {
+    expect(powerFactor(10, 120, 0.1)).toBeNull();
+  });
+  it('clamps PF to [0, 1]', () => {
+    expect(powerFactor(700, 120, 5)).toBe(1);
+  });
+});
+
+describe('estimateBatteryCapacity()', () => {
+  it('returns learning state on empty logs', () => {
+    const res = estimateBatteryCapacity([]);
+    expect(res.estimatedAh).toBeNull();
+    expect(res.confidence).toBe('learning');
+  });
+
+  it('estimates Ah, kWh, SoH, and runtime from Coulomb-counted discharge cycles', () => {
+    const base = new Date('2026-11-26T10:00:00Z').getTime();
+    const logs = Array.from({ length: 13 }, (_, i) => ({
+      timestamp: new Date(base + i * 5 * 60_000).toISOString(),
+      batteryVolts: 26.4,
+      batteryAmps: 20, // positive = discharging
+      batterySoC: Math.round(100 - (i / 12) * 20),
+    }));
+    const res = estimateBatteryCapacity(logs, { ratedAh: 100, nominalVolts: 24 });
+    expect(res.estimatedAh).toBeCloseTo(100, 0);
+    expect(res.estimatedKwh).toBeCloseTo(2.4, 1);
+    expect(res.sohPct).toBeCloseTo(100, 0);
+    expect(res.cyclesAnalyzed).toBe(1);
+    expect(res.runtimeHours).not.toBeNull();
+    expect(res.runtimeHours!).toBeGreaterThan(3);
   });
 });

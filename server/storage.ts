@@ -2,7 +2,7 @@ import { createRequire } from 'node:module';
 import path from 'path';
 import fs from 'fs';
 
-const require = createRequire(import.meta.url);
+const require = createRequire(path.resolve(process.cwd(), 'package.json'));
 
 // Server-side mirror of the LogEntry interface. Keep in sync with src/types.ts.
 export interface LogEntry {
