@@ -208,20 +208,6 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({ logs }) => {
     ];
   }, [filteredLogs, range]);
 
-  const kwhBars = React.useMemo(() => {
-    if (logs.length === 0) return [];
-    const latest = [...logs]
-      .filter((l) => l && l.timestamp)
-      .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())[0];
-    const extra: Record<string, any> = (latest as any)?.extra || {};
-    return [
-      { name: 'PV Input', kwh: Number(extra.pvKwh) || 0, color: '#eab308' },
-      { name: 'Inverter AC', kwh: Number(extra.acTotalKwh) || 0, color: '#10b981' },
-      { name: 'Mains Grid', kwh: Number(extra.acMainsKwh) || 0, color: '#f59e0b' },
-      { name: 'Battery Used', kwh: Number(extra.batteryUsedKwh) || 0, color: '#38bdf8' },
-    ];
-  }, [logs]);
-
   if (logs.length === 0) {
     return (
       <div className="bg-[#111318] border border-slate-800 p-6 h-full flex flex-col items-center justify-center py-20 font-mono">
