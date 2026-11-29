@@ -1,0 +1,11 @@
+node_modules
+dist
+data
+.git
+.env*
+!.env.example
+src-tauri/target
+firmware/**/.pio
+firmware/**/include/secrets.h
+devlogs
+DEV2.txt

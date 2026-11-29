@@ -95,6 +95,8 @@ struct KwhState {
   double pvKwh = 0.0;
   double acTotalKwh = 0.0;
   double acMainsKwh = 0.0;
+  double acBypassKwh = 0.0;
+  double acChargeKwh = 0.0;
   double batteryUsedKwh = 0.0;
   uint32_t lastMs = 0;
   uint32_t lastSaveMs = 0;
@@ -492,6 +494,8 @@ void loadKwh() {
     kwh.pvKwh = doc["pvKwh"] | 0.0;
     kwh.acTotalKwh = doc["acTotalKwh"] | 0.0;
     kwh.acMainsKwh = doc["acMainsKwh"] | 0.0;
+    kwh.acBypassKwh = doc["acBypassKwh"] | 0.0;
+    kwh.acChargeKwh = doc["acChargeKwh"] | 0.0;
     kwh.batteryUsedKwh = doc["batteryUsedKwh"] | 0.0;
   }
   f.close();
@@ -504,13 +508,15 @@ void saveKwh() {
   doc["pvKwh"] = kwh.pvKwh;
   doc["acTotalKwh"] = kwh.acTotalKwh;
   doc["acMainsKwh"] = kwh.acMainsKwh;
+  doc["acBypassKwh"] = kwh.acBypassKwh;
+  doc["acChargeKwh"] = kwh.acChargeKwh;
   doc["batteryUsedKwh"] = kwh.batteryUsedKwh;
   serializeJson(doc, f);
   f.close();
   kwh.lastSaveMs = millis();
 }
 
-void updateKwh(float solarW, float acW, float mainsW, float battV, float battA) {
+void updateKwh(float solarW, float acW, float mainsW, float bypassW, float acChgW, float battV, float battA) {
   uint32_t now = millis();
   if (kwh.lastMs == 0) {
     kwh.lastMs = now;
@@ -523,6 +529,8 @@ void updateKwh(float solarW, float acW, float mainsW, float battV, float battA) 
   if (solarW > 0) kwh.pvKwh += (solarW * hrs) / 1000.0;
   if (acW > 0) kwh.acTotalKwh += (acW * hrs) / 1000.0;
   if (mainsW > 0) kwh.acMainsKwh += (mainsW * hrs) / 1000.0;
+  if (bypassW > 0) kwh.acBypassKwh += (bypassW * hrs) / 1000.0;
+  if (acChgW > 0) kwh.acChargeKwh += (acChgW * hrs) / 1000.0;
   if (battV > 0 && battA > 0) kwh.batteryUsedKwh += (battV * battA * hrs) / 1000.0;
   if (now - kwh.lastSaveMs > 30000) saveKwh();
 }
@@ -1316,7 +1324,13 @@ void pollInverter() {
   float heatsinkC  = hasTmp ? b2[1] * 0.1f : 0;
 
   bool mainsBypass = (machineState == 4);
-  float mainsW     = mainsBypass ? acW : (mainsV * mainsA);
+  float bypassW    = mainsBypass ? acW : 0.0f;
+  // AC battery charger draw from wall (~90% rectifier efficiency)
+  float acChgW     = (acChgA > 0.2f && battV > 10.0f) ? round((acChgA * battV) / 0.90f) : 0.0f;
+  float mainsVA    = (mainsV > 50.0f && mainsA > 0.05f) ? (mainsV * mainsA) : 0.0f;
+  float mainsW     = bypassW + acChgW;
+  if (mainsVA > 0.0f && mainsW > mainsVA) mainsW = round(mainsVA);
+  if (mainsW <= 0.0f && mainsVA > 0.0f) mainsW = round(mainsVA * 0.92f);
 
   JsonDocument doc;
   doc["id"] = String("esp32-") + String((uint64_t)millis());
@@ -1346,7 +1360,9 @@ void pollInverter() {
   const char* effMethod = "idle";
 
   if (totalOutW > 5.0f) {
-    if (totalInW > totalOutW && (totalOutW / totalInW) <= 0.975f) {
+    // Only trust raw P_out/P_in when measured loss >= 18W (minimum 3000W HF tare)
+    // and ratio <= 94.5% (no 24V HF hybrid inverter exceeds ~94% real efficiency).
+    if (totalInW > totalOutW + 18.0f && (totalOutW / totalInW) <= 0.945f) {
       effPct = round((totalOutW / totalInW) * 1000.0f) / 10.0f;
       lossW  = round(totalInW - totalOutW);
       effMethod = "measured";
@@ -1386,7 +1402,7 @@ void pollInverter() {
 
   doc["batteryVolts"] = battV;
   doc["batteryAmps"] = battA;
-  updateKwh(pvW, acW, mainsW, battV, battA);
+  updateKwh(pvW, acW, mainsW, bypassW, acChgW, battV, battA);
   if (battSoc >= 5) doc["batterySoC"] = battSoc;
   doc["gridFreq"] = gridHz;
   doc["panelTemp"] = heatsinkC;
@@ -1405,10 +1421,12 @@ void pollInverter() {
   ex["mainsVolts"] = mainsV;
   ex["mainsAmps"] = mainsA;
   ex["mainsWatts"] = mainsW;
+  ex["acBypassWatts"] = bypassW;
+  ex["acChargeWatts"] = acChgW;
   ex["gridFreq"] = gridHz;
   ex["acChargeAmps"] = acChgA;
   ex["inverterVolts"] = acV;
-  ex["inverterStageAmps"] = acA;
+  ex["inverterStageAmps"] = mainsBypass ? 0.0 : acA;
   ex["inverterStageWatts"] = mainsBypass ? 0.0 : acW;
   ex["acOutputWatts"] = acW;
   ex["acFreq"] = acHz;
@@ -1439,6 +1457,8 @@ void pollInverter() {
   ex["pvKwh"] = kwh.pvKwh;
   ex["acTotalKwh"] = kwh.acTotalKwh;
   ex["acMainsKwh"] = kwh.acMainsKwh;
+  ex["acBypassKwh"] = kwh.acBypassKwh;
+  ex["acChargeKwh"] = kwh.acChargeKwh;
   ex["batteryUsedKwh"] = kwh.batteryUsedKwh;
   ex["efficiencyMethod"] = effMethod;
   ex["batteryAmpsEstimated"] = battAmpsEstimated;

@@ -119,7 +119,9 @@ export const TelemetryBreakdown: React.FC<Props> = ({ log, logs = [] }) => {
         />
         <Row label="GRID FREQ" value={num(extra.gridFreq ?? log.gridFreq, ' Hz', 2)} />
         <Row label="AC CHARGE CURRENT" value={num(extra.acChargeAmps, ' A', 2)} />
-        <Row label="MAINS KWH" value={num(extra.acMainsKwh, ' kWh', 3)} />
+        <Row label="BYPASS KWH" value={num(extra.acBypassKwh, ' kWh', 3)} />
+        <Row label="AC CHARGE KWH" value={num(extra.acChargeKwh, ' kWh', 3)} />
+        <Row label="TOTAL MAINS KWH" value={num(extra.acMainsKwh, ' kWh', 3)} />
       </Panel>
 
       <Panel title="Inverter" tag="CONVERSION" accent="bg-emerald-500/10 text-emerald-400 border-emerald-500/20">

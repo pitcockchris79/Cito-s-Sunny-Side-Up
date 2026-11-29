@@ -72,9 +72,13 @@ export const EfficiencyGauge: React.FC<SemiGaugeProps> = ({ value, title, lossW 
   let badgeText = "EXCELLENT";
   let badgeBg = "bg-emerald-500/10 text-emerald-400 border-emerald-500/20";
 
-  if (value < 80) {
+  if (value <= 0) {
+    strokeColor = "stroke-slate-600";
+    badgeText = "STANDBY / BYPASS";
+    badgeBg = "bg-slate-800/60 text-slate-400 border-slate-700";
+  } else if (value < 80) {
     strokeColor = "stroke-rose-500";
-    badgeText = "CRITICAL LOSS";
+    badgeText = "LOW LOAD / LOSS";
     badgeBg = "bg-rose-500/10 text-rose-400 border-rose-500/20";
   } else if (value < 90) {
     strokeColor = "stroke-yellow-500";
