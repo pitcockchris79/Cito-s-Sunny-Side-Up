@@ -4,7 +4,7 @@ import {
   type InverterModelProfile,
   type ProtocolId,
 } from '../../src/lib/inverters.js';
-import { parseRawFrame, type NormalizedTelemetry } from './index.js';
+import { autoDetectProtocol, parseRawFrame, type NormalizedTelemetry } from './index.js';
 
 export interface ExpectedProtocolSpec {
   protocolId: ProtocolId;
@@ -255,13 +255,17 @@ export function compareRawAgainstExpected(
 
   const parsed = parseRawFrame(protocolId, rawFrame, model);
   if (!parsed) {
+    const detected = autoDetectProtocol(rawFrame);
+    const mismatchMsg = detected && detected !== effectiveProto
+      ? `This raw frame is '${detected}', but '${effectiveProto}' is selected. Switch Protocol Family to '${detected}' or click Load Sample.`
+      : `Frame did not match ${expectedSpec.protocolName} format. Expected: ${expectedSpec.frameFormat}`;
     return {
       ok: false,
       protocolId: effectiveProto,
       modelId: model.id,
       modelName: model.displayName,
       parseSuccess: false,
-      parseError: `Frame did not match ${expectedSpec.protocolName} format. Expected: ${expectedSpec.frameFormat}`,
+      parseError: mismatchMsg,
       summary: { passed: 0, warnings: 0, mismatches: 1, missing: expectedSpec.expectedFields.length },
       expectedSpec,
       parsedReading: null,
@@ -272,7 +276,9 @@ export function compareRawAgainstExpected(
         expectedSample: f.sampleValue,
         actualValue: 'PARSE FAILED',
         status: 'MISMATCH',
-        hint: `Could not parse raw frame as ${effectiveProto}.`,
+        hint: detected && detected !== effectiveProto
+          ? `Detected '${detected}' frame instead of '${effectiveProto}'.`
+          : `Could not parse raw frame as ${effectiveProto}.`,
       })),
     };
   }

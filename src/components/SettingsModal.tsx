@@ -203,7 +203,19 @@ export const SettingsModal: React.FC<Props> = ({
       if (!r.ok) throw new Error(d?.error || `HTTP ${r.status}`);
       if (d?.esp32?.rawFrame) {
         setRawInput(d.esp32.rawFrame);
-        setStatus({ type: 'ok', msg: `Fetched live raw frame from ${esp32Host} (${d.esp32.protocol || 'unknown'}).` });
+        setCompareResult(null);
+        const espProto = d.esp32.protocol as ProtocolId | undefined;
+        if (espProto && espProto !== settings.inverterProtocol) {
+          const models = getModelsForProtocol(espProto);
+          const first = models[0];
+          setSettings((prev) => ({
+            ...prev,
+            inverterProtocol: espProto,
+            inverterModelId: first ? first.id : prev.inverterModelId,
+            inverterModel: first ? first.displayName : prev.inverterModel,
+          }));
+        }
+        setStatus({ type: 'ok', msg: `Fetched live raw frame from ${esp32Host} (${espProto || 'unknown'}).` });
       } else {
         setStatus({ type: 'err', msg: 'ESP32 responded, but rawFrame is empty (wait for first inverter poll or flash latest firmware).' });
       }
@@ -507,6 +519,7 @@ export const SettingsModal: React.FC<Props> = ({
                         const nextProto = e.target.value as ProtocolId;
                         const models = getModelsForProtocol(nextProto);
                         const first = models[0];
+                        setCompareResult(null);
                         setSettings((prev) => ({
                           ...prev,
                           inverterProtocol: nextProto,

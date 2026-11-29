@@ -16,6 +16,42 @@ export * from './deyeSolark.js';
 export * from './growattModbus.js';
 export * from './debugCompare.js';
 
+const genericHttpDriver: InverterDriver = {
+  protocolId: 'generic_http',
+  name: 'Generic / Custom JSON Push',
+  parseFrame(frame: string | Uint8Array): NormalizedTelemetry | null {
+    try {
+      const text = typeof frame === 'string' ? frame : Buffer.from(frame).toString('utf8');
+      const d = JSON.parse(text);
+      if (!d || typeof d !== 'object' || Array.isArray(d)) return null;
+      if (d.b0 || d.input0 || d.deyeRegs || d.growatt0) return null;
+      if (d.batteryVolts === undefined && d.solarWatts === undefined && d.inverterWatts === undefined) return null;
+      const n = (v: any, fallback = 0) => (typeof v === 'number' && Number.isFinite(v) ? v : fallback);
+      return {
+        timestamp: typeof d.timestamp === 'string' ? d.timestamp : new Date().toISOString(),
+        solarVolts: n(d.solarVolts),
+        solarAmps: n(d.solarAmps),
+        solarWatts: n(d.solarWatts),
+        inverterVolts: n(d.inverterVolts),
+        inverterAmps: n(d.inverterAmps),
+        inverterWatts: n(d.inverterWatts),
+        efficiency: n(d.efficiency),
+        lossWatts: n(d.lossWatts),
+        panelTemp: typeof d.panelTemp === 'number' ? d.panelTemp : undefined,
+        gridFreq: typeof d.gridFreq === 'number' ? d.gridFreq : undefined,
+        batterySoC: typeof d.batterySoC === 'number' ? d.batterySoC : undefined,
+        batteryVolts: typeof d.batteryVolts === 'number' ? d.batteryVolts : undefined,
+        batteryAmps: typeof d.batteryAmps === 'number' ? d.batteryAmps : undefined,
+        systemMode: d.systemMode || 'hybrid',
+        weather: d.weather || 'unknown',
+        extra: { protocol: 'generic_http', ...(d.extra || {}) },
+      };
+    } catch {
+      return null;
+    }
+  },
+};
+
 const DRIVERS: Partial<Record<ProtocolId, InverterDriver>> = {
   powmr_srne: powmrSrneDriver,
   voltronic_qpigs: voltronicQpigsDriver,
@@ -23,6 +59,7 @@ const DRIVERS: Partial<Record<ProtocolId, InverterDriver>> = {
   luxpower_eg4: luxpowerEg4Driver,
   deye_solark: deyeSolarkDriver,
   growatt_modbus: growattModbusDriver,
+  generic_http: genericHttpDriver,
 };
 
 export function getDriver(protocolId: ProtocolId): InverterDriver | undefined {
