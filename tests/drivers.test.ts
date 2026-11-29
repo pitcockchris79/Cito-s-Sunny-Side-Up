@@ -9,7 +9,11 @@ import {
 import {
   autoDetectProtocol,
   buildModbusReadHolding,
+  buildModbusReadInput,
   buildVoltronicCommand,
+  decodeDeyeSolark,
+  decodeGrowattBlocks,
+  decodeLuxPowerBlocks,
   decodePowMrBlocks,
   decodeQpiwsWarnings,
   modbusCrc16,
@@ -121,5 +125,100 @@ describe('PowMr / SRNE Modbus RTU Driver', () => {
     // Deficit = (420 + loss) - 108 > 0 -> derived positive discharge amps
     expect(reading!.batteryAmps).toBeGreaterThan(10);
     expect(reading!.panelTemp).toBe(36.5);
+  });
+});
+
+describe('EG4 / LuxPower Modbus Driver', () => {
+  it('builds FC 0x04 input-register read frame with CRC-16', () => {
+    const f = buildModbusReadInput(1, 0, 32);
+    expect(f[1]).toBe(0x04);
+    const crc = modbusCrc16(f.subarray(0, 6));
+    expect(f[6]).toBe(crc & 0xff);
+    expect(f[7]).toBe((crc >> 8) & 0xff);
+  });
+
+  it('auto-detects and decodes EG4 6000XP input registers', () => {
+    const input0 = new Array(32).fill(0);
+    input0[0] = 0x14; // PV + Off-Grid
+    input0[1] = 2850; // PV1 285.0V
+    input0[2] = 2900; // PV2 290.0V
+    input0[4] = 532;  // Batt 53.2V
+    input0[5] = (98 << 8) | 86; // SoH 98%, SoC 86%
+    input0[7] = 1400; // PV1 1400W
+    input0[8] = 1200; // PV2 1200W
+    input0[10] = 650; // Batt charge 650W
+    input0[12] = 2400; // Grid 240.0V
+    input0[15] = 6000; // 60.00Hz
+    input0[20] = 2402; // EPS 240.2V
+    input0[23] = 6000; // EPS 60.00Hz
+    input0[24] = 1800; // EPS 1800W
+    input0[25] = 1920; // EPS 1920VA
+    const payload = JSON.stringify({ input0, input64: [32, 39] });
+    expect(autoDetectProtocol(payload)).toBe('luxpower_eg4');
+    const res = parseRawFrame('auto', payload, getModelById('eg4-6000xp'));
+    expect(res).not.toBeNull();
+    expect(res!.reading.solarWatts).toBe(2600);
+    expect(res!.reading.inverterWatts).toBe(1800);
+    expect(res!.reading.batterySoC).toBe(86);
+    expect(res!.reading.batteryAmps).toBeLessThan(0); // charging
+    expect(res!.reading.panelTemp).toBe(39);
+  });
+});
+
+describe('Deye / Sol-Ark Modbus Driver', () => {
+  it('auto-detects and decodes Sol-Ark 12K holding registers', () => {
+    const payload = JSON.stringify({
+      deyeRegs: {
+        '91': 1385,  // 38.5C heatsink
+        '109': 3400, // PV1 340V
+        '111': 3300, // PV2 330V
+        '150': 2410, // Grid 241V
+        '169': 0,    // Grid 0W
+        '178': 2100, // Load 2100W
+        '182': 78,   // SoC 78%
+        '183': 5280, // Batt 52.80V
+        '186': 1600, // PV1 1600W
+        '187': 1500, // PV2 1500W
+        '190': 65536 - 900, // -900W charging
+        '191': 65536 - 1705, // -17.05A charging
+        '192': 6000, // 60.00Hz
+      },
+    });
+    expect(autoDetectProtocol(payload)).toBe('deye_solark');
+    const res = parseRawFrame('auto', payload, getModelById('solark-12k'));
+    expect(res).not.toBeNull();
+    expect(res!.reading.solarWatts).toBe(3100);
+    expect(res!.reading.inverterWatts).toBe(2100);
+    expect(res!.reading.batteryVolts).toBe(52.8);
+    expect(res!.reading.batteryAmps).toBe(-17.05);
+    expect(res!.reading.panelTemp).toBe(38.5);
+  });
+});
+
+describe('Growatt SPF Modbus Driver', () => {
+  it('auto-detects and decodes Growatt SPF 3000TL input registers', () => {
+    const growatt0 = new Array(38).fill(0);
+    growatt0[0] = 12;   // PV Charge & Discharge
+    growatt0[1] = 1450; // PV1 145.0V
+    growatt0[4] = 8500; // PV1 850.0W
+    growatt0[10] = 11000; // AC Out 1100.0W
+    growatt0[12] = 11500; // AC Out 1150.0VA
+    growatt0[17] = 5180; // Batt 51.80V
+    growatt0[18] = 64;   // SoC 64%
+    growatt0[22] = 1205; // AC Out 120.5V
+    growatt0[23] = 6000; // 60.00Hz
+    growatt0[25] = 372;  // 37.2C
+    growatt0[27] = 365;  // 36.5% load
+    growatt0[34] = 95;   // 9.5A out
+    const payload = JSON.stringify({ growatt0 });
+    expect(autoDetectProtocol(payload)).toBe('growatt_modbus');
+    const res = parseRawFrame('auto', payload, getModelById('growatt-spf-3000tl-lvm'));
+    expect(res).not.toBeNull();
+    expect(res!.reading.solarWatts).toBe(850);
+    expect(res!.reading.inverterWatts).toBe(1100);
+    expect(res!.reading.batteryVolts).toBe(51.8);
+    expect(res!.reading.batterySoC).toBe(64);
+    expect(res!.reading.batteryAmps).toBeGreaterThan(0); // discharging deficit
+    expect(res!.reading.panelTemp).toBe(37.2);
   });
 });

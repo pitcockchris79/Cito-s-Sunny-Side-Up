@@ -82,7 +82,8 @@ static void loadRuntimeConfig() {
   cfgApiToken   = prefs.getString("api_token", API_TOKEN);
   cfgOtaPass    = prefs.getString("ota_pass", OTA_PASS);
   cfgProtocol   = prefs.getString("inv_proto", "powmr_srne");
-  uint32_t defaultBaud = (cfgProtocol == "voltronic_qpigs") ? 2400 : 9600;
+  uint32_t defaultBaud = (cfgProtocol == "voltronic_qpigs") ? 2400
+                       : (cfgProtocol == "luxpower_eg4") ? 19200 : 9600;
   cfgBaud       = prefs.getUInt("inv_baud", defaultBaud);
   prefs.end();
   while (cfgServerBase.endsWith("/")) cfgServerBase.remove(cfgServerBase.length() - 1);
@@ -361,10 +362,10 @@ uint16_t modbusCrc16(const uint8_t* data, size_t len) {
   return crc;
 }
 
-bool modbusReadHolding(uint16_t addr, uint16_t qty, uint16_t* outRegs) {
+bool modbusReadRegs(uint8_t fc, uint16_t addr, uint16_t qty, uint16_t* outRegs) {
   uint8_t req[8];
   req[0] = MODBUS_SLAVE;
-  req[1] = 0x03;
+  req[1] = fc;
   req[2] = (addr >> 8) & 0xFF;
   req[3] = addr & 0xFF;
   req[4] = (qty >> 8) & 0xFF;
@@ -385,10 +386,11 @@ bool modbusReadHolding(uint16_t addr, uint16_t qty, uint16_t* outRegs) {
 
   size_t expectLen = 3 + qty * 2 + 2;
   uint8_t buf[128];
+  if (expectLen > sizeof(buf)) return false;
   size_t got = 0;
-  uint32_t deadline = millis() + 500;
+  uint32_t deadline = millis() + 600;
 
-  while (millis() < deadline && got < expectLen && got < sizeof(buf)) {
+  while (millis() < deadline && got < expectLen) {
     int c = useUsb ? usbRxRead() : (InvSerial.available() ? InvSerial.read() : -1);
     if (c >= 0) {
       buf[got++] = (uint8_t)c;
@@ -397,7 +399,7 @@ bool modbusReadHolding(uint16_t addr, uint16_t qty, uint16_t* outRegs) {
     }
   }
 
-  if (got < expectLen || buf[0] != MODBUS_SLAVE || buf[1] != 0x03 || buf[2] != qty * 2) {
+  if (got < expectLen || buf[0] != MODBUS_SLAVE || buf[1] != fc || buf[2] != qty * 2) {
     return false;
   }
   uint16_t calc = modbusCrc16(buf, expectLen - 2);
@@ -408,6 +410,14 @@ bool modbusReadHolding(uint16_t addr, uint16_t qty, uint16_t* outRegs) {
     outRegs[i] = ((uint16_t)buf[3 + i * 2] << 8) | buf[4 + i * 2];
   }
   return true;
+}
+
+bool modbusReadHolding(uint16_t addr, uint16_t qty, uint16_t* outRegs) {
+  return modbusReadRegs(0x03, addr, qty, outRegs);
+}
+
+bool modbusReadInput(uint16_t addr, uint16_t qty, uint16_t* outRegs) {
+  return modbusReadRegs(0x04, addr, qty, outRegs);
 }
 
 bool modbusWriteSingle(uint16_t addr, uint16_t value) {
@@ -1043,6 +1053,9 @@ static const char SETUP_UI_HTML[] PROGMEM = R"rawliteral(
       <select id="proto" style="background:#0a0b0d;border:1px solid #334155;padding:9px 10px;color:#fff;font-family:inherit;font-size:12px">
         <option value="powmr_srne">PowMr / SRNE / Sungoldpower (Modbus RTU · 9600)</option>
         <option value="voltronic_qpigs">Voltronic / Axpert / MPP / EG4 3000EHV (PI30 QPIGS · 2400)</option>
+        <option value="luxpower_eg4">EG4 / LuxPower 6000XP / 18kPV (Modbus FC04 · 19200)</option>
+        <option value="deye_solark">Deye / Sol-Ark / SunSynk (Modbus FC03 · 9600)</option>
+        <option value="growatt_modbus">Growatt SPF / MIN / SPH (Modbus FC04 · 9600)</option>
       </select>
     </label>
     <label>Server API Token (Optional)<input id="tok" type="password" placeholder="Leave blank if API_TOKEN disabled"></label>
@@ -1070,7 +1083,7 @@ async function saveCfg(e) {
       wifiPass: document.getElementById('pass').value,
       serverBase: document.getElementById('srv').value.trim(),
       protocol: proto,
-      baud: proto === 'voltronic_qpigs' ? 2400 : 9600,
+      baud: proto === 'voltronic_qpigs' ? 2400 : (proto === 'luxpower_eg4' ? 19200 : 9600),
       apiToken: document.getElementById('tok').value,
       otaPass: document.getElementById('ota').value,
     })
@@ -1114,7 +1127,8 @@ void handleApiConfigPost() {
   String pass  = doc["wifiPass"] | "";
   String srv   = doc["serverBase"] | "";
   String proto = doc["protocol"] | cfgProtocol;
-  uint32_t baud = doc["baud"] | (proto == "voltronic_qpigs" ? 2400U : 9600U);
+  uint32_t defaultB = (proto == "voltronic_qpigs") ? 2400U : (proto == "luxpower_eg4" ? 19200U : 9600U);
+  uint32_t baud = doc["baud"] | defaultB;
   String tok   = doc["apiToken"] | "";
   String ota   = doc["otaPass"] | "";
   if (ssid.isEmpty() || srv.isEmpty()) {
@@ -1122,7 +1136,10 @@ void handleApiConfigPost() {
     return;
   }
   while (srv.endsWith("/")) srv.remove(srv.length() - 1);
-  if (proto != "powmr_srne" && proto != "voltronic_qpigs") proto = "powmr_srne";
+  if (proto != "powmr_srne" && proto != "voltronic_qpigs" && proto != "luxpower_eg4" &&
+      proto != "deye_solark" && proto != "growatt_modbus") {
+    proto = "powmr_srne";
+  }
 
   prefs.begin("ssu", false);
   prefs.putString("wifi_ssid", ssid);
@@ -1649,9 +1666,198 @@ void pollPowMrSrne() {
   }
 }
 
+static void publishGenericTelemetry(
+  const char* protoTag, const char* idPrefix, const char* note,
+  float pvV, float pvA, float pvW,
+  float acV, float acA, float acW, float acVA, float acHz,
+  float mainsV, float mainsW, float bypassW, float acChgW,
+  float battV, float battA, float battSoc, float tempC,
+  bool mainsBypass, const char* modeStr, float ratedW, float tareW
+) {
+  float effPct = 0.0f, lossW = 0.0f;
+  if (!mainsBypass && acW >= 18.0f) {
+    lossW = round(tareW + 0.045f * acW + 0.035f * (acW * acW / max(500.0f, ratedW)));
+    effPct = round((acW / (acW + lossW)) * 1000.0f) / 10.0f;
+  }
+  updateKwh(pvW, acW, mainsW, bypassW, acChgW, battV, battA);
+
+  JsonDocument doc;
+  doc["id"] = String(idPrefix) + String((uint64_t)millis());
+  doc["timestamp"] = isoNow();
+  doc["solarVolts"] = pvV;
+  doc["solarAmps"] = pvA;
+  doc["solarWatts"] = pvW;
+  doc["inverterVolts"] = acV;
+  doc["inverterAmps"] = acA;
+  doc["inverterWatts"] = acW;
+  doc["efficiency"] = effPct;
+  doc["lossWatts"] = lossW;
+  doc["batteryVolts"] = battV;
+  doc["batteryAmps"] = battA;
+  if (battSoc >= 0 && battSoc <= 100) doc["batterySoC"] = battSoc;
+  doc["gridFreq"] = acHz;
+  doc["panelTemp"] = tempC;
+  doc["systemMode"] = mainsV > 80.0f ? "hybrid" : "off-grid";
+  doc["notes"] = note;
+
+  JsonObject ex = doc["extra"].to<JsonObject>();
+  ex["protocol"] = protoTag;
+  ex["mode"] = modeStr;
+  ex["mainsBypass"] = mainsBypass;
+  ex["mainsVolts"] = mainsV;
+  ex["mainsWatts"] = mainsW;
+  ex["acBypassWatts"] = bypassW;
+  ex["acChargeWatts"] = acChgW;
+  ex["apparentVA"] = acVA;
+  ex["pvKwh"] = kwh.pvKwh;
+  ex["acTotalKwh"] = kwh.acTotalKwh;
+  ex["acMainsKwh"] = kwh.acMainsKwh;
+  ex["acBypassKwh"] = kwh.acBypassKwh;
+  ex["acChargeKwh"] = kwh.acChargeKwh;
+  ex["batteryUsedKwh"] = kwh.batteryUsedKwh;
+
+  latestJson = "";
+  serializeJson(doc, latestJson);
+  if (postBatch(latestJson)) {
+    lastServerOkMs = millis();
+    flushSpool();
+  } else {
+    spoolAppend(latestJson);
+  }
+}
+
+void pollLuxPowerEg4() {
+  uint16_t r[32] = {0};
+  uint16_t t[4] = {0};
+  if (!modbusReadInput(0, 32, r)) { inverterOnline = false; return; }
+  inverterOnline = true;
+  lastInverterOkMs = millis();
+  delay(60);
+  bool hasT = modbusReadInput(64, 4, t);
+
+  float pv1V = r[1] * 0.1f, pv2V = r[2] * 0.1f, pv3V = r[3] * 0.1f;
+  float pvW  = (float)(r[7] + r[8] + r[9]);
+  float pvV  = (pv1V > 10.0f) ? pv1V : ((pv2V > 10.0f) ? pv2V : pv3V);
+  float pvA  = (pvV > 5.0f) ? round((pvW / pvV) * 100.0f) / 100.0f : 0.0f;
+  float battV = r[4] * 0.1f;
+  float battSoc = (float)(r[5] & 0xFF);
+  float battChgW = r[10], battDischW = r[11];
+  float battA = (battV > 10.0f) ? round(((battDischW - battChgW) / battV) * 100.0f) / 100.0f : 0.0f;
+  float mainsV = r[12] * 0.1f;
+  float mainsHz = r[15] * 0.01f;
+  float invW = r[16], acChgW = r[17];
+  float epsV = r[20] * 0.1f, epsHz = r[23] * 0.01f, epsW = r[24], epsVA = r[25];
+  float gridImportW = r[27];
+
+  float acW = (epsW > 0.0f) ? epsW : invW;
+  float acV = (epsV > 50.0f) ? epsV : mainsV;
+  float acHz = (epsHz > 40.0f) ? epsHz : mainsHz;
+  float acVA = (epsVA > 0.0f) ? epsVA : acW;
+  float acA = (acV > 10.0f) ? round((acVA / acV) * 100.0f) / 100.0f : 0.0f;
+  float tempC = hasT ? (float)t[1] : 0.0f;
+  bool mainsBypass = (gridImportW > 10.0f && battDischW < 1.0f && pvW < 20.0f);
+  float bypassW = mainsBypass ? acW : 0.0f;
+
+  publishGenericTelemetry(
+    "luxpower_eg4", "esp32-lux-", "ESP32-S3 EG4/LuxPower Modbus",
+    pvV, pvA, pvW, acV, acA, acW, acVA, acHz,
+    mainsV, gridImportW, bypassW, acChgW,
+    battV, battA, battSoc, tempC,
+    mainsBypass, mainsBypass ? "MAINS BYPASS" : "HYBRID / EPS", 6000.0f, 50.0f
+  );
+}
+
+void pollDeyeSolark() {
+  uint16_t bPv[4] = {0};   // 109..112
+  uint16_t bMain[44] = {0}; // 150..193
+  uint16_t bTmp[2] = {0};  // 90..91
+  if (!modbusReadHolding(150, 44, bMain)) { inverterOnline = false; return; }
+  inverterOnline = true;
+  lastInverterOkMs = millis();
+  delay(60);
+  bool hasPv = modbusReadHolding(109, 4, bPv);
+  delay(60);
+  bool hasTmp = modbusReadHolding(90, 2, bTmp);
+
+  float pv1V = hasPv ? bPv[0] * 0.1f : 0.0f;
+  float pv2V = hasPv ? bPv[2] * 0.1f : 0.0f;
+  float pvW  = (float)(bMain[186 - 150] + bMain[187 - 150]);
+  float pvV  = (pv1V > 10.0f) ? pv1V : pv2V;
+  float pvA  = (pvV > 5.0f) ? round((pvW / pvV) * 100.0f) / 100.0f : 0.0f;
+
+  float mainsV = bMain[0] * 0.1f;
+  int16_t gridW = (int16_t)bMain[169 - 150];
+  int16_t invW  = (int16_t)bMain[175 - 150];
+  float loadW   = (float)bMain[178 - 150];
+  float acW     = (loadW > 0.0f) ? loadW : max(0.0f, (float)invW);
+  float acV     = (mainsV > 50.0f) ? mainsV : 240.0f;
+  float acA     = (acV > 10.0f) ? round((acW / acV) * 100.0f) / 100.0f : 0.0f;
+  float acHz    = bMain[192 - 150] * 0.01f;
+  float battSoc = (float)bMain[182 - 150];
+  float battV   = bMain[183 - 150] * 0.01f;
+  int16_t battW = (int16_t)bMain[190 - 150];
+  float battA   = ((int16_t)bMain[191 - 150]) * 0.01f;
+  float tempC   = hasTmp ? ((int16_t)bTmp[1] - 1000) * 0.1f : 0.0f;
+  bool mainsBypass = (gridW > 20 && battW <= 0 && pvW < 20.0f);
+  float mainsW = max(0.0f, (float)gridW);
+  float bypassW = mainsBypass ? acW : 0.0f;
+  float acChgW = (gridW > 20 && battW < -10) ? (float)(-battW) : 0.0f;
+
+  publishGenericTelemetry(
+    "deye_solark", "esp32-deye-", "ESP32-S3 Deye/Sol-Ark Modbus",
+    pvV, pvA, pvW, acV, acA, acW, acW, acHz,
+    mainsV, mainsW, bypassW, acChgW,
+    battV, battA, battSoc, tempC,
+    mainsBypass, mainsBypass ? "MAINS BYPASS" : "HYBRID SOLAR", 9000.0f, 60.0f
+  );
+}
+
+void pollGrowattModbus() {
+  uint16_t r[38] = {0};
+  if (!modbusReadInput(0, 38, r)) { inverterOnline = false; return; }
+  inverterOnline = true;
+  lastInverterOkMs = millis();
+
+  uint16_t st = r[0];
+  float pv1V = r[1] * 0.1f, pv2V = r[2] * 0.1f;
+  float pv1W = (((uint32_t)r[3] << 16) | r[4]) * 0.1f;
+  float pv2W = (((uint32_t)r[5] << 16) | r[6]) * 0.1f;
+  float pvW  = round(pv1W + pv2W);
+  float pvV  = (pv1V > 10.0f) ? pv1V : pv2V;
+  float pvA  = (pvV > 5.0f) ? round((pvW / pvV) * 100.0f) / 100.0f : 0.0f;
+  float acW  = round((((uint32_t)r[9] << 16) | r[10]) * 0.1f);
+  float acVA = round((((uint32_t)r[11] << 16) | r[12]) * 0.1f);
+  float battV = r[17] * 0.01f;
+  float battSoc = (float)r[18];
+  float mainsV = r[20] * 0.1f;
+  float acV = r[22] * 0.1f;
+  float acHz = r[23] * 0.01f;
+  float tempC = r[25] * 0.1f;
+  float acA = r[34] * 0.1f;
+  float mainsW = round((((uint32_t)r[36] << 16) | r[37]) * 0.1f);
+  bool mainsBypass = (st >= 8 && st <= 11);
+  float bypassW = mainsBypass ? acW : 0.0f;
+  float acChgW = (st == 6 || st == 7 || st == 8 || st == 10) ? max(0.0f, mainsW - bypassW) : 0.0f;
+  float battA = (battV > 10.0f) ? round(((mainsBypass ? -pvW : (acW - pvW)) / battV) * 100.0f) / 100.0f : 0.0f;
+
+  publishGenericTelemetry(
+    "growatt_modbus", "esp32-grw-", "ESP32-S3 Growatt SPF Modbus",
+    pvV, pvA, pvW, acV, acA, acW, acVA, acHz,
+    mainsV, mainsW, bypassW, acChgW,
+    battV, battA, battSoc, tempC,
+    mainsBypass, mainsBypass ? "MAINS BYPASS" : "INVERTER / BATTERY", 3000.0f, 35.0f
+  );
+}
+
 void pollInverter() {
   if (cfgProtocol == "voltronic_qpigs") {
     pollVoltronicQpigs();
+  } else if (cfgProtocol == "luxpower_eg4") {
+    pollLuxPowerEg4();
+  } else if (cfgProtocol == "deye_solark") {
+    pollDeyeSolark();
+  } else if (cfgProtocol == "growatt_modbus") {
+    pollGrowattModbus();
   } else {
     pollPowMrSrne();
   }

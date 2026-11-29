@@ -3,16 +3,25 @@ import type { InverterDriver, NormalizedTelemetry } from './types.js';
 import { powmrSrneDriver } from './powmrSrne.js';
 import { voltronicQpigsDriver } from './voltronicQpigs.js';
 import { victronVeDirectDriver } from './victronVeDirect.js';
+import { luxpowerEg4Driver } from './luxpowerEg4.js';
+import { deyeSolarkDriver } from './deyeSolark.js';
+import { growattModbusDriver } from './growattModbus.js';
 
 export * from './types.js';
 export * from './powmrSrne.js';
 export * from './voltronicQpigs.js';
 export * from './victronVeDirect.js';
+export * from './luxpowerEg4.js';
+export * from './deyeSolark.js';
+export * from './growattModbus.js';
 
 const DRIVERS: Partial<Record<ProtocolId, InverterDriver>> = {
   powmr_srne: powmrSrneDriver,
   voltronic_qpigs: voltronicQpigsDriver,
   victron_vedirect: victronVeDirectDriver,
+  luxpower_eg4: luxpowerEg4Driver,
+  deye_solark: deyeSolarkDriver,
+  growatt_modbus: growattModbusDriver,
 };
 
 export function getDriver(protocolId: ProtocolId): InverterDriver | undefined {
@@ -43,6 +52,21 @@ export function autoDetectProtocol(frame: string | Uint8Array): ProtocolId | nul
   // PowMr/SRNE JSON register blocks
   if (trimmed.startsWith('{') && trimmed.includes('"b0"') && trimmed.includes('"b1"')) {
     return 'powmr_srne';
+  }
+
+  // EG4 / LuxPower input register block
+  if (trimmed.startsWith('{') && trimmed.includes('"input0"')) {
+    return 'luxpower_eg4';
+  }
+
+  // Deye / Sol-Ark holding register map
+  if (trimmed.startsWith('{') && trimmed.includes('"deyeRegs"')) {
+    return 'deye_solark';
+  }
+
+  // Growatt SPF input register block
+  if (trimmed.startsWith('{') && trimmed.includes('"growatt0"')) {
+    return 'growatt_modbus';
   }
 
   return null;
