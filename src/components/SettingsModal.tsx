@@ -155,6 +155,88 @@ export const SettingsModal: React.FC<Props> = ({
     writes: Array<{ addr: number; value: number; label: string; display: string }>;
   } | null>(null);
   const [status, setStatus] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
+  const [showRawDebug, setShowRawDebug] = useState(false);
+  const [expectedSpec, setExpectedSpec] = useState<{
+    frameFormat: string;
+    sampleRawFrame: string;
+  } | null>(null);
+  const [rawInput, setRawInput] = useState('');
+  const [esp32Host, setEsp32Host] = useState('192.168.0.176');
+  const [comparingRaw, setComparingRaw] = useState(false);
+  const [compareResult, setCompareResult] = useState<{
+    ok: boolean;
+    parseSuccess: boolean;
+    parseError?: string;
+    summary: { passed: number; warnings: number; mismatches: number; missing: number };
+    rows: Array<{
+      field: string;
+      expectedRange: string;
+      expectedSample: string;
+      actualValue: string;
+      status: 'OK' | 'WARN' | 'MISMATCH' | 'MISSING';
+      hint?: string;
+    }>;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!showRawDebug) return;
+    apiFetch(
+      `/api/debug/expected?protocolId=${encodeURIComponent(settings.inverterProtocol)}&modelId=${encodeURIComponent(settings.inverterModelId)}`
+    )
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.expected) setExpectedSpec(d.expected);
+      })
+      .catch(() => {});
+  }, [showRawDebug, settings.inverterProtocol, settings.inverterModelId]);
+
+  const handleFetchEsp32Raw = async () => {
+    setComparingRaw(true);
+    setStatus(null);
+    try {
+      const r = await apiFetch('/api/debug/fetch-esp32', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ esp32Host }),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d?.error || `HTTP ${r.status}`);
+      if (d?.esp32?.rawFrame) {
+        setRawInput(d.esp32.rawFrame);
+        setStatus({ type: 'ok', msg: `Fetched live raw frame from ${esp32Host} (${d.esp32.protocol || 'unknown'}).` });
+      } else {
+        setStatus({ type: 'err', msg: 'ESP32 responded, but rawFrame is empty (wait for first inverter poll or flash latest firmware).' });
+      }
+    } catch (e: any) {
+      setStatus({ type: 'err', msg: e?.message || 'Failed to fetch from ESP32.' });
+    } finally {
+      setComparingRaw(false);
+    }
+  };
+
+  const handleCompareRaw = async () => {
+    if (!rawInput.trim()) return;
+    setComparingRaw(true);
+    setStatus(null);
+    try {
+      const r = await apiFetch('/api/debug/compare', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          protocolId: settings.inverterProtocol,
+          modelId: settings.inverterModelId,
+          frame: rawInput,
+        }),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d?.error || `HTTP ${r.status}`);
+      setCompareResult(d);
+    } catch (e: any) {
+      setStatus({ type: 'err', msg: e?.message || 'Compare failed.' });
+    } finally {
+      setComparingRaw(false);
+    }
+  };
 
   const authHeaders = (): Record<string, string> => {
     const h: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -470,6 +552,130 @@ export const SettingsModal: React.FC<Props> = ({
                   <span className="text-slate-300">
                     ({getProtocolById(settings.inverterProtocol).transport} · Rated {getModelById(settings.inverterModelId).ratedAcWatts}W AC / {getModelById(settings.inverterModelId).nominalVolts}V DC)
                   </span>
+                </div>
+
+                {/* Collapsible Protocol Debug & Raw Compare */}
+                <div className="pt-1 border-t border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setShowRawDebug((v) => !v)}
+                    className="text-[10px] font-bold uppercase tracking-wider text-sky-400 hover:text-sky-300 cursor-pointer"
+                  >
+                    {showRawDebug ? '▾ Hide' : '▸ Open'} Raw Output Inspector &amp; Expected-vs-Actual Compare
+                  </button>
+
+                  {showRawDebug && (
+                    <div className="mt-3 space-y-3 text-[10px] font-mono">
+                      {expectedSpec && (
+                        <div className="p-2.5 bg-[#0b0d12] border border-slate-800 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-slate-300 font-bold uppercase">Expected Raw Format ({settings.inverterProtocol})</span>
+                            <button
+                              type="button"
+                              onClick={() => setRawInput(expectedSpec.sampleRawFrame)}
+                              className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 text-yellow-300 border border-slate-700 uppercase cursor-pointer"
+                            >
+                              Load Sample
+                            </button>
+                          </div>
+                          <div className="text-slate-400">{expectedSpec.frameFormat}</div>
+                          <pre className="p-2 bg-black/60 border border-slate-800 text-emerald-300 overflow-x-auto whitespace-pre-wrap break-all max-h-24">
+                            {expectedSpec.sampleRawFrame}
+                          </pre>
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          value={esp32Host}
+                          onChange={(e) => setEsp32Host(e.target.value)}
+                          placeholder="ESP32 IP (e.g. 192.168.0.176)"
+                          className="flex-1 min-w-[160px] bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleFetchEsp32Raw}
+                          disabled={comparingRaw}
+                          className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-600 text-sky-300 font-bold uppercase cursor-pointer disabled:opacity-50"
+                        >
+                          Fetch Live from ESP32
+                        </button>
+                      </div>
+
+                      <textarea
+                        rows={3}
+                        value={rawInput}
+                        onChange={(e) => setRawInput(e.target.value)}
+                        placeholder="Paste raw inverter frame / register dump here, or click 'Fetch Live from ESP32'..."
+                        className="w-full bg-[#0b0d12] border border-slate-700 p-2 text-slate-200 font-mono text-[10px]"
+                      />
+
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-500">Compares wire parsing &amp; checks for 10x/100x scaling mismatches against {getModelById(settings.inverterModelId).displayName}.</span>
+                        <button
+                          type="button"
+                          onClick={handleCompareRaw}
+                          disabled={comparingRaw || !rawInput.trim()}
+                          className="px-3 py-1.5 bg-yellow-500 hover:bg-yellow-400 text-black font-bold uppercase cursor-pointer disabled:opacity-50"
+                        >
+                          {comparingRaw ? 'Comparing...' : 'Compare Actual vs Expected'}
+                        </button>
+                      </div>
+
+                      {compareResult && (
+                        <div className="p-2.5 bg-[#0b0d12] border border-slate-800 space-y-2">
+                          <div className="flex items-center justify-between">
+                            <span className={`font-bold uppercase ${compareResult.ok ? 'text-emerald-400' : 'text-rose-400'}`}>
+                              {compareResult.ok ? 'PASS — All Fields Within Expected Spec' : (compareResult.parseError || 'MISMATCHES DETECTED')}
+                            </span>
+                            <span className="text-slate-400">
+                              OK: {compareResult.summary.passed} · WARN: {compareResult.summary.warnings} · MISMATCH: {compareResult.summary.mismatches}
+                            </span>
+                          </div>
+                          <div className="overflow-x-auto">
+                            <table className="w-full text-left border-collapse">
+                              <thead>
+                                <tr className="border-b border-slate-800 text-slate-400 uppercase">
+                                  <th className="py-1 pr-2">Field</th>
+                                  <th className="py-1 pr-2">Expected Range</th>
+                                  <th className="py-1 pr-2">Sample</th>
+                                  <th className="py-1 pr-2">Actual</th>
+                                  <th className="py-1">Status</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {compareResult.rows.map((row) => (
+                                  <tr key={row.field} className="border-b border-slate-800/60">
+                                    <td className="py-1 pr-2 text-slate-200">{row.field}</td>
+                                    <td className="py-1 pr-2 text-slate-400">{row.expectedRange}</td>
+                                    <td className="py-1 pr-2 text-slate-500">{row.expectedSample}</td>
+                                    <td className="py-1 pr-2 text-white font-bold">{row.actualValue}</td>
+                                    <td className="py-1">
+                                      <span
+                                        className={`px-1.5 py-0.5 font-bold uppercase ${
+                                          row.status === 'OK'
+                                            ? 'bg-emerald-500/15 text-emerald-300'
+                                            : row.status === 'WARN'
+                                            ? 'bg-amber-500/15 text-amber-300'
+                                            : row.status === 'MISSING'
+                                            ? 'bg-slate-700/40 text-slate-400'
+                                            : 'bg-rose-500/20 text-rose-300'
+                                        }`}
+                                      >
+                                        {row.status}
+                                      </span>
+                                      {row.hint && <div className="text-[9px] text-amber-300 mt-0.5">{row.hint}</div>}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
 

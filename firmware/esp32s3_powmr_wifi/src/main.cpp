@@ -110,6 +110,7 @@ struct KwhState {
 } kwh;
 
 String latestJson = "{}";
+String latestRawFrame = "";
 uint32_t lastPollMs = 0;
 uint32_t bufferedCount = 0;
 bool inverterOnline = false;
@@ -1183,6 +1184,18 @@ void handleApiLatest() {
   web.send(200, "application/json", latestJson);
 }
 
+void handleApiDebugRaw() {
+  JsonDocument doc;
+  doc["protocol"] = cfgProtocol;
+  doc["baud"] = cfgBaud;
+  doc["transport"] = usbReady ? "USB-OTG (CH340)" : "UART2";
+  doc["inverterOnline"] = inverterOnline;
+  doc["rawFrame"] = latestRawFrame;
+  String out;
+  serializeJson(doc, out);
+  web.send(200, "application/json", out);
+}
+
 void handleApiStatus() {
   uint32_t now = millis();
   uint32_t cooldownRemSec = (rtcWdtCooldownActive && now < WDT_REBOOT_COOLDOWN_MS)
@@ -1302,6 +1315,7 @@ void setup() {
   web.on("/update", HTTP_GET, handleOtaPage);
   web.on("/update", HTTP_POST, handleOtaDone, handleOtaUpload);
   web.on("/api/latest", handleApiLatest);
+  web.on("/api/debug/raw", handleApiDebugRaw);
   web.on("/api/status", handleApiStatus);
   web.on("/api/config", HTTP_GET, handleApiConfigGet);
   web.on("/api/config", HTTP_POST, handleApiConfigPost);
@@ -1397,6 +1411,8 @@ void pollVoltronicQpigs() {
 
   inverterOnline = true;
   lastInverterOkMs = millis();
+  latestRawFrame = String(start);
+  latestRawFrame.trim();
 
   float pvW = round(pvV * pvA);
   float acA = (acV > 10.0f) ? round((acVA / acV) * 100.0f) / 100.0f : 0.0f;
@@ -1486,6 +1502,18 @@ void pollPowMrSrne() {
   }
   delay(60);
   bool hasTmp = modbusReadHolding(0x0220, 6, b2);
+
+  {
+    JsonDocument rawDoc;
+    JsonArray a0 = rawDoc["b0"].to<JsonArray>();
+    for (int i = 0; i < 16; i++) a0.add(b0[i]);
+    JsonArray a1 = rawDoc["b1"].to<JsonArray>();
+    for (int i = 0; i < 16; i++) a1.add(b1[i]);
+    JsonArray a2 = rawDoc["b2"].to<JsonArray>();
+    for (int i = 0; i < 6; i++) a2.add(b2[i]);
+    latestRawFrame = "";
+    serializeJson(rawDoc, latestRawFrame);
+  }
 
   float battSoc = b0[0];
   float battV   = b0[1] * 0.1f;
@@ -1734,6 +1762,15 @@ void pollLuxPowerEg4() {
   lastInverterOkMs = millis();
   delay(60);
   bool hasT = modbusReadInput(64, 4, t);
+  {
+    JsonDocument rawDoc;
+    JsonArray a0 = rawDoc["input0"].to<JsonArray>();
+    for (int i = 0; i < 32; i++) a0.add(r[i]);
+    JsonArray a1 = rawDoc["input64"].to<JsonArray>();
+    for (int i = 0; i < 4; i++) a1.add(t[i]);
+    latestRawFrame = "";
+    serializeJson(rawDoc, latestRawFrame);
+  }
 
   float pv1V = r[1] * 0.1f, pv2V = r[2] * 0.1f, pv3V = r[3] * 0.1f;
   float pvW  = (float)(r[7] + r[8] + r[9]);
@@ -1778,6 +1815,26 @@ void pollDeyeSolark() {
   bool hasPv = modbusReadHolding(109, 4, bPv);
   delay(60);
   bool hasTmp = modbusReadHolding(90, 2, bTmp);
+  {
+    JsonDocument rawDoc;
+    JsonObject m = rawDoc["deyeRegs"].to<JsonObject>();
+    m["91"]  = bTmp[1];
+    m["109"] = bPv[0];
+    m["111"] = bPv[2];
+    m["150"] = bMain[0];
+    m["169"] = bMain[169 - 150];
+    m["175"] = bMain[175 - 150];
+    m["178"] = bMain[178 - 150];
+    m["182"] = bMain[182 - 150];
+    m["183"] = bMain[183 - 150];
+    m["186"] = bMain[186 - 150];
+    m["187"] = bMain[187 - 150];
+    m["190"] = bMain[190 - 150];
+    m["191"] = bMain[191 - 150];
+    m["192"] = bMain[192 - 150];
+    latestRawFrame = "";
+    serializeJson(rawDoc, latestRawFrame);
+  }
 
   float pv1V = hasPv ? bPv[0] * 0.1f : 0.0f;
   float pv2V = hasPv ? bPv[2] * 0.1f : 0.0f;
@@ -1817,6 +1874,13 @@ void pollGrowattModbus() {
   if (!modbusReadInput(0, 38, r)) { inverterOnline = false; return; }
   inverterOnline = true;
   lastInverterOkMs = millis();
+  {
+    JsonDocument rawDoc;
+    JsonArray a0 = rawDoc["growatt0"].to<JsonArray>();
+    for (int i = 0; i < 38; i++) a0.add(r[i]);
+    latestRawFrame = "";
+    serializeJson(rawDoc, latestRawFrame);
+  }
 
   uint16_t st = r[0];
   float pv1V = r[1] * 0.1f, pv2V = r[2] * 0.1f;

@@ -16,7 +16,12 @@ import {
   getProtocolById,
   type ProtocolId,
 } from "./src/lib/inverters.js";
-import { parseRawFrame, listImplementedDrivers } from "./server/drivers/index.js";
+import {
+  parseRawFrame,
+  listImplementedDrivers,
+  buildExpectedSpec,
+  compareRawAgainstExpected,
+} from "./server/drivers/index.js";
 
 const envFiles = ['.env.local', '.env'].filter(p => fs.existsSync(path.resolve(process.cwd(), p)));
 if (envFiles.length > 0) {
@@ -246,6 +251,54 @@ app.post("/api/ingest/raw", requireAuth, (req, res) => {
     res.json({ ok: true, protocolId: parsed.protocolId, log: entry });
   } catch (err: any) {
     res.status(500).json({ error: err.message || "Failed to ingest raw inverter frame" });
+  }
+});
+
+// Expected raw wire format & golden sample for a given protocol + model profile
+app.get("/api/debug/expected", (req, res) => {
+  try {
+    const protocolId = (typeof req.query.protocolId === "string" && req.query.protocolId.trim()
+      ? req.query.protocolId.trim()
+      : DEFAULT_PROTOCOL_ID) as ProtocolId;
+    const modelId = typeof req.query.modelId === "string" && req.query.modelId.trim()
+      ? req.query.modelId.trim()
+      : undefined;
+    res.json({ expected: buildExpectedSpec(protocolId, modelId) });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || "Invalid protocol/model query" });
+  }
+});
+
+// Compare an actual raw inverter dump against expected protocol spec & model engineering ranges
+app.post("/api/debug/compare", requireAuth, (req, res) => {
+  try {
+    const { protocolId = "auto", frame, modelId } = req.body || {};
+    if (typeof frame !== "string" || !frame.trim()) {
+      return res.status(400).json({ error: "Missing raw frame string to compare." });
+    }
+    const result = compareRawAgainstExpected(
+      protocolId as ProtocolId | "auto",
+      frame,
+      typeof modelId === "string" ? modelId : undefined
+    );
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || "Comparison failed" });
+  }
+});
+
+// Server-side helper to fetch /api/debug/raw from a LAN ESP32 bridge (avoids browser CORS)
+app.post("/api/debug/fetch-esp32", requireAuth, async (req, res) => {
+  try {
+    const rawHost = String(req.body?.esp32Host || "").trim();
+    if (!rawHost) return res.status(400).json({ error: "Provide an ESP32 IP or URL (e.g. 192.168.0.176)." });
+    const base = /^https?:\/\//i.test(rawHost) ? rawHost.replace(/\/+$/, "") : `http://${rawHost.replace(/\/+$/, "")}`;
+    const r = await fetch(`${base}/api/debug/raw`, { signal: AbortSignal.timeout(4000) });
+    if (!r.ok) return res.status(502).json({ error: `ESP32 returned HTTP ${r.status}` });
+    const data = await r.json();
+    res.json({ ok: true, esp32: data });
+  } catch (err: any) {
+    res.status(502).json({ error: err?.message || "Could not reach ESP32 /api/debug/raw" });
   }
 });
 

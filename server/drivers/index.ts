@@ -14,6 +14,7 @@ export * from './victronVeDirect.js';
 export * from './luxpowerEg4.js';
 export * from './deyeSolark.js';
 export * from './growattModbus.js';
+export * from './debugCompare.js';
 
 const DRIVERS: Partial<Record<ProtocolId, InverterDriver>> = {
   powmr_srne: powmrSrneDriver,

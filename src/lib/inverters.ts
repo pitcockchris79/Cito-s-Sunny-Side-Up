@@ -62,7 +62,7 @@ export const PROTOCOLS: ProtocolDefinition[] = [
     shortName: 'Voltronic / Axpert',
     transport: 'USB / RS232 (2400 8N1)',
     defaultBaud: 2400,
-    status: 'supported',
+    status: 'beta',
     esp32Supported: true,
     supportsRemoteWrite: false,
     description: 'Voltronic PI30 ASCII command protocol (QPIGS / QPIWS) used by Axpert, MPP Solar, EG4 3000EHV, Rich Solar, and Sungoldpower.',

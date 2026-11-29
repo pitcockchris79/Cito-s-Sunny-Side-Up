@@ -8,9 +8,11 @@ import {
 } from '../src/lib/inverters.js';
 import {
   autoDetectProtocol,
+  buildExpectedSpec,
   buildModbusReadHolding,
   buildModbusReadInput,
   buildVoltronicCommand,
+  compareRawAgainstExpected,
   decodeDeyeSolark,
   decodeGrowattBlocks,
   decodeLuxPowerBlocks,
@@ -220,5 +222,36 @@ describe('Growatt SPF Modbus Driver', () => {
     expect(res!.reading.batterySoC).toBe(64);
     expect(res!.reading.batteryAmps).toBeGreaterThan(0); // discharging deficit
     expect(res!.reading.panelTemp).toBe(37.2);
+  });
+});
+
+describe('Raw Debug Expected-vs-Actual Compare', () => {
+  it('passes golden expected sample frames across all 6 protocols', () => {
+    const pairs: Array<[Parameters<typeof buildExpectedSpec>[0], string]> = [
+      ['powmr_srne', 'powmr-lmv3k24v-h'],
+      ['voltronic_qpigs', 'eg4-3000ehv-48'],
+      ['luxpower_eg4', 'eg4-6000xp'],
+      ['deye_solark', 'solark-12k'],
+      ['growatt_modbus', 'growatt-spf-3000tl-lvm'],
+      ['victron_vedirect', 'victron-smartsolar-mppt'],
+    ];
+    for (const [proto, modelId] of pairs) {
+      const spec = buildExpectedSpec(proto, modelId);
+      const cmp = compareRawAgainstExpected(proto, spec.sampleRawFrame, modelId);
+      expect(cmp.parseSuccess, `parse failed for ${proto}`).toBe(true);
+      expect(cmp.ok, `mismatches for ${proto}: ${JSON.stringify(cmp.rows)}`).toBe(true);
+      expect(cmp.summary.mismatches).toBe(0);
+    }
+  });
+
+  it('flags 10x battery voltage scaling mismatch with an actionable hint', () => {
+    const b0 = [75, 2560, 0, 0, 0, 0, 0, 720, 15, 108, 0, 0, 0, 0, 0, 0]; // 256.0V instead of 25.6V
+    const b1 = [3, 0, 3850, 0, 0, 0, 1200, 35, 6000, 0, 0, 420, 440, 14, 0, 0];
+    const b2 = [310, 365, 0, 0, 0, 0];
+    const cmp = compareRawAgainstExpected('powmr_srne', JSON.stringify({ b0, b1, b2 }), 'powmr-lmv3k24v-h');
+    expect(cmp.ok).toBe(false);
+    const battRow = cmp.rows.find((r) => r.field === 'batteryVolts');
+    expect(battRow?.status).toBe('MISMATCH');
+    expect(battRow?.hint).toMatch(/10x too high/i);
   });
 });
