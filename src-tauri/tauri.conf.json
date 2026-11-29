@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Sunny Side Up",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "identifier": "dev.pitcockchris79.citos-sunny-side-up",
   "build": {
     "frontendDist": "../dist",
@@ -20,7 +20,8 @@
         "minWidth": 900,
         "minHeight": 620,
         "resizable": true,
-        "fullscreen": false
+        "fullscreen": false,
+        "theme": "Dark"
       }
     ],
     "security": {
