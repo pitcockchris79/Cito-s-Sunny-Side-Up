@@ -64,6 +64,8 @@ String cfgWifiPass;
 String cfgServerBase; // e.g. http://192.168.0.101:3100
 String cfgApiToken;
 String cfgOtaPass;
+String cfgProtocol;   // "powmr_srne" (default) | "voltronic_qpigs"
+uint32_t cfgBaud = 9600;
 
 static String deriveBaseUrl(const char* fullLogsUrl) {
   String s = String(fullLogsUrl);
@@ -79,8 +81,12 @@ static void loadRuntimeConfig() {
   cfgServerBase = prefs.getString("srv_base", deriveBaseUrl(SERVER_URL));
   cfgApiToken   = prefs.getString("api_token", API_TOKEN);
   cfgOtaPass    = prefs.getString("ota_pass", OTA_PASS);
+  cfgProtocol   = prefs.getString("inv_proto", "powmr_srne");
+  uint32_t defaultBaud = (cfgProtocol == "voltronic_qpigs") ? 2400 : 9600;
+  cfgBaud       = prefs.getUInt("inv_baud", defaultBaud);
   prefs.end();
   while (cfgServerBase.endsWith("/")) cfgServerBase.remove(cfgServerBase.length() - 1);
+  if (cfgBaud != 2400 && cfgBaud != 9600 && cfgBaud != 19200) cfgBaud = defaultBaud;
 }
 
 static String urlLogs()   { return cfgServerBase + "/api/logs"; }
@@ -226,10 +232,13 @@ static bool ch340CtrlOut(uint8_t req, uint16_t val, uint16_t idx) {
   return ok;
 }
 
-static void ch340Configure9600() {
-  // Standard CH340/CH341 init sequence for 9600 8N1
+static void ch340ConfigureBaud(uint32_t baud) {
+  // Standard CH340/CH341 init sequence for 8N1 at selected baud (9600 default, 2400 for Voltronic PI30)
+  uint16_t divVal = 0xB282; // 9600 baud
+  if (baud == 2400)       divVal = 0xD981;
+  else if (baud == 19200) divVal = 0xD982;
   ch340CtrlOut(0xA1, 0x0000, 0x0000); // init
-  ch340CtrlOut(0x9A, 0x1312, 0xB282); // 9600 baud divisor/prescaler
+  ch340CtrlOut(0x9A, 0x1312, divVal); // baud divisor/prescaler
   ch340CtrlOut(0x9A, 0x0F2C, 0x0008); // baud offset
   ch340CtrlOut(0x9A, 0x2518, 0x00C3); // LCR: 8N1, enable RX/TX
   ch340CtrlOut(0xA4, 0x0000, 0x0000); // modem control
@@ -263,7 +272,7 @@ static void usbClientEventCb(const usb_host_client_event_msg_t* event, void* arg
             d = (const usb_standard_desc_t*)((const uint8_t*)cfg + off);
           }
         }
-        ch340Configure9600();
+        ch340ConfigureBaud(cfgBaud);
         if (!rxXfer) usb_host_transfer_alloc(epInMps, 0, &rxXfer);
         if (!txXfer) usb_host_transfer_alloc(64, 0, &txXfer);
         if (rxXfer) {
@@ -1030,6 +1039,12 @@ static const char SETUP_UI_HTML[] PROGMEM = R"rawliteral(
     <label>Home Wi-Fi SSID<input id="ssid" required placeholder="Your Wi-Fi Name"></label>
     <label>Wi-Fi Password<input id="pass" type="password" placeholder="Leave blank to keep existing"></label>
     <label>Sunny Side Up Server URL<input id="srv" required placeholder="http://192.168.1.100:3100"></label>
+    <label>Inverter Protocol (Universal Firmware)
+      <select id="proto" style="background:#0a0b0d;border:1px solid #334155;padding:9px 10px;color:#fff;font-family:inherit;font-size:12px">
+        <option value="powmr_srne">PowMr / SRNE / Sungoldpower (Modbus RTU · 9600)</option>
+        <option value="voltronic_qpigs">Voltronic / Axpert / MPP / EG4 3000EHV (PI30 QPIGS · 2400)</option>
+      </select>
+    </label>
     <label>Server API Token (Optional)<input id="tok" type="password" placeholder="Leave blank if API_TOKEN disabled"></label>
     <label>OTA / Setup Admin Password<input id="ota" type="password" placeholder="Leave blank to keep existing"></label>
     <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px">
@@ -1041,10 +1056,12 @@ static const char SETUP_UI_HTML[] PROGMEM = R"rawliteral(
 fetch('/api/config').then(r=>r.json()).then(c=>{
   document.getElementById('ssid').value = c.wifiSsid || '';
   document.getElementById('srv').value = c.serverBase || '';
+  document.getElementById('proto').value = c.protocol || 'powmr_srne';
 }).catch(()=>{});
 async function saveCfg(e) {
   e.preventDefault();
   document.getElementById('msg').textContent = 'Saving to NVS...';
+  const proto = document.getElementById('proto').value;
   const r = await fetch('/api/config', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1052,6 +1069,8 @@ async function saveCfg(e) {
       wifiSsid: document.getElementById('ssid').value.trim(),
       wifiPass: document.getElementById('pass').value,
       serverBase: document.getElementById('srv').value.trim(),
+      protocol: proto,
+      baud: proto === 'voltronic_qpigs' ? 2400 : 9600,
       apiToken: document.getElementById('tok').value,
       otaPass: document.getElementById('ota').value,
     })
@@ -1076,6 +1095,8 @@ void handleApiConfigGet() {
   JsonDocument doc;
   doc["wifiSsid"] = cfgWifiSsid;
   doc["serverBase"] = cfgServerBase;
+  doc["protocol"] = cfgProtocol;
+  doc["baud"] = cfgBaud;
   doc["hasApiToken"] = cfgApiToken.length() > 0;
   doc["hasOtaPass"] = cfgOtaPass.length() > 0;
   String out;
@@ -1089,26 +1110,32 @@ void handleApiConfigPost() {
     web.send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
     return;
   }
-  String ssid = doc["wifiSsid"] | "";
-  String pass = doc["wifiPass"] | "";
-  String srv  = doc["serverBase"] | "";
-  String tok  = doc["apiToken"] | "";
-  String ota  = doc["otaPass"] | "";
+  String ssid  = doc["wifiSsid"] | "";
+  String pass  = doc["wifiPass"] | "";
+  String srv   = doc["serverBase"] | "";
+  String proto = doc["protocol"] | cfgProtocol;
+  uint32_t baud = doc["baud"] | (proto == "voltronic_qpigs" ? 2400U : 9600U);
+  String tok   = doc["apiToken"] | "";
+  String ota   = doc["otaPass"] | "";
   if (ssid.isEmpty() || srv.isEmpty()) {
     web.send(400, "application/json", "{\"error\":\"wifiSsid and serverBase are required\"}");
     return;
   }
   while (srv.endsWith("/")) srv.remove(srv.length() - 1);
+  if (proto != "powmr_srne" && proto != "voltronic_qpigs") proto = "powmr_srne";
 
   prefs.begin("ssu", false);
   prefs.putString("wifi_ssid", ssid);
   if (pass.length() > 0) prefs.putString("wifi_pass", pass);
   prefs.putString("srv_base", srv);
+  prefs.putString("inv_proto", proto);
+  prefs.putUInt("inv_baud", baud);
   if (tok.length() > 0) prefs.putString("api_token", tok);
   if (ota.length() > 0) prefs.putString("ota_pass", ota);
   prefs.end();
 
-  sysLog("[CFG] Updated NVS Wi-Fi/Server config (SSID=%s, SRV=%s) — rebooting", ssid.c_str(), srv.c_str());
+  sysLog("[CFG] Updated NVS config (SSID=%s, PROTO=%s, BAUD=%lu) — rebooting",
+         ssid.c_str(), proto.c_str(), (unsigned long)baud);
   saveKwh();
   web.send(200, "application/json", "{\"ok\":true}");
   delay(300);
@@ -1236,10 +1263,10 @@ void setup() {
     loadKwh();
   }
 
-  InvSerial.begin(9600, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
-  initUsbHost();
-
   loadRuntimeConfig();
+  InvSerial.begin(cfgBaud, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
+  initUsbHost();
+  sysLog("[PROTO] Active protocol=%s baud=%lu", cfgProtocol.c_str(), (unsigned long)cfgBaud);
 
   WiFi.persistent(false);
   WiFi.setAutoReconnect(true);
@@ -1273,7 +1300,154 @@ void setup() {
   lastInverterOkMs = bootMs;
 }
 
-void pollInverter() {
+static uint16_t voltronicCrc16(const uint8_t* data, size_t len) {
+  uint16_t crc = 0;
+  for (size_t i = 0; i < len; i++) {
+    crc ^= ((uint16_t)data[i] << 8);
+    for (int b = 0; b < 8; b++) {
+      if (crc & 0x8000) crc = (crc << 1) ^ 0x1021;
+      else crc <<= 1;
+    }
+  }
+  uint8_t hi = (crc >> 8) & 0xFF;
+  uint8_t lo = crc & 0xFF;
+  if (hi == 0x28 || hi == 0x0D || hi == 0x0A) hi++;
+  if (lo == 0x28 || lo == 0x0D || lo == 0x0A) lo++;
+  return ((uint16_t)hi << 8) | lo;
+}
+
+static bool sendRawBytes(const uint8_t* data, size_t len) {
+  if (usbReady && usbDev && txXfer) {
+    usbRxClear();
+    memcpy(txXfer->data_buffer, data, len);
+    txXfer->device_handle = usbDev;
+    txXfer->bEndpointAddress = epOut;
+    txXfer->num_bytes = len;
+    txXfer->callback = usbTxCb;
+    txBusy = true;
+    if (usb_host_transfer_submit(txXfer) != ESP_OK) { txBusy = false; return false; }
+    uint32_t t0 = millis();
+    while (txBusy && millis() - t0 < 250) delay(1);
+    return !txBusy;
+  }
+  while (InvSerial.available()) InvSerial.read();
+  InvSerial.write(data, len);
+  InvSerial.flush();
+  return true;
+}
+
+static size_t readLineUntilCR(char* out, size_t maxLen, uint32_t timeoutMs) {
+  size_t n = 0;
+  uint32_t t0 = millis();
+  while (millis() - t0 < timeoutMs && n + 1 < maxLen) {
+    int c = -1;
+    if (usbReady && usbRxAvailable() > 0) c = usbRxRead();
+    else if (!usbReady && InvSerial.available() > 0) c = InvSerial.read();
+    if (c >= 0) {
+      out[n++] = (char)c;
+      if (c == '\r') break;
+    } else {
+      delay(2);
+    }
+  }
+  out[n] = '\0';
+  return n;
+}
+
+void pollVoltronicQpigs() {
+  const char* cmd = "QPIGS";
+  uint8_t req[8];
+  memcpy(req, cmd, 5);
+  uint16_t crc = voltronicCrc16(req, 5);
+  req[5] = (crc >> 8) & 0xFF;
+  req[6] = crc & 0xFF;
+  req[7] = '\r';
+
+  if (!sendRawBytes(req, 8)) { inverterOnline = false; return; }
+  char line[220];
+  size_t len = readLineUntilCR(line, sizeof(line), 1400);
+  char* start = strchr(line, '(');
+  if (len < 60 || !start) { inverterOnline = false; return; }
+
+  float mainsV = 0, mainsHz = 0, acV = 0, acHz = 0, acVA = 0, acW = 0, loadPct = 0, busV = 0;
+  float battV = 0, battChgA = 0, battSoc = 0, tempC = 0, pvA = 0, pvV = 0, sccV = 0, battDischA = 0;
+  char statusBits[16] = {0};
+  int matched = sscanf(start + 1,
+    "%f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %15s",
+    &mainsV, &mainsHz, &acV, &acHz, &acVA, &acW, &loadPct, &busV,
+    &battV, &battChgA, &battSoc, &tempC, &pvA, &pvV, &sccV, &battDischA, statusBits);
+  if (matched < 16) { inverterOnline = false; return; }
+
+  inverterOnline = true;
+  lastInverterOkMs = millis();
+
+  float pvW = round(pvV * pvA);
+  float acA = (acV > 10.0f) ? round((acVA / acV) * 100.0f) / 100.0f : 0.0f;
+  float battA = battDischA - battChgA; // negative = charging, positive = discharging
+  bool acCharging = (strlen(statusBits) >= 8 && statusBits[7] == '1');
+  bool mainsBypass = (mainsV > 80.0f && (acCharging || (battDischA < 0.2f && pvW < 20.0f && acW > 0.0f)));
+  float bypassW = mainsBypass ? acW : 0.0f;
+  float acChgW = (acCharging && battChgA > 0.2f && battV > 10.0f) ? round((battChgA * battV) / 0.90f) : 0.0f;
+  float mainsW = bypassW + acChgW;
+
+  float effPct = 0.0f, lossW = 0.0f;
+  if (!mainsBypass && acW >= 18.0f) {
+    const float P_RATED = 3000.0f;
+    lossW = round(35.0f + 0.045f * acW + 0.035f * (acW * acW / P_RATED));
+    effPct = round((acW / (acW + lossW)) * 1000.0f) / 10.0f;
+  }
+
+  updateKwh(pvW, acW, mainsW, bypassW, acChgW, battV, battA);
+
+  JsonDocument doc;
+  doc["id"] = String("esp32-qpigs-") + String((uint64_t)millis());
+  doc["timestamp"] = isoNow();
+  doc["solarVolts"] = pvV;
+  doc["solarAmps"] = pvA;
+  doc["solarWatts"] = pvW;
+  doc["inverterVolts"] = acV;
+  doc["inverterAmps"] = acA;
+  doc["inverterWatts"] = acW;
+  doc["efficiency"] = effPct;
+  doc["lossWatts"] = lossW;
+  doc["batteryVolts"] = battV;
+  doc["batteryAmps"] = battA;
+  doc["batterySoC"] = battSoc;
+  doc["gridFreq"] = acHz;
+  doc["panelTemp"] = tempC;
+  doc["systemMode"] = "hybrid";
+  doc["notes"] = usbReady ? "ESP32-S3 USB-OTG Voltronic QPIGS" : "ESP32-S3 UART2 Voltronic QPIGS";
+
+  JsonObject ex = doc["extra"].to<JsonObject>();
+  ex["protocol"] = "voltronic_qpigs";
+  ex["mode"] = mainsBypass ? "MAINS BYPASS" : "INVERTER / BATTERY";
+  ex["mainsBypass"] = mainsBypass;
+  ex["mainsVolts"] = mainsV;
+  ex["mainsWatts"] = mainsW;
+  ex["acBypassWatts"] = bypassW;
+  ex["acChargeWatts"] = acChgW;
+  ex["gridFreq"] = mainsHz;
+  ex["apparentVA"] = acVA;
+  ex["loadPct"] = loadPct;
+  ex["busVolts"] = busV;
+  ex["pvKwh"] = kwh.pvKwh;
+  ex["acTotalKwh"] = kwh.acTotalKwh;
+  ex["acMainsKwh"] = kwh.acMainsKwh;
+  ex["acBypassKwh"] = kwh.acBypassKwh;
+  ex["acChargeKwh"] = kwh.acChargeKwh;
+  ex["batteryUsedKwh"] = kwh.batteryUsedKwh;
+
+  latestJson = "";
+  serializeJson(doc, latestJson);
+  if (postBatch(latestJson)) {
+    lastServerOkMs = millis();
+    flushSpool();
+  } else {
+    spoolAppend(latestJson);
+  }
+}
+
+void pollPowMrSrne() {
   uint16_t b0[16] = {0};
   uint16_t b1[16] = {0};
   uint16_t b2[6]  = {0};
@@ -1472,6 +1646,14 @@ void pollInverter() {
     processPendingCommands();
   } else {
     spoolAppend(latestJson);
+  }
+}
+
+void pollInverter() {
+  if (cfgProtocol == "voltronic_qpigs") {
+    pollVoltronicQpigs();
+  } else {
+    pollPowMrSrne();
   }
 }
 

@@ -7,6 +7,16 @@ import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
 import { createStorage } from "./server/storage.js";
 import { InverterPoller, buildSource, pollerConfigFromEnv } from "./server/poller.js";
+import {
+  PROTOCOLS,
+  INVERTER_MODELS,
+  DEFAULT_PROTOCOL_ID,
+  DEFAULT_MODEL_ID,
+  getModelById,
+  getProtocolById,
+  type ProtocolId,
+} from "./src/lib/inverters.js";
+import { parseRawFrame, listImplementedDrivers } from "./server/drivers/index.js";
 
 const envFiles = ['.env.local', '.env'].filter(p => fs.existsSync(path.resolve(process.cwd(), p)));
 if (envFiles.length > 0) {
@@ -202,6 +212,43 @@ app.get("/api/bootstrap", (req, res) => {
   });
 });
 
+// Multi-inverter protocol & model profile catalog (public)
+app.get("/api/inverters/catalog", (_req, res) => {
+  res.json({
+    protocols: PROTOCOLS,
+    models: INVERTER_MODELS,
+    implementedDrivers: listImplementedDrivers(),
+    defaultProtocolId: DEFAULT_PROTOCOL_ID,
+    defaultModelId: DEFAULT_MODEL_ID,
+  });
+});
+
+// Raw wire-frame ingestion across supported inverter protocols (auto-detect or explicit protocolId)
+app.post("/api/ingest/raw", requireAuth, (req, res) => {
+  try {
+    const { protocolId = "auto", frame, modelId } = req.body || {};
+    if (typeof frame !== "string" || !frame.trim()) {
+      return res.status(400).json({ error: "Missing raw inverter frame string." });
+    }
+    const profile = modelId ? getModelById(String(modelId)) : undefined;
+    const parsed = parseRawFrame(protocolId as ProtocolId | "auto", frame, profile);
+    if (!parsed) {
+      return res.status(422).json({
+        error: `Could not parse raw frame for protocol '${protocolId}'.`,
+        supportedDrivers: listImplementedDrivers(),
+      });
+    }
+    const id = `raw-${parsed.protocolId}-${Date.now()}-${Math.floor(Math.random() * 1e5).toString(36)}`;
+    const entry = { id, ...parsed.reading };
+    if (storage.mode === "local") {
+      storage.upsertLogs([entry]);
+    }
+    res.json({ ok: true, protocolId: parsed.protocolId, log: entry });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || "Failed to ingest raw inverter frame" });
+  }
+});
+
 // Inverter link status (USB bridge -> server). Lets the UI show whether the
 // inverter is really connected instead of guessing from stale rows.
 app.get("/api/bridge/status", requireAuth, (req, res) => {
@@ -263,6 +310,8 @@ app.post("/api/onboarding", requireAuth, (req, res) => {
     const {
       username,
       email,
+      inverterProtocol,
+      inverterModelId,
       inverterModel,
       maxSolarArrayWatts,
       batteryType,
@@ -288,6 +337,12 @@ app.post("/api/onboarding", requireAuth, (req, res) => {
       ...existing,
       ownerName: typeof username === "string" ? username.trim() : existing.ownerName || "",
       ownerEmail: typeof email === "string" ? email.trim() : existing.ownerEmail || "",
+      inverterProtocol: typeof inverterProtocol === "string" && inverterProtocol.trim()
+        ? inverterProtocol.trim()
+        : (existing.inverterProtocol || DEFAULT_PROTOCOL_ID),
+      inverterModelId: typeof inverterModelId === "string" && inverterModelId.trim()
+        ? inverterModelId.trim()
+        : (existing.inverterModelId || DEFAULT_MODEL_ID),
       inverterModel: typeof inverterModel === "string" ? inverterModel.trim() : existing.inverterModel || "PowMr LMV3K24V-H",
       maxSolarArrayWatts: Number(maxSolarArrayWatts) > 0 ? Number(maxSolarArrayWatts) : (existing.maxSolarArrayWatts || 2600),
       batteryType: batteryType || existing.batteryType || "LiFePO4",
@@ -855,8 +910,12 @@ In this Dev-Only section:
 `
       : "";
 
+    const activeModelProfile = getModelById(savedSettings.inverterModelId);
+    const activeProtocolDef = getProtocolById(savedSettings.inverterProtocol || activeModelProfile.protocolId);
+    const inverterLabel = savedSettings.inverterModel || activeModelProfile.displayName;
+
     const prompt = `
-${ownerGreeting}Analyze the following solar installation telemetry. The system has a rated DC solar array capacity of ${effectiveCapacityW} Watts, a ${batteryProfile} battery bank, and inverter model ${savedSettings.inverterModel || "Hybrid Inverter"}.
+${ownerGreeting}Analyze the following solar installation telemetry. The system has a rated DC solar array capacity of ${effectiveCapacityW} Watts, a ${batteryProfile} battery bank, and inverter ${inverterLabel} (protocol: ${activeProtocolDef.shortName}, rated AC output: ${activeModelProfile.ratedAcWatts}W).
 
 Aggregated Metrics:
 - Total Log Entries: ${logs.length}

@@ -1,9 +1,21 @@
 import React, { useEffect, useState } from 'react';
 import { X, Settings, Battery, Clock, Sliders, ShieldAlert, CheckCircle2, AlertTriangle, RefreshCw, Wifi, Usb, Radio, Lock, Unlock } from 'lucide-react';
 import { apiFetch } from '../lib/api';
+import {
+  PROTOCOLS,
+  DEFAULT_PROTOCOL_ID,
+  DEFAULT_MODEL_ID,
+  getModelsForProtocol,
+  getModelById,
+  getProtocolById,
+  type ProtocolId,
+} from '../lib/inverters';
 
 export interface SystemSettings {
   connectionMethod: 'esp32_wifi' | 'usb_bridge' | 'web_serial' | 'rs485' | 'manual';
+  inverterProtocol: ProtocolId;
+  inverterModelId: string;
+  inverterModel: string;
   batteryType: 'LiFePO4' | 'AGM' | 'Gel' | 'Flooded' | 'User';
   batteryNominalVolts: number;
   batteryCapacityAh: number;
@@ -50,6 +62,9 @@ export interface SystemSettings {
 
 const DEFAULT_SETTINGS: SystemSettings = {
   connectionMethod: 'esp32_wifi',
+  inverterProtocol: DEFAULT_PROTOCOL_ID,
+  inverterModelId: DEFAULT_MODEL_ID,
+  inverterModel: 'PowMr LMV3K24V-H (24V 3000W Hybrid)',
   batteryType: 'LiFePO4',
   batteryNominalVolts: 24,
   batteryCapacityAh: 100,
@@ -378,6 +393,86 @@ export const SettingsModal: React.FC<Props> = ({
         <div className="p-5 space-y-5 text-xs overflow-y-auto flex-1">
           {tab === 'connection' && (
             <section className="space-y-4">
+              {/* Protocol & Model Profile Selector */}
+              <div className="p-3.5 bg-[#12151d] border border-slate-700/80 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-bold uppercase tracking-widest text-yellow-400">
+                    Inverter Protocol &amp; Model Profile
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      className={`text-[9px] font-bold uppercase px-1.5 py-0.5 border ${
+                        getProtocolById(settings.inverterProtocol).status === 'supported'
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                          : 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                      }`}
+                    >
+                      {getProtocolById(settings.inverterProtocol).status}
+                    </span>
+                    {getProtocolById(settings.inverterProtocol).esp32Supported && (
+                      <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 border bg-sky-500/15 text-sky-300 border-sky-500/40">
+                        ESP32 Universal FW
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Protocol Family</span>
+                    <select
+                      value={settings.inverterProtocol}
+                      onChange={(e) => {
+                        const nextProto = e.target.value as ProtocolId;
+                        const models = getModelsForProtocol(nextProto);
+                        const first = models[0];
+                        setSettings((prev) => ({
+                          ...prev,
+                          inverterProtocol: nextProto,
+                          inverterModelId: first ? first.id : prev.inverterModelId,
+                          inverterModel: first ? first.displayName : prev.inverterModel,
+                          batteryNominalVolts: first ? first.nominalVolts : prev.batteryNominalVolts,
+                        }));
+                      }}
+                      className="w-full bg-[#151821] border border-slate-700 px-2.5 py-2 text-slate-200 font-mono"
+                    >
+                      {PROTOCOLS.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.shortName} ({p.defaultBaud} baud){p.status === 'beta' ? ' — Beta' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Model Profile</span>
+                    <select
+                      value={settings.inverterModelId}
+                      onChange={(e) => {
+                        const m = getModelById(e.target.value);
+                        setSettings((prev) => ({
+                          ...prev,
+                          inverterModelId: m.id,
+                          inverterModel: m.displayName,
+                          batteryNominalVolts: m.nominalVolts,
+                        }));
+                      }}
+                      className="w-full bg-[#151821] border border-slate-700 px-2.5 py-2 text-slate-200 font-mono"
+                    >
+                      {getModelsForProtocol(settings.inverterProtocol).map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.displayName}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+                <div className="text-[10px] text-slate-400 font-mono leading-relaxed">
+                  {getProtocolById(settings.inverterProtocol).description}{' '}
+                  <span className="text-slate-300">
+                    ({getProtocolById(settings.inverterProtocol).transport} · Rated {getModelById(settings.inverterModelId).ratedAcWatts}W AC / {getModelById(settings.inverterModelId).nominalVolts}V DC)
+                  </span>
+                </div>
+              </div>
+
               <label className="block">
                 <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Active Connection Method</span>
                 <select

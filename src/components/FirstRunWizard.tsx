@@ -1,6 +1,15 @@
 import React, { useState } from 'react';
 import { Sun, User, Battery, Sparkles, CloudSun, CheckCircle2, ArrowRight, ArrowLeft, MapPin, X } from 'lucide-react';
 import { apiFetch } from '../lib/api';
+import {
+  PROTOCOLS,
+  DEFAULT_PROTOCOL_ID,
+  DEFAULT_MODEL_ID,
+  getModelsForProtocol,
+  getModelById,
+  getProtocolById,
+  type ProtocolId,
+} from '../lib/inverters';
 
 interface FirstRunWizardProps {
   isOpen: boolean;
@@ -15,7 +24,31 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ isOpen, onClose,
 
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
-  const [inverterModel, setInverterModel] = useState('PowMr LMV3K24V-H (24V 3000W)');
+  const [inverterProtocol, setInverterProtocol] = useState<ProtocolId>(DEFAULT_PROTOCOL_ID);
+  const [inverterModelId, setInverterModelId] = useState<string>(DEFAULT_MODEL_ID);
+  const [inverterModel, setInverterModel] = useState('PowMr LMV3K24V-H (24V 3000W Hybrid)');
+
+  const handleProtocolChange = (nextProtocol: ProtocolId) => {
+    setInverterProtocol(nextProtocol);
+    const models = getModelsForProtocol(nextProtocol);
+    if (models.length > 0) {
+      const m = models[0];
+      setInverterModelId(m.id);
+      setInverterModel(m.displayName);
+      setBatteryNominalVolts(m.nominalVolts);
+      setBatteryCapacityAh(m.defaultBatteryAh);
+      setMaxSolarArrayWatts(m.maxPvWatts);
+    }
+  };
+
+  const handleModelChange = (nextModelId: string) => {
+    setInverterModelId(nextModelId);
+    const m = getModelById(nextModelId);
+    setInverterModel(m.displayName);
+    setBatteryNominalVolts(m.nominalVolts);
+    setBatteryCapacityAh(m.defaultBatteryAh);
+    setMaxSolarArrayWatts(m.maxPvWatts);
+  };
 
   const [maxSolarArrayWatts, setMaxSolarArrayWatts] = useState(2600);
   const [batteryType, setBatteryType] = useState<'LiFePO4' | 'Flooded' | 'AGM' | 'Gel' | 'User'>('LiFePO4');
@@ -52,6 +85,8 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ isOpen, onClose,
         body: JSON.stringify({
           username,
           email,
+          inverterProtocol,
+          inverterModelId,
           inverterModel,
           maxSolarArrayWatts,
           batteryType,
@@ -174,8 +209,41 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ isOpen, onClose,
                   className="w-full bg-[#151821] border border-slate-700 px-3 py-2 text-white"
                 />
               </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="block">
+                  <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Inverter Brand / Protocol</span>
+                  <select
+                    value={inverterProtocol}
+                    onChange={(e) => handleProtocolChange(e.target.value as ProtocolId)}
+                    className="w-full bg-[#151821] border border-slate-700 px-3 py-2 text-white"
+                  >
+                    {PROTOCOLS.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.shortName} {p.status === 'beta' ? '(Beta)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block">
+                  <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Model Profile</span>
+                  <select
+                    value={inverterModelId}
+                    onChange={(e) => handleModelChange(e.target.value)}
+                    className="w-full bg-[#151821] border border-slate-700 px-3 py-2 text-white"
+                  >
+                    {getModelsForProtocol(inverterProtocol).map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.displayName}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <p className="text-[10px] text-slate-400">
+                Transport: <span className="text-yellow-400">{getProtocolById(inverterProtocol).transport}</span> — selecting a profile auto-fills recommended defaults for Step 2.
+              </p>
               <label className="block">
-                <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Inverter Model</span>
+                <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Custom Display Label (Optional)</span>
                 <input
                   type="text"
                   value={inverterModel}
