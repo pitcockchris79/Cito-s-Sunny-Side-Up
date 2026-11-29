@@ -12,3 +12,7 @@ __pycache__/
 src-tauri/target/
 firmware/**/.pio/
 firmware/**/include/secrets.h
+DEV*.txt
+dev*.txt
+devlogs/
+*-tindie-review.zip

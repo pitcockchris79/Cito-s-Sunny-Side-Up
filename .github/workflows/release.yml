@@ -54,6 +54,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NO_STRIP: "true"
         with:
+          tauriScript: npm run tauri
           tagName: ${{ github.ref_name }}
           releaseName: "Sunny Side Up ${{ github.ref_name }}"
           releaseBody: "Cross-platform desktop installers (Linux .AppImage/.deb, Windows .msi/.exe, macOS .dmg)."
