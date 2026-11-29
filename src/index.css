@@ -5,6 +5,23 @@
   --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
 }
 
+/* Force native dark form controls & dropdown popups on Linux/Windows/WebKitGTK */
+:root {
+  color-scheme: dark;
+}
+
+select {
+  color-scheme: dark;
+  background-color: #151821;
+  color: #f1f5f9;
+}
+
+select option,
+select optgroup {
+  background-color: #111318;
+  color: #f1f5f9;
+}
+
 @layer utilities {
   /* Dynamic custom slow rotation utility for the solar icon */
   .animate-spin-slow {
