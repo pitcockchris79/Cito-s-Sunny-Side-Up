@@ -4,6 +4,8 @@ A self-hosted solar inverter monitor with AI-powered diagnostics, direct USB cab
 
 Track your PV array output, conversion efficiency, and battery state-of-charge from a local or cloud-synced dashboard. Server-side storage keeps telemetry private on your network, the direct browser **Web Serial link** lets you plug your laptop straight into your inverter via a standard USB printer cable, and the bundled Gemini analyzer turns telemetry logs into plain-English diagnostic and optimization reports.
 
+![Sunny Side Up Live Dashboard Demo](docs/sunny-side-up-demo.gif)
+
 ---
 
 ## ⚡ What Sunny Side Up Does Today
