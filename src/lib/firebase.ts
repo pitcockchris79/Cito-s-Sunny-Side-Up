@@ -2,21 +2,22 @@ import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import { getFirestore } from 'firebase/firestore';
 
-// Configuration injected from firebase-applet-config.json
+// Configuration loaded from Vite env vars (optional — only needed when STORAGE_MODE=firebase)
 const firebaseConfig = {
-  apiKey: "AIzaSyB_LqWARDNhfaSEr-Jonuw1lsXjrbhgCoo",
-  authDomain: "gen-lang-client-0278710933.firebaseapp.com",
-  projectId: "gen-lang-client-0278710933",
-  storageBucket: "gen-lang-client-0278710933.firebasestorage.app",
-  messagingSenderId: "23000042488",
-  appId: "1:23000042488:web:7150380ab6863b5cdfa40d"
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || "demo-api-key",
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || "demo-project.firebaseapp.com",
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || "demo-project",
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || "demo-project.firebasestorage.app",
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || "000000000000",
+  appId: import.meta.env.VITE_FIREBASE_APP_ID || "1:000000000000:web:0000000000000000000000"
 };
 
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 
-// Initialize Firestore with the dedicated database ID
-export const db = getFirestore(app, "ai-studio-d70e38d4-0e5a-4a5f-b263-3badae5b6cde");
+// Initialize Firestore (optional custom database ID via VITE_FIREBASE_DATABASE_ID)
+const firestoreDbId = import.meta.env.VITE_FIREBASE_DATABASE_ID;
+export const db = firestoreDbId ? getFirestore(app, firestoreDbId) : getFirestore(app);
 
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({

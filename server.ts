@@ -291,7 +291,7 @@ app.post("/api/debug/compare", requireAuth, (req, res) => {
 app.post("/api/debug/fetch-esp32", requireAuth, async (req, res) => {
   try {
     const rawHost = String(req.body?.esp32Host || "").trim();
-    if (!rawHost) return res.status(400).json({ error: "Provide an ESP32 IP or URL (e.g. 192.168.0.176)." });
+    if (!rawHost) return res.status(400).json({ error: "Provide an ESP32 IP or URL (e.g. 192.168.1.145)." });
     const base = /^https?:\/\//i.test(rawHost) ? rawHost.replace(/\/+$/, "") : `http://${rawHost.replace(/\/+$/, "")}`;
     const r = await fetch(`${base}/api/debug/raw`, { signal: AbortSignal.timeout(4000) });
     if (!r.ok) return res.status(502).json({ error: `ESP32 returned HTTP ${r.status}` });

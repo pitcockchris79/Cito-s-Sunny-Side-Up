@@ -61,7 +61,7 @@ static const uint32_t RTC_WDT_MAGIC_VAL = 0x57445431;
 Preferences prefs;
 String cfgWifiSsid;
 String cfgWifiPass;
-String cfgServerBase; // e.g. http://192.168.0.101:3100
+String cfgServerBase; // e.g. http://192.168.1.100:3100
 String cfgApiToken;
 String cfgOtaPass;
 String cfgProtocol;   // "powmr_srne" (default) | "voltronic_qpigs"

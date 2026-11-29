@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { X, Settings, Battery, Clock, Sliders, ShieldAlert, CheckCircle2, AlertTriangle, RefreshCw, Wifi, Usb, Radio, Lock, Unlock } from 'lucide-react';
 import { apiFetch } from '../lib/api';
+import { DarkSelect } from './DarkSelect';
 import {
   PROTOCOLS,
   DEFAULT_PROTOCOL_ID,
@@ -161,7 +162,7 @@ export const SettingsModal: React.FC<Props> = ({
     sampleRawFrame: string;
   } | null>(null);
   const [rawInput, setRawInput] = useState('');
-  const [esp32Host, setEsp32Host] = useState('192.168.0.176');
+  const [esp32Host, setEsp32Host] = useState('');
   const [comparingRaw, setComparingRaw] = useState(false);
   const [compareResult, setCompareResult] = useState<{
     ok: boolean;
@@ -513,7 +514,7 @@ export const SettingsModal: React.FC<Props> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <label className="block">
                     <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Protocol Family</span>
-                    <select
+                    <DarkSelect
                       value={settings.inverterProtocol}
                       onChange={(e) => {
                         const nextProto = e.target.value as ProtocolId;
@@ -535,11 +536,11 @@ export const SettingsModal: React.FC<Props> = ({
                           {p.shortName} ({p.defaultBaud} baud){p.status === 'beta' ? ' — Beta' : ''}
                         </option>
                       ))}
-                    </select>
+                    </DarkSelect>
                   </label>
                   <label className="block">
                     <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Model Profile</span>
-                    <select
+                    <DarkSelect
                       value={settings.inverterModelId}
                       onChange={(e) => {
                         const m = getModelById(e.target.value);
@@ -557,7 +558,7 @@ export const SettingsModal: React.FC<Props> = ({
                           {m.displayName}
                         </option>
                       ))}
-                    </select>
+                    </DarkSelect>
                   </label>
                 </div>
                 <div className="text-[10px] text-slate-400 font-mono leading-relaxed">
@@ -603,7 +604,7 @@ export const SettingsModal: React.FC<Props> = ({
                           type="text"
                           value={esp32Host}
                           onChange={(e) => setEsp32Host(e.target.value)}
-                          placeholder="ESP32 IP (e.g. 192.168.0.176)"
+                          placeholder="ESP32 IP (e.g. 192.168.1.145)"
                           className="flex-1 min-w-[160px] bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200"
                         />
                         <button
@@ -694,7 +695,7 @@ export const SettingsModal: React.FC<Props> = ({
 
               <label className="block">
                 <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Active Connection Method</span>
-                <select
+                <DarkSelect
                   value={settings.connectionMethod}
                   onChange={(e) => update('connectionMethod', e.target.value as SystemSettings['connectionMethod'])}
                   className="w-full bg-[#151821] border border-slate-700 px-2.5 py-2 text-slate-200 font-mono"
@@ -704,13 +705,13 @@ export const SettingsModal: React.FC<Props> = ({
                   <option value="web_serial">Browser Web Serial (Direct USB-B)</option>
                   <option value="rs485">RS485 / Modbus RTU Dongle</option>
                   <option value="manual">Manual Entry Only</option>
-                </select>
+                </DarkSelect>
                 <FieldHint>Choose how telemetry is ingested into Sunny Side Up. Wireless ESP32-S3 POSTs directly to this server over Wi-Fi.</FieldHint>
               </label>
 
               <div className="p-3.5 bg-[#151821] border border-slate-800 space-y-1.5 font-mono text-[10px]">
                 <div className="text-emerald-400 font-bold uppercase tracking-wider">Wireless Telemetry Endpoint Ready</div>
-                <div className="text-slate-300">POST Endpoint: <span className="text-yellow-400">http://192.168.0.101:3100/api/logs</span></div>
+                <div className="text-slate-300">POST Endpoint: <span className="text-yellow-400">http://192.168.1.100:3100/api/logs</span></div>
                 <div className="text-slate-400">ESP32-S3 Fallback AP: <span className="text-slate-200">SunnySideUp-ESP32</span> (http://192.168.4.1/)</div>
               </div>
 
@@ -751,7 +752,7 @@ export const SettingsModal: React.FC<Props> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <label className="block">
                   <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Battery Type</span>
-                  <select
+                  <DarkSelect
                     value={settings.batteryType}
                     onChange={(e) => update('batteryType', e.target.value as SystemSettings['batteryType'])}
                     className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
@@ -761,12 +762,12 @@ export const SettingsModal: React.FC<Props> = ({
                     <option value="Gel">Gel</option>
                     <option value="Flooded">Flooded Lead Acid</option>
                     <option value="User">User / Custom</option>
-                  </select>
+                  </DarkSelect>
                   <FieldHint>Chemistry of your battery bank (used for dashboard health &amp; charge recommendations).</FieldHint>
                 </label>
                 <label className="block">
                   <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Nominal Bank Voltage</span>
-                  <select
+                  <DarkSelect
                     value={settings.batteryNominalVolts}
                     onChange={(e) => update('batteryNominalVolts', Number(e.target.value))}
                     className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
@@ -774,7 +775,7 @@ export const SettingsModal: React.FC<Props> = ({
                     <option value={12}>12V</option>
                     <option value={24}>24V</option>
                     <option value={48}>48V</option>
-                  </select>
+                  </DarkSelect>
                   <FieldHint>Nominal DC voltage of your battery bank (24V for PowMr LMV3K24V-H).</FieldHint>
                 </label>
                 <label className="block">
@@ -844,7 +845,7 @@ export const SettingsModal: React.FC<Props> = ({
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <label className="block">
                       <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Provider</span>
-                      <select
+                      <DarkSelect
                         value={settings.weatherProvider}
                         onChange={(e) => update('weatherProvider', e.target.value as SystemSettings['weatherProvider'])}
                         className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
@@ -852,7 +853,7 @@ export const SettingsModal: React.FC<Props> = ({
                         <option value="open-meteo">Open-Meteo (Free, No Key)</option>
                         <option value="openweathermap">OpenWeatherMap (API Key)</option>
                         <option value="disabled">Disabled</option>
-                      </select>
+                      </DarkSelect>
                       <FieldHint>Open-Meteo includes free hourly solar W/m² &amp; cloud cover.</FieldHint>
                     </label>
                     <label className="block">
@@ -901,7 +902,7 @@ export const SettingsModal: React.FC<Props> = ({
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <label className="block">
                       <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Text &amp; UI Scale</span>
-                      <select
+                      <DarkSelect
                         value={settings.uiScale}
                         onChange={(e) => update('uiScale', e.target.value as SystemSettings['uiScale'])}
                         className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
@@ -909,12 +910,12 @@ export const SettingsModal: React.FC<Props> = ({
                         <option value="normal">100% (Standard)</option>
                         <option value="large">115% (Large Text)</option>
                         <option value="xlarge">130% (Extra Large)</option>
-                      </select>
+                      </DarkSelect>
                       <FieldHint>Scales all fonts, cards, and buttons proportionally.</FieldHint>
                     </label>
                     <label className="block">
                       <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Page Width</span>
-                      <select
+                      <DarkSelect
                         value={settings.pageWidth}
                         onChange={(e) => update('pageWidth', e.target.value as SystemSettings['pageWidth'])}
                         className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
@@ -922,7 +923,7 @@ export const SettingsModal: React.FC<Props> = ({
                         <option value="standard">Standard (1280px)</option>
                         <option value="wide">Wide (1600px)</option>
                         <option value="full">Full Screen (100%)</option>
-                      </select>
+                      </DarkSelect>
                       <FieldHint>Great for ultrawide monitors or kiosk screens.</FieldHint>
                     </label>
                     <label className="flex items-start gap-2.5 p-2.5 bg-[#151821] border border-slate-800 cursor-pointer self-end">
@@ -969,7 +970,7 @@ export const SettingsModal: React.FC<Props> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <label className="block">
                   <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Output Source Priority (0xE204)</span>
-                  <select
+                  <DarkSelect
                     value={settings.outputSourcePriority}
                     onChange={(e) => update('outputSourcePriority', Number(e.target.value))}
                     className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
@@ -977,12 +978,12 @@ export const SettingsModal: React.FC<Props> = ({
                     <option value={0}>0 — Solar First (SOL)</option>
                     <option value={1}>1 — Utility First (UTI)</option>
                     <option value={2}>2 — SBU (Solar → Battery → Utility)</option>
-                  </select>
+                  </DarkSelect>
                   <FieldHint>Decides which power source feeds your AC loads first.</FieldHint>
                 </label>
                 <label className="block">
                   <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Charger Source Priority (0xE20F)</span>
-                  <select
+                  <DarkSelect
                     value={settings.chargerSourcePriority}
                     onChange={(e) => update('chargerSourcePriority', Number(e.target.value))}
                     className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
@@ -991,7 +992,7 @@ export const SettingsModal: React.FC<Props> = ({
                     <option value={1}>1 — Utility First</option>
                     <option value={2}>2 — Solar + Utility (SNU)</option>
                     <option value={3}>3 — Only Solar (OSO)</option>
-                  </select>
+                  </DarkSelect>
                   <FieldHint>Controls whether the battery charges from PV, grid AC, or both.</FieldHint>
                 </label>
                 <label className="block">
@@ -1035,38 +1036,38 @@ export const SettingsModal: React.FC<Props> = ({
                 </label>
                 <label className="block">
                   <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">AC Input Voltage Range (0xE206)</span>
-                  <select
+                  <DarkSelect
                     value={settings.acInputRange}
                     onChange={(e) => update('acInputRange', Number(e.target.value))}
                     className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
                   >
                     <option value={0}>0 — APL (Wide Appliance Range)</option>
                     <option value={1}>1 — UPS (Tight Computer / UPS Range)</option>
-                  </select>
+                  </DarkSelect>
                   <FieldHint>UPS transfers faster for sensitive electronics; APL tolerates wider grid swings.</FieldHint>
                 </label>
                 <label className="block">
                   <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">AC Output Voltage (V, 0xE208)</span>
-                  <select
+                  <DarkSelect
                     value={settings.acOutputVolts}
                     onChange={(e) => update('acOutputVolts', Number(e.target.value))}
                     className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
                   >
                     <option value={110}>110 V</option>
                     <option value={120}>120 V</option>
-                  </select>
+                  </DarkSelect>
                   <FieldHint>Nominal AC output voltage produced while inverting.</FieldHint>
                 </label>
                 <label className="block">
                   <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">AC Output Frequency (Hz, 0xE209)</span>
-                  <select
+                  <DarkSelect
                     value={settings.acOutputFreqHz}
                     onChange={(e) => update('acOutputFreqHz', Number(e.target.value))}
                     className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
                   >
                     <option value={50}>50 Hz</option>
                     <option value={60}>60 Hz</option>
-                  </select>
+                  </DarkSelect>
                   <FieldHint>North American standard is 60 Hz.</FieldHint>
                 </label>
               </div>
