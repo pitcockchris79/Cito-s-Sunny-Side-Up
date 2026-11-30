@@ -1596,9 +1596,11 @@ export default function App() {
             description={latestLog
               ? (linkStatus?.batteryOnly
                   ? 'NOT REPORTED BY THIS UNIT\'S USB PORT'
-                  : ((latestLog.solarVolts || latestLog.solarWatts)
-                    ? `V: ${(latestLog.solarVolts ?? 0).toFixed(1)}V  ·  A: ${(latestLog.solarAmps ?? 0).toFixed(2)}A`
-                    : 'NO PV INPUT DETECTED'))
+                  : ((latestLog.solarVolts ?? 0) > 5 && (latestLog.solarAmps ?? 0) === 0 && (latestLog.solarWatts ?? 0) === 0)
+                    ? `${(latestLog.solarVolts ?? 0).toFixed(1)}V  ·  Standby (Voc)`
+                    : ((latestLog.solarVolts || latestLog.solarWatts)
+                      ? `V: ${(latestLog.solarVolts ?? 0).toFixed(1)}V  ·  A: ${(latestLog.solarAmps ?? 0).toFixed(2)}A`
+                      : 'NO PV INPUT DETECTED'))
               : "NO READINGS REGISTERED"}
           >
             <div className="flex justify-between items-baseline text-xs text-slate-400">
@@ -1657,9 +1659,17 @@ export default function App() {
               iconBg="bg-yellow-500/10"
               description={
                 latestLog
-                  ? `BANK STATUS: ${latestLog.batteryAmps !== undefined
-                      ? (latestLog.batteryAmps < -0.2 ? 'CHARGING' : latestLog.batteryAmps > 0.2 ? 'DRAINING' : 'IDLE')
-                      : (latestLog.solarWatts > (latestLog.inverterWatts + 150) ? 'CHARGING' : latestLog.solarWatts < latestLog.inverterWatts ? 'DRAINING' : 'STANDBY')}`
+                  ? (() => {
+                      const dispA = typeof latestLog.extra?.batteryDisplayAmps === 'number'
+                        ? latestLog.extra.batteryDisplayAmps
+                        : (latestLog.batteryAmps !== undefined ? -latestLog.batteryAmps : undefined);
+                      if (dispA !== undefined) {
+                        if (dispA > 0.2) return 'BANK STATUS: BATTERY CHARGING (+)';
+                        if (dispA < -0.2) return 'BANK STATUS: BATTERY DISCHARGING (-)';
+                        return 'BANK STATUS: IDLE';
+                      }
+                      return `BANK STATUS: ${latestLog.solarWatts > (latestLog.inverterWatts + 150) ? 'BATTERY CHARGING (+)' : latestLog.solarWatts < latestLog.inverterWatts ? 'BATTERY DISCHARGING (-)' : 'STANDBY'}`;
+                    })()
                   : 'NO INVERTER DATA - BRIDGE NOT REPORTING'
               }
             >
@@ -1677,13 +1687,17 @@ export default function App() {
               </div>
               <div className="flex justify-between items-baseline text-xs text-slate-400 mt-1.5">
                 <span className="uppercase text-[10px] font-semibold">BANK CURRENT:</span>
-                <span className="font-extrabold text-sm text-white">
-                  {latestLog?.batteryAmps !== undefined
-                    ? (Math.abs(latestLog.batteryAmps) < 0.2
-                        ? 'IDLE'
-                        : `${latestLog.batteryAmps < 0 ? 'CHARGING' : 'DISCHARGING'} ${Math.abs(latestLog.batteryAmps).toFixed(1)} A`)
-                    : '--'}
-                </span>
+                {(() => {
+                  const dispA = typeof latestLog?.extra?.batteryDisplayAmps === 'number'
+                    ? latestLog.extra.batteryDisplayAmps
+                    : (latestLog?.batteryAmps !== undefined ? -latestLog.batteryAmps : undefined);
+                  if (dispA === undefined) return <span className="font-extrabold text-sm text-white">--</span>;
+                  if (Math.abs(dispA) < 0.2) return <span className="font-extrabold text-sm text-slate-400">IDLE (0.0 A)</span>;
+                  if (dispA > 0) {
+                    return <span className="font-extrabold text-sm text-emerald-400">CHARGING (+{dispA.toFixed(1)} A)</span>;
+                  }
+                  return <span className="font-extrabold text-sm text-amber-400">DISCHARGING (-{Math.abs(dispA).toFixed(1)} A)</span>;
+                })()}
               </div>
               <div className="flex justify-between items-baseline text-xs text-slate-400 mt-1.5">
                 <span className="uppercase text-[10px] font-semibold">HEATSINK:</span>

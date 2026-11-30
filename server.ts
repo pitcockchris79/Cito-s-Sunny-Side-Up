@@ -22,6 +22,7 @@ import {
   buildExpectedSpec,
   compareRawAgainstExpected,
 } from "./server/drivers/index.js";
+import { sanitizeIngestedLog } from "./server/ingestion.js";
 
 const envFiles = ['.env.local', '.env'].filter(p => fs.existsSync(path.resolve(process.cwd(), p)));
 if (envFiles.length > 0) {
@@ -724,18 +725,20 @@ app.post("/api/logs", requireAuth, (req, res) => {
         cachedCond.includes('rain') || cachedCond.includes('snow') || cachedCond.includes('thunder') ? 'rainy' :
         undefined;
 
-      const enriched = logs.map((l: any) => {
-        const eff = Number(l?.efficiency);
-        const safeEff = Number.isFinite(eff) ? Math.max(0, Math.min(98, eff)) : 0;
-        const curW = String(l?.weather || '').toLowerCase();
-        return {
-          ...l,
-          efficiency: safeEff,
-          weather: (!curW || curW === 'unknown') && mappedWeather ? mappedWeather : l.weather,
-        };
-      });
-      storage.upsertLogs(enriched);
-      return res.json({ ok: true, count: enriched.length });
+      const enriched: any[] = [];
+      let dropped = 0;
+      for (const l of logs) {
+        const resSan = sanitizeIngestedLog(l, mappedWeather);
+        if (resSan.action === 'drop' || !resSan.entry) {
+          dropped++;
+        } else {
+          enriched.push(resSan.entry);
+        }
+      }
+      if (enriched.length > 0) {
+        storage.upsertLogs(enriched);
+      }
+      return res.json({ ok: true, count: enriched.length, dropped });
     }
     res.json({ ok: true, count: logs.length, note: "Cloud/Firestore mode active" });
   } catch (err: any) {

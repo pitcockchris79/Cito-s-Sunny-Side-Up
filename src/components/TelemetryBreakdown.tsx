@@ -30,10 +30,17 @@ const num = (v: any, unit: string, digits = 1): string => {
   return `${v.toFixed(digits)}${unit}`;
 };
 
-const current = (v: any): string => {
-  if (v === undefined || v === null || typeof v !== 'number' || !isFinite(v)) return '--';
-  if (Math.abs(v) < 0.2) return 'IDLE';
-  return `${v < 0 ? 'CHARGING' : 'DISCHARGING'} ${Math.abs(v).toFixed(1)} A`;
+const formatBatteryFlow = (rawAmps: any, displayAmps?: any): { text: string; accent?: string } => {
+  const normalized =
+    typeof displayAmps === 'number' && isFinite(displayAmps)
+      ? displayAmps
+      : (typeof rawAmps === 'number' && isFinite(rawAmps) ? -rawAmps : null);
+  if (normalized === null) return { text: '--' };
+  if (Math.abs(normalized) < 0.2) return { text: 'IDLE (0.0 A)', accent: 'text-slate-400' };
+  if (normalized > 0) {
+    return { text: `Battery Charging (+${normalized.toFixed(1)} A)`, accent: 'text-emerald-400' };
+  }
+  return { text: `Battery Discharging (-${Math.abs(normalized).toFixed(1)} A)`, accent: 'text-amber-400' };
 };
 
 const Row: React.FC<{ label: string; value: string; accent?: string; valueClass?: string }> = ({ label, value, accent, valueClass }) => (
@@ -150,7 +157,19 @@ export const TelemetryBreakdown: React.FC<Props> = ({ log, logs = [] }) => {
       <Panel title="PV Array" tag="DC INPUT" accent="bg-yellow-500/10 text-yellow-500 border-yellow-500/20">
         <Row label="WATTS IN" value={num(pvWatts, ' W', 0)} />
         <Row label="AMPS IN" value={num(pvAmps, ' A', 2)} />
-        <Row label="VOLTS IN" value={num(pvVolts, ' V', 1)} />
+        <Row
+          label="VOLTS IN"
+          value={
+            typeof pvVolts === 'number' && isFinite(pvVolts) && pvVolts > 5 && (pvAmps ?? 0) === 0 && (pvWatts ?? 0) === 0
+              ? `${pvVolts.toFixed(1)} V · Standby (Voc)`
+              : num(pvVolts, ' V', 1)
+          }
+          accent={
+            typeof pvVolts === 'number' && isFinite(pvVolts) && pvVolts > 5 && (pvAmps ?? 0) === 0 && (pvWatts ?? 0) === 0
+              ? 'text-amber-300'
+              : undefined
+          }
+        />
         <Row label="WATTS TO BATTERY" value={num(extra.pvToBatteryWatts, ' W', 0)} />
         <Row label="AMPS TO BATTERY" value={num(extra.pvToBatteryAmps, ' A', 2)} />
         <Row label="VOLTS TO BATTERY" value={num(extra.pvToBatteryVolts, ' V', 1)} />
@@ -164,10 +183,18 @@ export const TelemetryBreakdown: React.FC<Props> = ({ log, logs = [] }) => {
           accent={battVolts !== undefined && battVolts !== null ? 'text-yellow-400' : undefined}
           valueClass="text-lg font-extrabold"
         />
-        <Row label="CURRENT" value={current(battAmps)} />
+        <Row
+          label="CURRENT"
+          value={formatBatteryFlow(battAmps, extra.batteryDisplayAmps).text}
+          accent={formatBatteryFlow(battAmps, extra.batteryDisplayAmps).accent}
+        />
         <Row label="STATE OF CHARGE" value={num(log.batterySoC, ' %', 0)} />
         <Row label="BATTERY USED KWH" value={num(extra.batteryUsedKwh, ' kWh', 3)} />
-        <Row label="CHARGE CURRENT" value={current(extra.batteryChargeAmps ?? battAmps)} />
+        <Row
+          label="CHARGE CURRENT"
+          value={formatBatteryFlow(extra.batteryChargeAmps ?? battAmps, extra.batteryDisplayAmps).text}
+          accent={formatBatteryFlow(extra.batteryChargeAmps ?? battAmps, extra.batteryDisplayAmps).accent}
+        />
         <Row
           label="EST. BANK CAPACITY"
           value={
