@@ -1202,6 +1202,112 @@ void handleApiDebugRaw() {
   web.send(200, "application/json", out);
 }
 
+static bool runUart2LoopbackAtBaud(uint32_t baud) {
+  InvSerial.end();
+  delay(10);
+  InvSerial.begin(baud, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
+  delay(15);
+  while (InvSerial.available()) InvSerial.read();
+
+  char pattern[32];
+  snprintf(pattern, sizeof(pattern), "SSU_LOOP_%lu\n", (unsigned long)baud);
+  InvSerial.print(pattern);
+  InvSerial.flush();
+
+  char rx[48];
+  size_t n = 0;
+  uint32_t deadline = millis() + 260;
+  while (millis() < deadline && n + 1 < sizeof(rx)) {
+    if (InvSerial.available()) {
+      char c = (char)InvSerial.read();
+      rx[n++] = c;
+      if (c == '\n') break;
+    } else {
+      delay(2);
+    }
+  }
+  rx[n] = '\0';
+  return strcmp(rx, pattern) == 0;
+}
+
+void handleApiSelfTest() {
+  esp_task_wdt_reset();
+  bool runLoopback = (web.arg("loopback") != "0");
+
+  // 1. LittleFS write/read/delete integrity check
+  bool fsOk = false;
+  File f = LittleFS.open("/_qa_test.tmp", "w");
+  if (f) {
+    f.print("SSU_QA_OK");
+    f.close();
+    File r = LittleFS.open("/_qa_test.tmp", "r");
+    if (r) {
+      String content = r.readString();
+      r.close();
+      fsOk = (content == "SSU_QA_OK");
+    }
+    LittleFS.remove("/_qa_test.tmp");
+  }
+
+  // 2. NVS Preferences read/write check
+  bool nvsOk = false;
+  if (prefs.begin("ssu_qa", false)) {
+    uint32_t magic = 0x53535531;
+    prefs.putUInt("qa_magic", magic);
+    nvsOk = (prefs.getUInt("qa_magic", 0) == magic);
+    prefs.end();
+  }
+
+  // 3. Wi-Fi AP & USB-OTG Host check
+  bool apOk = (WiFi.softAPIP() != IPAddress(0, 0, 0, 0));
+  bool usbHostInit = (usbClient != nullptr);
+
+  // 4. Multi-baud UART2 TX(IO17) <-> RX(IO18) hardware loopback check
+  bool lb2400 = false, lb9600 = false, lb19200 = false;
+  if (runLoopback) {
+    lb2400  = runUart2LoopbackAtBaud(2400);
+    lb9600  = runUart2LoopbackAtBaud(9600);
+    lb19200 = runUart2LoopbackAtBaud(19200);
+    // Restore active inverter baud rate
+    InvSerial.end();
+    delay(10);
+    InvSerial.begin(cfgBaud, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
+  }
+
+  bool loopbackAllOk = !runLoopback || (lb2400 && lb9600 && lb19200);
+  bool allOk = fsOk && nvsOk && apOk && usbHostInit && loopbackAllOk;
+
+  JsonDocument doc;
+  doc["ok"] = allOk;
+  doc["mac"] = WiFi.macAddress();
+  doc["staIp"] = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : "Disconnected";
+  doc["apIp"] = WiFi.softAPIP().toString();
+  doc["protocol"] = cfgProtocol;
+  doc["baud"] = cfgBaud;
+  doc["freeHeap"] = (uint32_t)ESP.getFreeHeap();
+  doc["usbReady"] = (bool)usbReady;
+  doc["inverterOnline"] = inverterOnline;
+
+  JsonObject checks = doc["checks"].to<JsonObject>();
+  checks["littlefs"] = fsOk;
+  checks["nvs"] = nvsOk;
+  checks["wifiAp"] = apOk;
+  checks["usbHostInit"] = usbHostInit;
+  checks["loopbackTested"] = runLoopback;
+  if (runLoopback) {
+    JsonObject lb = checks["uartLoopback"].to<JsonObject>();
+    lb["2400"] = lb2400;
+    lb["9600"] = lb9600;
+    lb["19200"] = lb19200;
+  }
+
+  String out;
+  serializeJson(doc, out);
+  sysLog("[QA] Self-test complete: ok=%s (fs=%d nvs=%d ap=%d usb=%d lb=%d/%d/%d)",
+         allOk ? "PASS" : "FAIL", fsOk, nvsOk, apOk, usbHostInit, lb2400, lb9600, lb19200);
+  web.send(allOk ? 200 : 500, "application/json", out);
+}
+
 void handleApiStatus() {
   uint32_t now = millis();
   uint32_t cooldownRemSec = (rtcWdtCooldownActive && now < WDT_REBOOT_COOLDOWN_MS)
@@ -1322,6 +1428,7 @@ void setup() {
   web.on("/update", HTTP_POST, handleOtaDone, handleOtaUpload);
   web.on("/api/latest", handleApiLatest);
   web.on("/api/debug/raw", handleApiDebugRaw);
+  web.on("/api/test/selftest", handleApiSelfTest);
   web.on("/api/status", handleApiStatus);
   web.on("/api/config", HTTP_GET, handleApiConfigGet);
   web.on("/api/config", HTTP_POST, handleApiConfigPost);

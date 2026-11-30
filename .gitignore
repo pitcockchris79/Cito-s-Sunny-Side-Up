@@ -16,3 +16,4 @@ DEV*.txt
 dev*.txt
 devlogs/
 *-tindie-review.zip
+qa_log.csv
