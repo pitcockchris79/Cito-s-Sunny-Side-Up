@@ -195,6 +195,34 @@ const generateSeedData = () => {
 const discovery = new LanDiscoveryService(PORT);
 discovery.start();
 
+// Auto-connect to any discovered ESP32-S3 bridge on the same LAN:
+// If this server isn't already receiving direct POST /api/logs pushes from the ESP32
+// (e.g. a second laptop/desktop/Docker host on the same Wi-Fi), automatically pull
+// http://<bridge-ip>/api/latest every 5s so telemetry appears with zero configuration.
+let lastDirectPushMs = 0;
+let lastAutoPulledId = "";
+if (storage.mode === 'local') {
+  setInterval(async () => {
+    if (Date.now() - lastDirectPushMs < 12_000) return; // already getting direct pushes
+    const bridges = discovery.getDiscoveredBridges();
+    if (bridges.length === 0) return;
+    const bridge = bridges.find((b) => b.online) || bridges[0];
+    try {
+      const r = await fetch(`http://${bridge.ip}/api/latest`, { signal: AbortSignal.timeout(3000) });
+      if (!r.ok) return;
+      const latest: any = await r.json();
+      if (!latest || typeof latest !== 'object' || !latest.id || latest.id === lastAutoPulledId) return;
+      const resSan = sanitizeIngestedLog(latest);
+      if (resSan.action === 'keep' && resSan.entry) {
+        storage.upsertLogs([resSan.entry as any]);
+        lastAutoPulledId = String(latest.id);
+      }
+    } catch {
+      // ignore transient LAN hiccups
+    }
+  }, 5000);
+}
+
 // Public Health endpoint
 app.get("/api/health", (req, res) => {
   res.json({
@@ -732,6 +760,7 @@ app.post("/api/logs", requireAuth, (req, res) => {
       return res.status(400).json({ error: "Invalid payload: 'logs' must be an array." });
     }
     if (storage.mode === 'local') {
+      lastDirectPushMs = Date.now();
       // Auto-tag incoming logs with cached Open-Meteo weather condition if omitted/unknown
       const cachedCond = weatherCache?.payload?.current?.condition?.toLowerCase() || '';
       const mappedWeather =
