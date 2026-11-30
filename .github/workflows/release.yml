@@ -57,7 +57,18 @@ jobs:
           tauriScript: npm run tauri
           tagName: ${{ github.ref_name }}
           releaseName: "Sunny Side Up ${{ github.ref_name }}"
-          releaseBody: "Cross-platform desktop installers (Linux .AppImage/.deb, Windows .msi/.exe, macOS .dmg)."
+          releaseBody: |
+            ### Quick Start (Desktop)
+            Download the installer for your OS below (`.exe`/`.msi` for Windows, `.dmg` for macOS, `.deb`/`.AppImage` for Linux) and launch **Sunny Side Up**.
+
+            ### Quick Start (Docker One-Liner)
+            ```bash
+            docker run -d --name sunny-side-up --restart unless-stopped --network host -v sunny-data:/app/data ghcr.io/pitcockchris79/cito-s-sunny-side-up:latest
+            ```
+            *(Using `--network host` enables automatic LAN ESP32-S3 discovery on UDP port `41337`; alternatively use `-p 3100:3100 -p 41337:41337/udp`.)*
+
+            ### ESP32-S3 Auto-Pairing
+            Plug the ESP32-S3 into your inverter, join Wi-Fi `SunnySideUp-ESP32`, enter your home Wi-Fi name & password at `http://192.168.4.1/setup` (leave Server URL blank for automatic discovery), and hit **Save & Reboot**.
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}

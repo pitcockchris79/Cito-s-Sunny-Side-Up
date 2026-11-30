@@ -163,6 +163,15 @@ export const SettingsModal: React.FC<Props> = ({
   } | null>(null);
   const [rawInput, setRawInput] = useState('');
   const [esp32Host, setEsp32Host] = useState('');
+  const [discoveredServerUrl, setDiscoveredServerUrl] = useState<string>('');
+  const [discoveredBridges, setDiscoveredBridges] = useState<Array<{
+    ip: string;
+    protocol: string;
+    baud: number;
+    transport: string;
+    online: boolean;
+    lastSeenAt: string;
+  }>>([]);
   const [comparingRaw, setComparingRaw] = useState(false);
   const [compareResult, setCompareResult] = useState<{
     ok: boolean;
@@ -267,6 +276,18 @@ export const SettingsModal: React.FC<Props> = ({
       .then((data) => {
         if (data && data.settings) {
           setSettings((prev) => ({ ...prev, ...data.settings }));
+        }
+      })
+      .catch(() => {});
+    apiFetch('/api/discovery/bridges')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.serverUrl) setDiscoveredServerUrl(d.serverUrl);
+        if (Array.isArray(d?.bridges)) {
+          setDiscoveredBridges(d.bridges);
+          if (d.bridges.length > 0 && d.bridges[0].ip) {
+            setEsp32Host(d.bridges[0].ip);
+          }
         }
       })
       .catch(() => {});
@@ -709,10 +730,57 @@ export const SettingsModal: React.FC<Props> = ({
                 <FieldHint>Choose how telemetry is ingested into Sunny Side Up. Wireless ESP32-S3 POSTs directly to this server over Wi-Fi.</FieldHint>
               </label>
 
-              <div className="p-3.5 bg-[#151821] border border-slate-800 space-y-1.5 font-mono text-[10px]">
-                <div className="text-emerald-400 font-bold uppercase tracking-wider">Wireless Telemetry Endpoint Ready</div>
-                <div className="text-slate-300">POST Endpoint: <span className="text-yellow-400">http://192.168.1.100:3100/api/logs</span></div>
-                <div className="text-slate-400">ESP32-S3 Fallback AP: <span className="text-slate-200">SunnySideUp-ESP32</span> (http://192.168.4.1/)</div>
+              <div className="p-3.5 bg-[#151821] border border-slate-800 space-y-2 font-mono text-[10px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-emerald-400 font-bold uppercase tracking-wider">Auto-Discovery &amp; Wireless Endpoint Ready</span>
+                  <span className="text-[9px] px-1.5 py-0.5 bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 uppercase">UDP :41337 Active</span>
+                </div>
+                <div className="text-slate-300">
+                  Server LAN URL: <span className="text-yellow-400">{discoveredServerUrl ? `${discoveredServerUrl}/api/logs` : `${window.location.origin}/api/logs`}</span>
+                </div>
+                <div className="text-slate-400">
+                  Zero-Config Pairing: ESP32-S3 bridges automatically find this server on your LAN (fallback AP: <span className="text-slate-200">SunnySideUp-ESP32</span> at http://192.168.4.1/setup).
+                </div>
+                {discoveredBridges.length > 0 ? (
+                  <div className="pt-2 border-t border-slate-800 space-y-1.5">
+                    <div className="text-[9px] font-bold uppercase text-sky-400">Discovered ESP32-S3 Bridges on LAN ({discoveredBridges.length})</div>
+                    {discoveredBridges.map((b) => (
+                      <div key={b.ip} className="flex flex-wrap items-center justify-between gap-2 p-2 bg-[#0d1016] border border-slate-800">
+                        <div>
+                          <span className="text-white font-bold">{b.ip}</span>
+                          <span className="text-slate-400 ml-2">{b.protocol} · {b.transport}</span>
+                          <span className={`ml-2 px-1 py-0.5 text-[9px] uppercase ${b.online ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'}`}>
+                            {b.online ? 'Inverter Online' : 'Waiting for Inverter'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <a
+                            href={`http://${b.ip}/setup`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 uppercase"
+                          >
+                            Setup
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEsp32Host(b.ip);
+                              setShowRawDebug(true);
+                            }}
+                            className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-yellow-300 uppercase cursor-pointer"
+                          >
+                            Inspect Raw
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="text-[9px] text-slate-500 pt-1">
+                    Listening for ESP32-S3 auto-discovery beacons on UDP port 41337...
+                  </div>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1">

@@ -5,6 +5,7 @@ services:
     restart: unless-stopped
     ports:
       - "3100:3100"
+      - "41337:41337/udp"
     environment:
       - NODE_ENV=production
       - STORAGE_MODE=local

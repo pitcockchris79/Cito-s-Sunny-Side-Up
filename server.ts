@@ -23,6 +23,7 @@ import {
   compareRawAgainstExpected,
 } from "./server/drivers/index.js";
 import { sanitizeIngestedLog } from "./server/ingestion.js";
+import { LanDiscoveryService, DISCOVERY_UDP_PORT, detectLanIpv4 } from "./server/discovery.js";
 
 const envFiles = ['.env.local', '.env'].filter(p => fs.existsSync(path.resolve(process.cwd(), p)));
 if (envFiles.length > 0) {
@@ -190,12 +191,27 @@ const generateSeedData = () => {
   );
 };
 
+// LAN UDP Auto-Discovery service (responds to ESP32 SSU_DISCOVER broadcasts on port 41337)
+const discovery = new LanDiscoveryService(PORT);
+discovery.start();
+
 // Public Health endpoint
 app.get("/api/health", (req, res) => {
   res.json({
     ok: true,
     mode: storageMode === 'local' ? 'local' : 'firebase',
     ts: new Date().toISOString(),
+  });
+});
+
+// Auto-discovered ESP32-S3 bridges & server LAN URL (public for setup wizard/UI)
+app.get("/api/discovery/bridges", (_req, res) => {
+  res.json({
+    serverUrl: discovery.getServerUrl(),
+    lanIp: detectLanIpv4(),
+    port: PORT,
+    udpPort: DISCOVERY_UDP_PORT,
+    bridges: discovery.getDiscoveredBridges(),
   });
 });
 

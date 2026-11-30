@@ -19,6 +19,7 @@
 #include <Arduino.h>
 #include <stdarg.h>
 #include <WiFi.h>
+#include <WiFiUdp.h>
 #include <WebServer.h>
 #include <HTTPClient.h>
 #include <LittleFS.h>
@@ -96,6 +97,10 @@ static String urlCmdAck() { return cfgServerBase + "/api/inverter/commands/ack";
 
 // ===================== STATE =====================
 WebServer web(80);
+WiFiUDP discoveryUdp;
+static const uint16_t DISCOVERY_UDP_PORT = 41337;
+uint32_t lastBeaconMs = 0;
+uint32_t lastDiscoverTryMs = 0;
 HardwareSerial InvSerial(2);
 
 struct KwhState {
@@ -1049,7 +1054,7 @@ static const char SETUP_UI_HTML[] PROGMEM = R"rawliteral(
   <form class="card" onsubmit="saveCfg(event)">
     <label>Home Wi-Fi SSID<input id="ssid" required placeholder="Your Wi-Fi Name"></label>
     <label>Wi-Fi Password<input id="pass" type="password" placeholder="Leave blank to keep existing"></label>
-    <label>Sunny Side Up Server URL<input id="srv" required placeholder="http://192.168.1.100:3100"></label>
+    <label>Sunny Side Up Server URL (Leave blank for Auto-Discovery)<input id="srv" placeholder="auto (finds Sunny Side Up on LAN automatically)"></label>
     <label>Inverter Protocol (Universal Firmware)
       <select id="proto" style="background:#0a0b0d;border:1px solid #334155;padding:9px 10px;color:#fff;font-family:inherit;font-size:12px">
         <option value="powmr_srne">PowMr / SRNE / Sungoldpower (Modbus RTU · 9600)</option>
@@ -1132,11 +1137,12 @@ void handleApiConfigPost() {
   uint32_t baud = doc["baud"] | defaultB;
   String tok   = doc["apiToken"] | "";
   String ota   = doc["otaPass"] | "";
-  if (ssid.isEmpty() || srv.isEmpty()) {
-    web.send(400, "application/json", "{\"error\":\"wifiSsid and serverBase are required\"}");
+  if (ssid.isEmpty()) {
+    web.send(400, "application/json", "{\"error\":\"wifiSsid is required\"}");
     return;
   }
   while (srv.endsWith("/")) srv.remove(srv.length() - 1);
+  if (srv.equalsIgnoreCase("auto")) srv = "";
   if (proto != "powmr_srne" && proto != "voltronic_qpigs" && proto != "luxpower_eg4" &&
       proto != "deye_solark" && proto != "growatt_modbus") {
     proto = "powmr_srne";
@@ -1927,12 +1933,86 @@ void pollInverter() {
   }
 }
 
+static bool discoverServerOnLan() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  static bool udpStarted = false;
+  if (!udpStarted) {
+    discoveryUdp.begin(DISCOVERY_UDP_PORT + 1);
+    udpStarted = true;
+  }
+  while (discoveryUdp.parsePacket() > 0) {
+    while (discoveryUdp.available()) discoveryUdp.read();
+  }
+  discoveryUdp.beginPacket(IPAddress(255, 255, 255, 255), DISCOVERY_UDP_PORT);
+  discoveryUdp.print("SSU_DISCOVER");
+  discoveryUdp.endPacket();
+
+  uint32_t deadline = millis() + 1000;
+  while (millis() < deadline) {
+    esp_task_wdt_reset();
+    int pktLen = discoveryUdp.parsePacket();
+    if (pktLen > 0) {
+      char buf[256];
+      int n = discoveryUdp.read(buf, sizeof(buf) - 1);
+      if (n > 0) {
+        buf[n] = '\0';
+        JsonDocument doc;
+        if (!deserializeJson(doc, buf) && String((const char*)(doc["ssu"] | "")) == "server") {
+          String foundUrl = String((const char*)(doc["url"] | ""));
+          while (foundUrl.endsWith("/")) foundUrl.remove(foundUrl.length() - 1);
+          if (foundUrl.startsWith("http://") || foundUrl.startsWith("https://")) {
+            if (foundUrl != cfgServerBase) {
+              cfgServerBase = foundUrl;
+              prefs.begin("ssu", false);
+              prefs.putString("srv_base", cfgServerBase);
+              prefs.end();
+              sysLog("[AUTO] Discovered Sunny Side Up server: %s", cfgServerBase.c_str());
+            }
+            return true;
+          }
+        }
+      }
+    }
+    delay(10);
+  }
+  return false;
+}
+
+static void announceEsp32OnLan() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  JsonDocument doc;
+  doc["ssu"] = "esp32";
+  doc["ip"] = WiFi.localIP().toString();
+  doc["protocol"] = cfgProtocol;
+  doc["baud"] = cfgBaud;
+  doc["transport"] = usbReady ? "USB-OTG (CH340)" : "UART2";
+  doc["online"] = inverterOnline;
+  doc["hostname"] = OTA_HOSTNAME;
+  String payload;
+  serializeJson(doc, payload);
+  discoveryUdp.beginPacket(IPAddress(255, 255, 255, 255), DISCOVERY_UDP_PORT);
+  discoveryUdp.print(payload);
+  discoveryUdp.endPacket();
+}
+
 void loop() {
   esp_task_wdt_reset();
   ArduinoOTA.handle();
   web.handleClient();
-  if (millis() - lastPollMs >= POLL_MS) {
-    lastPollMs = millis();
+  uint32_t now = millis();
+  if (WiFi.status() == WL_CONNECTED) {
+    if (now - lastBeaconMs >= 15000) {
+      lastBeaconMs = now;
+      announceEsp32OnLan();
+    }
+    bool needDiscover = cfgServerBase.isEmpty() || (now - lastServerOkMs >= 15000);
+    if (needDiscover && (now - lastDiscoverTryMs >= 15000)) {
+      lastDiscoverTryMs = now;
+      discoverServerOnLan();
+    }
+  }
+  if (now - lastPollMs >= POLL_MS) {
+    lastPollMs = now;
     pollInverter();
     checkConnectionWatchdog();
   }
