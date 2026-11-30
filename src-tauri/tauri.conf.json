@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Sunny Side Up",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "identifier": "dev.pitcockchris79.citos-sunny-side-up",
   "build": {
     "frontendDist": "../dist",
