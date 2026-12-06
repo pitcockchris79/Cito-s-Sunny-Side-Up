@@ -31,6 +31,7 @@ export interface LogEntry {
 export interface Storage {
   readonly mode: 'local' | 'firebase';
   listLogs(limit?: number): LogEntry[];
+  listLogsSince?(sinceIso: string, limit?: number): LogEntry[];
   upsertLogs(logs: LogEntry[]): void;
   deleteLog(id: string): void;
   deleteAllLogs(): void;
@@ -73,11 +74,11 @@ class SqliteStorage implements Storage {
     if (this.lastPruneAt && now - this.lastPruneAt < 10 * 60 * 1000) return;
     this.lastPruneAt = now;
     try {
-      if (days > 0) {
+      if (Number.isFinite(days) && days > 0) {
         const cutoff = new Date(now - days * 86400000).toISOString();
         this.db.prepare('DELETE FROM logs WHERE timestamp < ?').run(cutoff);
       }
-      if (maxRows > 0) {
+      if (Number.isFinite(maxRows) && maxRows > 0) {
         this.db.prepare(
           'DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY timestamp DESC LIMIT ?)'
         ).run(maxRows);
@@ -92,6 +93,9 @@ class SqliteStorage implements Storage {
     fs.mkdirSync(dir, { recursive: true });
 
     this.db = new DatabaseSync(filePath);
+    try {
+      this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
+    } catch { /* ignore on older builds */ }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS logs (
         id TEXT PRIMARY KEY,
@@ -152,6 +156,16 @@ class SqliteStorage implements Storage {
     return rows.map(rowToLog);
   }
 
+  listLogsSince(sinceIso: string, limit?: number): LogEntry[] {
+    const sql = limit != null && limit > 0
+      ? 'SELECT * FROM logs WHERE timestamp >= ? ORDER BY timestamp ASC LIMIT ?'
+      : 'SELECT * FROM logs WHERE timestamp >= ? ORDER BY timestamp ASC';
+    const rows = limit != null && limit > 0
+      ? (this.db.prepare(sql).all(sinceIso, limit) as any[])
+      : (this.db.prepare(sql).all(sinceIso) as any[]);
+    return rows.map(rowToLog);
+  }
+
   /**
    * Compact raw 5-second rows older than `olderThanHours` (default 72h) into
    * `bucketMinutes`-minute averages (default 5m) so SQLite stays small and fast
@@ -180,7 +194,9 @@ class SqliteStorage implements Storage {
       let s = 0;
       let c = 0;
       for (const r of arr) {
-        const v = Number(r[col]);
+        const raw = r[col];
+        if (raw === null || raw === undefined || raw === '') continue;
+        const v = Number(raw);
         if (Number.isFinite(v)) { s += v; c++; }
       }
       return c > 0 ? Math.round((s / c) * 100) / 100 : null;
@@ -189,6 +205,7 @@ class SqliteStorage implements Storage {
     const rolled: LogEntry[] = [];
     for (const [bKey, rows] of buckets.entries()) {
       const last = rows[rows.length - 1];
+      const avgSoc = avg(rows, 'battery_soc');
       rolled.push({
         id: `rollup-${bKey}`,
         timestamp: new Date(bKey).toISOString(),
@@ -202,7 +219,7 @@ class SqliteStorage implements Storage {
         lossWatts: Math.round(avg(rows, 'loss_watts') ?? 0),
         panelTemp: avg(rows, 'panel_temp') ?? undefined,
         gridFreq: avg(rows, 'grid_freq') ?? undefined,
-        batterySoC: avg(rows, 'battery_soc') !== null ? Math.round(avg(rows, 'battery_soc')!) : undefined,
+        batterySoC: avgSoc !== null ? Math.round(avgSoc) : undefined,
         batteryVolts: avg(rows, 'battery_volts') ?? undefined,
         batteryAmps: avg(rows, 'battery_amps') ?? undefined,
         extra: safeParseExtra(last.extra),
@@ -215,21 +232,20 @@ class SqliteStorage implements Storage {
 
     this.db.exec('BEGIN');
     try {
-      this.upsertLogs(rolled);
+      this.upsertLogsRaw(rolled);
       this.db
         .prepare("DELETE FROM logs WHERE timestamp < ? AND id NOT LIKE 'rollup-%'")
         .run(cutoffIso);
       this.db.exec('COMMIT');
     } catch (err) {
-      this.db.exec('ROLLBACK');
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore if already rolled back */ }
       throw err;
     }
 
     return { compacted: oldRows.length, buckets: rolled.length };
   }
 
-  upsertLogs(logs: LogEntry[]): void {
-    if (logs.length === 0) return;
+  private upsertLogsRaw(logs: LogEntry[]): void {
     const stmt = this.db.prepare(`
       INSERT INTO logs (
         id, timestamp,
@@ -261,28 +277,33 @@ class SqliteStorage implements Storage {
         notes           = excluded.notes,
         user_id         = excluded.user_id
     `);
+    for (const log of logs) {
+      stmt.run(
+        log.id, log.timestamp || new Date().toISOString(),
+        log.solarVolts ?? 0, log.solarAmps ?? 0, log.solarWatts ?? 0,
+        log.inverterVolts ?? 0, log.inverterAmps ?? 0, log.inverterWatts ?? 0,
+        log.efficiency ?? 0, log.lossWatts ?? 0,
+        log.panelTemp ?? null, log.gridFreq ?? null, log.batterySoC ?? null,
+        log.batteryVolts ?? null,
+        log.batteryAmps ?? null,
+        log.extra ? JSON.stringify(log.extra) : null,
+        log.systemMode ?? null, log.weather ?? null, log.notes ?? null,
+        log.userId ?? null
+      );
+    }
+  }
+
+  upsertLogs(logs: LogEntry[]): void {
+    if (logs.length === 0) return;
     const tx = this.db.prepare('BEGIN');
     const commit = this.db.prepare('COMMIT');
     const rollback = this.db.prepare('ROLLBACK');
     tx.run();
     try {
-      for (const log of logs) {
-        stmt.run(
-          log.id, log.timestamp || new Date().toISOString(),
-          log.solarVolts ?? 0, log.solarAmps ?? 0, log.solarWatts ?? 0,
-          log.inverterVolts ?? 0, log.inverterAmps ?? 0, log.inverterWatts ?? 0,
-          log.efficiency ?? 0, log.lossWatts ?? 0,
-          log.panelTemp ?? null, log.gridFreq ?? null, log.batterySoC ?? null,
-          log.batteryVolts ?? null,
-          log.batteryAmps ?? null,
-          log.extra ? JSON.stringify(log.extra) : null,
-          log.systemMode ?? null, log.weather ?? null, log.notes ?? null,
-          log.userId ?? null
-        );
-      }
+      this.upsertLogsRaw(logs);
       commit.run();
     } catch (e) {
-      rollback.run();
+      try { rollback.run(); } catch { /* ignore */ }
       throw e;
     }
     this.pruneLogs();
@@ -373,6 +394,14 @@ class JsonFileStorage implements Storage {
       (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
     );
     return limit != null && limit > 0 ? sorted.slice(0, limit) : sorted;
+  }
+
+  listLogsSince(sinceIso: string, limit?: number): LogEntry[] {
+    const sinceMs = Date.parse(sinceIso);
+    const filtered = Array.from(this.logs.values())
+      .filter((l) => Date.parse(l.timestamp) >= sinceMs)
+      .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
+    return limit != null && limit > 0 ? filtered.slice(0, limit) : filtered;
   }
 
   upsertLogs(logs: LogEntry[]): void {

@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import Markdown from 'react-markdown';
-import { LogEntry, AIAnalysisReport } from '../types';
-import { Cpu, RefreshCw, AlertCircle, FileText, CheckCircle, Sparkles, BookOpen } from 'lucide-react';
+import { LogEntry, AIAnalysisReport, AIQuestionMessage } from '../types';
+import { Cpu, RefreshCw, AlertCircle, FileText, CheckCircle, Sparkles, BookOpen, MessageSquare, Send, Trash2, Database } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 
 interface AIAnalystProps {
@@ -16,6 +16,16 @@ export const AIAnalyst: React.FC<AIAnalystProps> = ({ logs, systemCapacityW }) =
   const [loadingStep, setLoadingStep] = useState<number>(0);
   const [range, setRange] = useState<'1H' | '6H' | '24H' | '7D' | 'ALL'>('24H');
   const abortRef = React.useRef<AbortController | null>(null);
+
+  // Interactive Q&A state
+  const [question, setQuestion] = useState<string>('');
+  const [includeTelemetry, setIncludeTelemetry] = useState<boolean>(true);
+  const [messages, setMessages] = useState<AIQuestionMessage[]>([]);
+  const [asking, setAsking] = useState<boolean>(false);
+  const [qaError, setQaError] = useState<string | null>(null);
+  const askAbortRef = React.useRef<AbortController | null>(null);
+
+  const effectiveIncludeTelemetry = includeTelemetry && logs.length > 0;
 
   const loadingTips = [
     "Reading voltage registers and DC current logs...",
@@ -91,6 +101,100 @@ export const AIAnalyst: React.FC<AIAnalystProps> = ({ logs, systemCapacityW }) =
       clearTimeout(timeoutId);
       abortRef.current = null;
       setLoading(false);
+    }
+  };
+
+  const handleCancelAsk = () => {
+    askAbortRef.current?.abort();
+    askAbortRef.current = null;
+    setAsking(false);
+    setQaError("Question cancelled.");
+  };
+
+  const handleClearChat = () => {
+    if (asking) handleCancelAsk();
+    setMessages([]);
+    setQaError(null);
+  };
+
+  const handleAskQuestion = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const trimmed = question.trim();
+    if (!trimmed || asking) return;
+
+    const sendTelemetry = effectiveIncludeTelemetry;
+    const userMsg: AIQuestionMessage = {
+      id: `u-${Date.now()}`,
+      role: 'user',
+      content: trimmed,
+      timestamp: new Date().toISOString(),
+      includedTelemetry: sendTelemetry,
+      range: sendTelemetry ? range : undefined,
+    };
+
+    const priorHistory = messages.map((m) => ({ role: m.role, content: m.content }));
+    setMessages((prev) => [...prev, userMsg]);
+    setQuestion('');
+    setQaError(null);
+    setAsking(true);
+
+    const controller = new AbortController();
+    askAbortRef.current = controller;
+    const timeoutId = setTimeout(() => controller.abort(), 90000);
+
+    try {
+      const payloadLogs = sendTelemetry
+        ? (logs.length > 500 ? logs.slice(-500) : logs)
+        : undefined;
+
+      const response = await apiFetch("/api/ask-diagnostics", {
+        method: "POST",
+        body: JSON.stringify({
+          question: trimmed,
+          includeTelemetry: sendTelemetry,
+          range,
+          logs: payloadLogs,
+          systemCapacityW,
+          history: priorHistory,
+          priorReport: sendTelemetry && report?.report ? report.report : undefined,
+        }),
+        signal: controller.signal,
+      });
+
+      const rawText = await response.text();
+      let data: any = {};
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        throw new Error(`HTTP ${response.status}: Server returned non-JSON response.`);
+      }
+
+      if (!response.ok) {
+        throw new Error(data.error || `HTTP ${response.status}: Failed to get answer from AI model.`);
+      }
+
+      const assistantMsg: AIQuestionMessage = {
+        id: `a-${Date.now()}`,
+        role: 'assistant',
+        content: data.answer || "No response generated.",
+        timestamp: data.timestamp || new Date().toISOString(),
+        includedTelemetry: Boolean(data.includedTelemetry),
+        range: data.range || range,
+        telemetryCount: typeof data.telemetryCount === 'number' ? data.telemetryCount : undefined,
+        model: data.model,
+      };
+      setMessages((prev) => [...prev, assistantMsg]);
+    } catch (err: any) {
+      console.error(err);
+      if (err?.name === "AbortError") {
+        setQaError("Request timed out or was cancelled.");
+      } else {
+        setQaError(err.message || "An unexpected error occurred while asking the AI model.");
+      }
+    } finally {
+      clearTimeout(timeoutId);
+      askAbortRef.current = null;
+      setAsking(false);
     }
   };
 
@@ -241,6 +345,172 @@ export const AIAnalyst: React.FC<AIAnalystProps> = ({ logs, systemCapacityW }) =
           )}
         </div>
       )}
+
+      {/* Interactive Ask-the-Model Q&A Section */}
+      <div className="mt-6 pt-6 border-t border-slate-800/80">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <div className="flex items-center gap-2">
+            <MessageSquare size={14} className="text-yellow-500" />
+            <h3 className="text-xs font-bold text-white uppercase tracking-wider">
+              Ask AI Model
+            </h3>
+            <span className="text-[9px] font-mono text-slate-500 uppercase">
+              Direct Q&amp;A &amp; Follow-Ups
+            </span>
+          </div>
+          {messages.length > 0 && (
+            <button
+              type="button"
+              onClick={handleClearChat}
+              className="text-[10px] font-mono font-bold text-slate-400 hover:text-rose-300 bg-[#0A0B0D] border border-slate-800 px-2.5 py-1 transition-colors cursor-pointer uppercase flex items-center gap-1"
+            >
+              <Trash2 size={11} />
+              CLEAR THREAD
+            </button>
+          )}
+        </div>
+
+        {/* Conversation Thread */}
+        {messages.length > 0 && (
+          <div className="space-y-3 mb-4 max-h-[460px] overflow-y-auto pr-1">
+            {messages.map((msg) => (
+              <div
+                key={msg.id}
+                className={
+                  msg.role === 'user'
+                    ? 'bg-[#0A0B0D] border border-slate-800 p-3.5'
+                    : 'bg-[#1A1C20] border border-slate-800 p-4'
+                }
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`text-[9px] font-mono font-bold uppercase tracking-wider ${
+                        msg.role === 'user' ? 'text-yellow-500' : 'text-emerald-400'
+                      }`}
+                    >
+                      {msg.role === 'user' ? 'YOU' : 'SUNNY SIDE UP AI'}
+                    </span>
+                    {msg.role === 'user' && (
+                      <span
+                        className={`text-[8px] font-mono uppercase px-1.5 py-0.5 border ${
+                          msg.includedTelemetry
+                            ? 'text-yellow-400 bg-yellow-500/10 border-yellow-500/30'
+                            : 'text-slate-400 bg-slate-800/60 border-slate-700'
+                        }`}
+                      >
+                        {msg.includedTelemetry ? `WITH ${msg.range || range} LOGS` : 'NO LOGS'}
+                      </span>
+                    )}
+                    {msg.role === 'assistant' && msg.includedTelemetry && typeof msg.telemetryCount === 'number' && (
+                      <span className="text-[8px] font-mono uppercase text-slate-400 bg-[#111318] border border-slate-800 px-1.5 py-0.5">
+                        {msg.telemetryCount} LOGS ({msg.range || range})
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[9px] font-mono text-slate-500">
+                    {new Date(msg.timestamp).toLocaleTimeString()}
+                  </span>
+                </div>
+
+                {msg.role === 'user' ? (
+                  <p className="text-xs text-slate-200 whitespace-pre-wrap leading-relaxed">
+                    {msg.content}
+                  </p>
+                ) : (
+                  <div className="text-xs text-slate-300 leading-relaxed space-y-3 max-w-none font-sans select-text">
+                    <Markdown>{msg.content}</Markdown>
+                  </div>
+                )}
+              </div>
+            ))}
+
+            {asking && (
+              <div className="bg-[#1A1C20]/60 border border-slate-800 p-4 flex items-center gap-3">
+                <RefreshCw size={14} className="text-yellow-500 animate-spin shrink-0" />
+                <span className="text-[10px] font-mono text-slate-300 uppercase">
+                  {effectiveIncludeTelemetry
+                    ? `Querying model with ${range} telemetry context...`
+                    : 'Querying model with hardware profile...'}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Q&A Error */}
+        {qaError && (
+          <div className="mb-3 p-3 bg-rose-950/20 border border-rose-900/50 text-rose-300 flex items-center gap-2.5">
+            <AlertCircle className="text-rose-400 shrink-0" size={14} />
+            <span className="text-[10px] font-mono text-rose-300 uppercase leading-normal">
+              {qaError}
+            </span>
+          </div>
+        )}
+
+        {/* Input Form + Telemetry Checkbox */}
+        <form onSubmit={handleAskQuestion} className="space-y-2.5">
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="text"
+              value={question}
+              onChange={(e) => setQuestion(e.target.value)}
+              disabled={asking}
+              maxLength={2000}
+              placeholder={
+                effectiveIncludeTelemetry
+                  ? `Ask about your ${range} logs (e.g. "Why did battery voltage dip?" or "Am I clipping?")...`
+                  : 'Ask a general solar, battery, or inverter question...'
+              }
+              className="flex-1 bg-[#0A0B0D] border border-slate-800 focus:border-yellow-500/70 focus:outline-none px-3.5 py-2.5 text-xs text-slate-100 placeholder:text-slate-600 font-mono disabled:opacity-50"
+            />
+            {asking ? (
+              <button
+                type="button"
+                onClick={handleCancelAsk}
+                className="text-[10px] font-mono font-bold text-rose-300 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/40 px-4 py-2.5 transition-all cursor-pointer uppercase shrink-0"
+              >
+                CANCEL
+              </button>
+            ) : (
+              <button
+                type="submit"
+                disabled={!question.trim()}
+                className="text-[10px] font-mono font-bold text-slate-950 bg-yellow-500 hover:bg-yellow-400 disabled:bg-slate-800 disabled:text-slate-500 px-5 py-2.5 transition-all cursor-pointer disabled:cursor-not-allowed flex items-center justify-center gap-1.5 uppercase shrink-0"
+              >
+                <Send size={12} />
+                ASK
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label
+              className={`inline-flex items-center gap-2 text-[10px] font-mono uppercase select-none ${
+                logs.length > 0 ? 'text-slate-300 cursor-pointer' : 'text-slate-600 cursor-not-allowed'
+              }`}
+            >
+              <input
+                type="checkbox"
+                checked={effectiveIncludeTelemetry}
+                disabled={logs.length === 0 || asking}
+                onChange={(e) => setIncludeTelemetry(e.target.checked)}
+                className="accent-yellow-500 w-3.5 h-3.5 cursor-pointer disabled:cursor-not-allowed"
+              />
+              <Database size={11} className={effectiveIncludeTelemetry ? 'text-yellow-500' : 'text-slate-600'} />
+              <span>
+                Include telemetry logs ({range})
+                {logs.length === 0 && ' — no logs recorded yet'}
+              </span>
+            </label>
+            <span className="text-[9px] font-mono text-slate-500 uppercase">
+              {effectiveIncludeTelemetry
+                ? 'Sends sampled logs + hardware specs' + (report ? ' + latest report' : '')
+                : 'Sends hardware profile only (no logs)'}
+            </span>
+          </div>
+        </form>
+      </div>
     </div>
   );
 };

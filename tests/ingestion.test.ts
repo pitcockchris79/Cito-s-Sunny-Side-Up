@@ -72,4 +72,75 @@ describe('Ingestion Guardrails & Normalization', () => {
     expect(res.entry!.extra.batteryDisplayAmps).toBe(-7.4);
     expect(res.entry!.extra.batteryFlowState).toBe('DISCHARGING');
   });
+
+  it('replaces epoch/unsynced device timestamps (no NTP) with server receive time', () => {
+    const before = Date.now();
+    const res = sanitizeIngestedLog({
+      timestamp: '1970-01-01T00:00:00Z',
+      solarVolts: 60, solarAmps: 5, solarWatts: 300,
+      inverterVolts: 120, inverterWatts: 200,
+      batteryVolts: 27, batteryAmps: -5, efficiency: 90,
+    });
+    expect(res.action).toBe('keep');
+    expect(Date.parse(res.entry!.timestamp)).toBeGreaterThanOrEqual(before);
+    expect(res.entry!.extra.clockUnsynced).toBe(true);
+  });
+
+  it('keeps valid device timestamps untouched', () => {
+    const res = sanitizeIngestedLog({
+      timestamp: '2026-11-30T12:00:00Z',
+      solarVolts: 60, solarAmps: 5, solarWatts: 300,
+      inverterVolts: 120, inverterWatts: 200,
+      batteryVolts: 27, batteryAmps: -5, efficiency: 90,
+    });
+    expect(res.entry!.timestamp).toBe('2026-11-30T12:00:00Z');
+    expect(res.entry!.extra.clockUnsynced).toBeUndefined();
+  });
+
+  it('slew-rate limits unrealistic SoC spikes from voltage-lookup tables', () => {
+    const t0 = Date.parse('2026-12-02T13:00:00Z');
+    const res = sanitizeIngestedLog(
+      {
+        timestamp: '2026-12-02T13:02:00Z', // 2 minutes later -> max +4%
+        solarVolts: 355, solarAmps: 0.5, solarWatts: 177,
+        inverterVolts: 120, inverterWatts: 107,
+        batteryVolts: 30.0, batteryAmps: -7.7, batterySoC: 100, efficiency: 90,
+      },
+      undefined,
+      { soc: 22, tsMs: t0 }
+    );
+    expect(res.action).toBe('keep');
+    expect(res.entry!.batterySoC).toBe(26);
+    expect(res.entry!.extra.rawBatterySoC).toBe(100);
+    expect(res.entry!.extra.socSmoothed).toBe(true);
+  });
+
+  it('holds last known SoC across brief undefined dropouts and re-locks after long gaps', () => {
+    const t0 = Date.parse('2026-12-02T14:00:00Z');
+    const held = sanitizeIngestedLog(
+      {
+        timestamp: '2026-12-02T14:03:00Z', // 3 min later, missing batterySoC
+        solarVolts: 109, solarAmps: 0, solarWatts: 0,
+        inverterVolts: 120, inverterWatts: 158,
+        batteryVolts: 25.3, batteryAmps: 7.6, efficiency: 85,
+      },
+      undefined,
+      { soc: 40, tsMs: t0 }
+    );
+    expect(held.entry!.batterySoC).toBe(40);
+    expect(held.entry!.extra.socHeld).toBe(true);
+
+    const relocked = sanitizeIngestedLog(
+      {
+        timestamp: '2026-12-02T15:00:00Z', // 60 min later -> re-lock directly
+        solarVolts: 355, solarAmps: 0.5, solarWatts: 177,
+        inverterVolts: 120, inverterWatts: 107,
+        batteryVolts: 28.6, batteryAmps: -1.4, batterySoC: 95, efficiency: 90,
+      },
+      undefined,
+      { soc: 40, tsMs: t0 }
+    );
+    expect(relocked.entry!.batterySoC).toBe(95);
+    expect(relocked.entry!.extra.socSmoothed).toBeUndefined();
+  });
 });

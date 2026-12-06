@@ -48,3 +48,14 @@ export interface AIAnalysisReport {
   timestamp: string;
   report: string;
 }
+
+export interface AIQuestionMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  timestamp: string;
+  includedTelemetry?: boolean;
+  range?: '1H' | '6H' | '24H' | '7D' | 'ALL';
+  telemetryCount?: number;
+  model?: string;
+}

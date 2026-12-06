@@ -2,7 +2,6 @@ import express from "express";
 import http from "http";
 import fs from "fs";
 import path from "path";
-import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
 import { createStorage } from "./server/storage.js";
@@ -22,7 +21,7 @@ import {
   buildExpectedSpec,
   compareRawAgainstExpected,
 } from "./server/drivers/index.js";
-import { sanitizeIngestedLog } from "./server/ingestion.js";
+import { sanitizeIngestedLog, type SocState } from "./server/ingestion.js";
 import { LanDiscoveryService, DISCOVERY_UDP_PORT, detectLanIpv4 } from "./server/discovery.js";
 
 const envFiles = ['.env.local', '.env'].filter(p => fs.existsSync(path.resolve(process.cwd(), p)));
@@ -192,7 +191,7 @@ const generateSeedData = () => {
 };
 
 // LAN UDP Auto-Discovery service (responds to ESP32 SSU_DISCOVER broadcasts on port 41337)
-const discovery = new LanDiscoveryService(PORT);
+const discovery = new LanDiscoveryService(PORT, HOST);
 discovery.start();
 
 // Auto-connect to any discovered ESP32-S3 bridge on the same LAN:
@@ -201,6 +200,29 @@ discovery.start();
 // http://<bridge-ip>/api/latest every 5s so telemetry appears with zero configuration.
 let lastDirectPushMs = 0;
 let lastAutoPulledId = "";
+let lastSocState: SocState | undefined;
+
+if (storage.mode === 'local') {
+  try {
+    const latestRow = storage.listLogs(1)[0];
+    if (latestRow && typeof latestRow.batterySoC === 'number' && Number.isFinite(latestRow.batterySoC)) {
+      const tsMs = Date.parse(latestRow.timestamp);
+      if (Number.isFinite(tsMs)) {
+        lastSocState = { soc: latestRow.batterySoC, tsMs };
+      }
+    }
+  } catch { /* ignore */ }
+}
+
+function updateLastSocState(entry: Record<string, any>) {
+  if (typeof entry.batterySoC !== 'number' || !Number.isFinite(entry.batterySoC)) return;
+  const tsMs = entry.timestamp ? Date.parse(String(entry.timestamp)) : Date.now();
+  if (!Number.isFinite(tsMs)) return;
+  if (!lastSocState || tsMs >= lastSocState.tsMs) {
+    lastSocState = { soc: entry.batterySoC, tsMs };
+  }
+}
+
 if (storage.mode === 'local') {
   setInterval(async () => {
     if (Date.now() - lastDirectPushMs < 12_000) return; // already getting direct pushes
@@ -212,8 +234,9 @@ if (storage.mode === 'local') {
       if (!r.ok) return;
       const latest: any = await r.json();
       if (!latest || typeof latest !== 'object' || !latest.id || latest.id === lastAutoPulledId) return;
-      const resSan = sanitizeIngestedLog(latest);
+      const resSan = sanitizeIngestedLog(latest, undefined, lastSocState);
       if (resSan.action === 'keep' && resSan.entry) {
+        updateLastSocState(resSan.entry);
         storage.upsertLogs([resSan.entry as any]);
         lastAutoPulledId = String(latest.id);
       }
@@ -647,9 +670,12 @@ app.get("/api/weather", requireAuth, async (_req, res) => {
       weatherCache = { key: cacheKey, fetchedAt: Date.now(), payload: rawWeather };
     }
 
-    // Self-learning PV forecast: correlate actual logged solarWatts by hour with irradiance
+    // Self-learning PV forecast: correlate actual logged solarWatts by hour with irradiance (last 48h only)
     const actualByHourKey = new Map<string, { sum: number; count: number }>();
-    const logs = storage.mode === "local" ? storage.listLogs() : [];
+    const weatherCutoffIso = new Date(Date.now() - 48 * 3_600_000).toISOString();
+    const logs = storage.mode === "local"
+      ? (storage.listLogsSince ? storage.listLogsSince(weatherCutoffIso) : storage.listLogs())
+      : [];
     for (const l of logs) {
       if (!l?.timestamp) continue;
       const d = new Date(l.timestamp);
@@ -773,10 +799,11 @@ app.post("/api/logs", requireAuth, (req, res) => {
       const enriched: any[] = [];
       let dropped = 0;
       for (const l of logs) {
-        const resSan = sanitizeIngestedLog(l, mappedWeather);
+        const resSan = sanitizeIngestedLog(l, mappedWeather, lastSocState);
         if (resSan.action === 'drop' || !resSan.entry) {
           dropped++;
         } else {
+          updateLastSocState(resSan.entry);
           enriched.push(resSan.entry);
         }
       }
@@ -835,6 +862,225 @@ app.post("/api/poller/tick", requireAuth, async (req, res) => {
   }
 });
 
+// Shared helpers for AI Diagnostics & Q&A endpoints
+function loadHardwareProfile(systemCapacityW?: number) {
+  let savedSettings: Record<string, any> = {};
+  try {
+    if (fs.existsSync(settingsFile)) {
+      savedSettings = JSON.parse(fs.readFileSync(settingsFile, "utf8")) || {};
+    }
+  } catch {}
+  const effectiveCapacityW =
+    typeof savedSettings.maxSolarArrayWatts === "number" && savedSettings.maxSolarArrayWatts > 0
+      ? savedSettings.maxSolarArrayWatts
+      : typeof systemCapacityW === "number" && systemCapacityW > 0
+      ? systemCapacityW
+      : 4000;
+  const batteryProfile = savedSettings.batteryNominalVolts
+    ? `${savedSettings.batteryNominalVolts}V ${savedSettings.batteryType || "Battery"}${savedSettings.batteryCapacityAh > 0 ? ` (${savedSettings.batteryCapacityAh} Ah)` : ""}`
+    : "Unknown";
+  const ownerGreeting = savedSettings.ownerName ? `Prepared for: ${savedSettings.ownerName}\n` : "";
+  const activeModelProfile = getModelById(savedSettings.inverterModelId);
+  const activeProtocolDef = getProtocolById(savedSettings.inverterProtocol || activeModelProfile.protocolId);
+  const inverterLabel = savedSettings.inverterModel || activeModelProfile.displayName;
+  return {
+    savedSettings,
+    effectiveCapacityW,
+    batteryProfile,
+    ownerGreeting,
+    activeModelProfile,
+    activeProtocolDef,
+    inverterLabel,
+  };
+}
+
+const RANGE_MS_MAP: Record<string, number> = {
+  '1H': 60 * 60 * 1000,
+  '6H': 6 * 60 * 60 * 1000,
+  '24H': 24 * 60 * 60 * 1000,
+  '7D': 7 * 24 * 60 * 60 * 1000,
+};
+
+function loadLogsForRange(range: string, bodyLogs?: any[]): any[] {
+  if (storage.mode === 'local') {
+    const windowMs = RANGE_MS_MAP[String(range).toUpperCase()];
+    if (windowMs && storage.listLogsSince) {
+      const newest = storage.listLogs(1);
+      if (newest.length === 0) return [];
+      const latestTs = new Date(newest[0].timestamp).getTime();
+      if (Number.isFinite(latestTs)) {
+        const cutoffIso = new Date(latestTs - windowMs).toISOString();
+        const sliced = storage.listLogsSince(cutoffIso);
+        if (sliced.length > 0) return sliced;
+      }
+    }
+    return storage.listLogs().reverse();
+  }
+  if (!Array.isArray(bodyLogs) || bodyLogs.length === 0) return [];
+  return [...bodyLogs].sort(
+    (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
+  );
+}
+
+function buildTelemetryContext(allLogs: any[], range: string) {
+  const windowMs = RANGE_MS_MAP[String(range).toUpperCase()];
+  let logs = allLogs;
+  if (windowMs && allLogs.length > 0) {
+    const latestTs = new Date(allLogs[allLogs.length - 1].timestamp).getTime();
+    if (Number.isFinite(latestTs)) {
+      const cutoff = latestTs - windowMs;
+      const filtered = allLogs.filter((l: any) => new Date(l.timestamp).getTime() >= cutoff);
+      if (filtered.length > 0) logs = filtered;
+    }
+  }
+
+  // Evenly sample up to 40 points across the selected window in compact CSV format
+  // so Gemini processes the full curve in a few seconds instead of timing out.
+  const maxSamples = 40;
+  const step = logs.length > maxSamples ? Math.ceil(logs.length / maxSamples) : 1;
+  const recentLogs =
+    step > 1
+      ? logs.filter((_, idx) => idx % step === 0 || idx === logs.length - 1)
+      : logs;
+  const summaryCsv = [
+    "date,time,mode,soc%,battV,battA,battFlow,pvV,pvA,pvW,acV,acA,acW,mainsW,eff%,lossW,tempC",
+    ...recentLogs.map((l: any) => {
+      const d = new Date(l.timestamp);
+      const dt = d.toLocaleDateString([], { month: 'short', day: '2-digit' });
+      const tm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const ex = (l.extra && typeof l.extra === 'object') ? l.extra : {};
+      const opMode = typeof ex.mode === 'string' && ex.mode.trim()
+        ? ex.mode.trim()
+        : (ex.mainsBypass ? "MAINS BYPASS" : (l.systemMode || "hybrid"));
+      const battFlow = typeof ex.batteryFlowState === 'string' ? ex.batteryFlowState : "";
+      const mainsW = ex.mainsWatts !== undefined && ex.mainsWatts !== null
+        ? ex.mainsWatts
+        : (ex.mainsBypass ? l.inverterWatts : "");
+      const soc = l.batterySoC !== undefined ? l.batterySoC : "";
+      const bv = l.batteryVolts !== undefined ? l.batteryVolts : "";
+      const ba = l.batteryAmps !== undefined ? l.batteryAmps : "";
+      return `${dt},${tm},${opMode},${soc},${bv},${ba},${battFlow},${l.solarVolts},${l.solarAmps},${l.solarWatts},${l.inverterVolts},${l.inverterAmps},${l.inverterWatts},${mainsW},${l.efficiency},${l.lossWatts},${l.panelTemp ?? ""}`;
+    }),
+  ].join("\n");
+
+  const totalInputW = logs.reduce((sum, l) => sum + (Number(l.solarWatts) || 0), 0);
+  const totalOutputW = logs.reduce((sum, l) => sum + (Number(l.inverterWatts) || 0), 0);
+  const activeEffLogs = logs.filter((l: any) => {
+    const e = Number(l.efficiency);
+    return Number.isFinite(e) && e > 0 && e <= 98;
+  });
+  const avgEff =
+    activeEffLogs.length > 0
+      ? activeEffLogs.reduce((sum, l: any) => sum + Number(l.efficiency), 0) / activeEffLogs.length
+      : 0;
+  let peakDC = 0;
+  let peakAC = 0;
+  for (const l of logs) {
+    const s = Number(l.solarWatts) || 0;
+    const i = Number(l.inverterWatts) || 0;
+    if (s > peakDC) peakDC = s;
+    if (i > peakAC) peakAC = i;
+  }
+  const avgLoss = logs.length > 0
+    ? logs.reduce((sum, l) => sum + (Number(l.lossWatts) || 0), 0) / logs.length
+    : 0;
+
+  const weatherCounts = logs.reduce((acc: any, l) => {
+    const w = String(l.weather || '').toLowerCase();
+    if (w && w !== 'unknown') {
+      acc[w] = (acc[w] || 0) + 1;
+    }
+    return acc;
+  }, {});
+  const weatherSummary =
+    Object.keys(weatherCounts).length > 0
+      ? JSON.stringify(weatherCounts)
+      : weatherCache?.payload?.current
+      ? `Live sky: ${weatherCache.payload.current.condition} (${weatherCache.payload.current.cloudCoverPct}% clouds, ${weatherCache.payload.current.irradianceWm2} W/m²)`
+      : "Not logged on historical rows";
+
+  const modeCounts = logs.reduce((acc: any, l) => {
+    const ex = (l.extra && typeof l.extra === 'object') ? l.extra : {};
+    const mode = typeof ex.mode === 'string' && ex.mode.trim()
+      ? ex.mode.trim()
+      : (ex.mainsBypass ? 'MAINS BYPASS' : (l.systemMode || 'grid-tied'));
+    acc[mode] = (acc[mode] || 0) + 1;
+    return acc;
+  }, {});
+
+  const batteryLogs = logs.filter(l => l.batterySoC !== undefined);
+  const avgBatterySoC = batteryLogs.length > 0
+    ? (batteryLogs.reduce((sum, l) => sum + (l.batterySoC || 0), 0) / batteryLogs.length).toFixed(1) + "%"
+    : "N/A";
+
+  return {
+    logs,
+    recentLogs,
+    summaryCsv,
+    totalInputW,
+    totalOutputW,
+    avgEff,
+    peakDC,
+    peakAC,
+    avgLoss,
+    weatherSummary,
+    modeCounts,
+    avgBatterySoC,
+  };
+}
+
+async function runGeminiWithFallback(
+  contents: string,
+  systemInstruction: string,
+  logContext: string,
+  temperature = 0.5
+): Promise<{ text: string; usedModel: string }> {
+  if (!ai) {
+    throw new Error("Gemini API Key is not configured. Please add your GEMINI_API_KEY in the Secrets panel.");
+  }
+  const t0 = Date.now();
+  const primaryModel = (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim();
+  const candidateModels = Array.from(
+    new Set([primaryModel, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash"])
+  );
+
+  let response: any = null;
+  let usedModel = primaryModel;
+  let lastErr: any = null;
+
+  for (const modelName of candidateModels) {
+    try {
+      console.log(`[AI] Running ${modelName} (${logContext})...`);
+      const callPromise = ai.models.generateContent({
+        model: modelName,
+        contents,
+        config: {
+          systemInstruction,
+          temperature,
+        },
+      });
+      const timeoutPromise = new Promise((_, reject) =>
+        setTimeout(() => reject(new Error(`${modelName} timed out after 20s`)), 20000)
+      );
+      response = await Promise.race([callPromise, timeoutPromise]);
+      usedModel = modelName;
+      break;
+    } catch (err: any) {
+      lastErr = err;
+      console.warn(`[AI] ${modelName} failed (${err?.status || err?.code || err?.message}), trying next fallback...`);
+    }
+  }
+
+  if (!response) {
+    throw lastErr || new Error("All Gemini models are currently unavailable.");
+  }
+  console.log(`[AI] Completed with ${usedModel} in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+  return {
+    text: response.text || "",
+    usedModel,
+  };
+}
+
 // AI analysis endpoint using Gemini
 app.post("/api/analyze-performance", requireAuth, async (req, res) => {
   try {
@@ -846,120 +1092,37 @@ app.post("/api/analyze-performance", requireAuth, async (req, res) => {
       });
     }
 
-    // In local SQLite mode, analyze 100% of the database directly on the server
-    // instead of forcing the browser to upload megabytes of JSON.
-    const allLogs =
-      storage.mode === 'local'
-        ? storage.listLogs().reverse()
-        : Array.isArray(bodyLogs)
-        ? bodyLogs
-        : [];
+    // In local SQLite mode, query only the requested time window directly on the server
+    // instead of loading the entire database or forcing the browser to upload megabytes of JSON.
+    const allLogs = loadLogsForRange(range, bodyLogs);
 
     if (allLogs.length === 0) {
       return res.status(400).json({ error: "No log records provided for performance analysis." });
     }
 
-    const rangeMsMap: Record<string, number> = {
-      '1H': 60 * 60 * 1000,
-      '6H': 6 * 60 * 60 * 1000,
-      '24H': 24 * 60 * 60 * 1000,
-      '7D': 7 * 24 * 60 * 60 * 1000,
-    };
-    const windowMs = rangeMsMap[String(range).toUpperCase()];
-    let logs = allLogs;
-    if (windowMs) {
-      const latestTs = new Date(allLogs[allLogs.length - 1].timestamp).getTime();
-      if (Number.isFinite(latestTs)) {
-        const cutoff = latestTs - windowMs;
-        const filtered = allLogs.filter((l: any) => new Date(l.timestamp).getTime() >= cutoff);
-        if (filtered.length > 0) logs = filtered;
-      }
-    }
+    const {
+      logs,
+      recentLogs,
+      summaryCsv,
+      totalInputW,
+      totalOutputW,
+      avgEff,
+      peakDC,
+      peakAC,
+      avgLoss,
+      weatherSummary,
+      modeCounts,
+      avgBatterySoC,
+    } = buildTelemetryContext(allLogs, range);
 
-    // Evenly sample up to 40 points across the selected window in compact CSV format
-    // so Gemini processes the full curve in a few seconds instead of timing out.
-    const maxSamples = 40;
-    const step = logs.length > maxSamples ? Math.ceil(logs.length / maxSamples) : 1;
-    const recentLogs =
-      step > 1
-        ? logs.filter((_, idx) => idx % step === 0 || idx === logs.length - 1)
-        : logs;
-    const summaryCsv = [
-      "date,time,mode,soc%,battV,battA,pvV,pvA,pvW,acV,acA,acW,eff%,lossW,tempC",
-      ...recentLogs.map((l: any) => {
-        const d = new Date(l.timestamp);
-        const dt = d.toLocaleDateString([], { month: 'short', day: '2-digit' });
-        const tm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-        const soc = l.batterySoC !== undefined ? l.batterySoC : "";
-        const bv = l.batteryVolts !== undefined ? l.batteryVolts : "";
-        const ba = l.batteryAmps !== undefined ? l.batteryAmps : "";
-        return `${dt},${tm},${l.systemMode || "hybrid"},${soc},${bv},${ba},${l.solarVolts},${l.solarAmps},${l.solarWatts},${l.inverterVolts},${l.inverterAmps},${l.inverterWatts},${l.efficiency},${l.lossWatts},${l.panelTemp ?? ""}`;
-      }),
-    ].join("\n");
-
-    // Calculate aggregated metrics for the AI prompt
-    // Average efficiency ONLY across active conversion rows (0 < eff <= 98) so
-    // idle/nighttime 0% rows and pre-fix >98% outliers never drag avgEff down to ~10%.
-    const totalInputW = logs.reduce((sum, l) => sum + (Number(l.solarWatts) || 0), 0);
-    const totalOutputW = logs.reduce((sum, l) => sum + (Number(l.inverterWatts) || 0), 0);
-    const activeEffLogs = logs.filter((l: any) => {
-      const e = Number(l.efficiency);
-      return Number.isFinite(e) && e > 0 && e <= 98;
-    });
-    const avgEff =
-      activeEffLogs.length > 0
-        ? activeEffLogs.reduce((sum, l: any) => sum + Number(l.efficiency), 0) / activeEffLogs.length
-        : 0;
-    let peakDC = 0;
-    let peakAC = 0;
-    for (const l of logs) {
-      const s = Number(l.solarWatts) || 0;
-      const i = Number(l.inverterWatts) || 0;
-      if (s > peakDC) peakDC = s;
-      if (i > peakAC) peakAC = i;
-    }
-    const avgLoss = logs.reduce((sum, l) => sum + (Number(l.lossWatts) || 0), 0) / logs.length;
-
-    const weatherCounts = logs.reduce((acc: any, l) => {
-      const w = String(l.weather || '').toLowerCase();
-      if (w && w !== 'unknown') {
-        acc[w] = (acc[w] || 0) + 1;
-      }
-      return acc;
-    }, {});
-    const weatherSummary =
-      Object.keys(weatherCounts).length > 0
-        ? JSON.stringify(weatherCounts)
-        : weatherCache?.payload?.current
-        ? `Live sky: ${weatherCache.payload.current.condition} (${weatherCache.payload.current.cloudCoverPct}% clouds, ${weatherCache.payload.current.irradianceWm2} W/m²)`
-        : "Not logged on historical rows";
-
-    const modeCounts = logs.reduce((acc: any, l) => {
-      const mode = l.systemMode || 'grid-tied';
-      acc[mode] = (acc[mode] || 0) + 1;
-      return acc;
-    }, {});
-
-    const batteryLogs = logs.filter(l => l.batterySoC !== undefined);
-    const avgBatterySoC = batteryLogs.length > 0
-      ? (batteryLogs.reduce((sum, l) => sum + (l.batterySoC || 0), 0) / batteryLogs.length).toFixed(1) + "%"
-      : "N/A";
-
-    // Load real hardware specs from data/settings.json so AI Diagnostics always uses
-    // the configured solar array rating and battery bank profile (not a hardcoded 4000W).
-    let savedSettings: Record<string, any> = {};
-    try {
-      if (fs.existsSync(settingsFile)) {
-        savedSettings = JSON.parse(fs.readFileSync(settingsFile, "utf8")) || {};
-      }
-    } catch {}
-    const effectiveCapacityW =
-      (typeof savedSettings.maxSolarArrayWatts === "number" && savedSettings.maxSolarArrayWatts > 0)
-        ? savedSettings.maxSolarArrayWatts
-        : (typeof systemCapacityW === "number" && systemCapacityW > 0 ? systemCapacityW : 4000);
-    const batteryProfile = savedSettings.batteryNominalVolts
-      ? `${savedSettings.batteryNominalVolts}V ${savedSettings.batteryType || "Battery"}${savedSettings.batteryCapacityAh > 0 ? ` (${savedSettings.batteryCapacityAh} Ah)` : ""}`
-      : "Unknown";
+    const {
+      effectiveCapacityW,
+      batteryProfile,
+      ownerGreeting,
+      activeModelProfile,
+      activeProtocolDef,
+      inverterLabel,
+    } = loadHardwareProfile(systemCapacityW);
 
     const isDevDiagnostics = String(process.env.DEV_DIAGNOSTICS || "").toLowerCase() === "true";
 
@@ -988,7 +1151,6 @@ app.post("/api/analyze-performance", requireAuth, async (req, res) => {
       ? "You are Sunny Side Up's AI diagnostic engine running in DUAL MODE on a local development box. First, output the exact polished, customer-friendly Production Report that a paying homeowner ($75 plug-and-play hardware customer) would receive from these live metrics. Then, clearly separated below a horizontal rule, output a concise Developer Debug Audit inspecting the exact same data and customer report for firmware/Modbus/metric anomalies and code mitigations."
       : "You are Sunny Side Up, a smart AI diagnostic engineer for solar energy systems and grid-tie/hybrid inverters. Write a clear, reassuring, actionable report for a homeowner monitoring their solar & battery system.";
 
-    const ownerGreeting = savedSettings.ownerName ? `Prepared for: ${savedSettings.ownerName}\n` : "";
     const devAppendSection = isDevDiagnostics
       ? `
 
@@ -1010,10 +1172,6 @@ In this Dev-Only section:
 3. List concrete **code, Modbus register (0x0100/0x0210/0x0220), or UI filtering fixes/mitigations**.
 `
       : "";
-
-    const activeModelProfile = getModelById(savedSettings.inverterModelId);
-    const activeProtocolDef = getProtocolById(savedSettings.inverterProtocol || activeModelProfile.protocolId);
-    const inverterLabel = savedSettings.inverterModel || activeModelProfile.displayName;
 
     const prompt = `
 ${ownerGreeting}Analyze the following solar installation telemetry. The system has a rated DC solar array capacity of ${effectiveCapacityW} Watts, a ${batteryProfile} battery bank, and inverter ${inverterLabel} (protocol: ${activeProtocolDef.shortName}, rated AC output: ${activeModelProfile.ratedAcWatts}W).
@@ -1050,52 +1208,145 @@ ${devAppendSection}
 Keep your language clear, accurate, and grounded in the actual numbers. Do not use generic placeholders.
     `;
 
-    const t0 = Date.now();
-    const primaryModel = (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim();
-    const candidateModels = Array.from(
-      new Set([primaryModel, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash"])
+    const { text } = await runGeminiWithFallback(
+      prompt,
+      systemInstruction,
+      `report on ${logs.length} records, range=${range}, sampled=${recentLogs.length}`
     );
-
-    let response: any = null;
-    let usedModel = primaryModel;
-    let lastErr: any = null;
-
-    for (const modelName of candidateModels) {
-      try {
-        console.log(`[AI] Running ${modelName} on ${logs.length} records (range=${range}, sampled=${recentLogs.length})...`);
-        const callPromise = ai.models.generateContent({
-          model: modelName,
-          contents: prompt,
-          config: {
-            systemInstruction,
-            temperature: 0.5,
-          }
-        });
-        const timeoutPromise = new Promise((_, reject) =>
-          setTimeout(() => reject(new Error(`${modelName} timed out after 20s`)), 20000)
-        );
-        response = await Promise.race([callPromise, timeoutPromise]);
-        usedModel = modelName;
-        break;
-      } catch (err: any) {
-        lastErr = err;
-        console.warn(`[AI] ${modelName} failed (${err?.status || err?.code || err?.message}), trying next fallback...`);
-      }
-    }
-
-    if (!response) {
-      throw lastErr || new Error("All Gemini models are currently unavailable.");
-    }
-    console.log(`[AI] Completed with ${usedModel} in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
 
     res.json({
       timestamp: new Date().toISOString(),
-      report: response.text || "No analysis generated. Please check your data and try again."
+      report: text || "No analysis generated. Please check your data and try again."
     });
 
   } catch (err: any) {
     console.error("Gemini API Error:", err);
     res.status(500).json({ error: err.message || "Failed to generate AI performance report." });
+  }
+});
+
+// Interactive AI Q&A endpoint (supports follow-up conversation + optional telemetry logs)
+app.post("/api/ask-diagnostics", requireAuth, async (req, res) => {
+  try {
+    const {
+      question,
+      includeTelemetry = true,
+      range = '24H',
+      logs: bodyLogs,
+      systemCapacityW,
+      history,
+      priorReport,
+    } = req.body || {};
+
+    if (!ai) {
+      return res.status(400).json({
+        error: "Gemini API Key is not configured. Please add your GEMINI_API_KEY in the Secrets panel."
+      });
+    }
+
+    const cleanQuestion = typeof question === "string" ? question.trim() : "";
+    if (!cleanQuestion) {
+      return res.status(400).json({ error: "Please enter a question to ask the AI model." });
+    }
+    if (cleanQuestion.length > 2000) {
+      return res.status(400).json({ error: "Question is too long (max 2000 characters)." });
+    }
+
+    const {
+      effectiveCapacityW,
+      batteryProfile,
+      ownerGreeting,
+      activeModelProfile,
+      activeProtocolDef,
+      inverterLabel,
+    } = loadHardwareProfile(systemCapacityW);
+
+    let telemetryBlock = "";
+    let telemetryCount = 0;
+    let sampledCount = 0;
+    const shouldIncludeTelemetry = Boolean(includeTelemetry);
+
+    if (shouldIncludeTelemetry) {
+      const allLogs = loadLogsForRange(range, bodyLogs);
+
+      if (allLogs.length > 0) {
+        const ctx = buildTelemetryContext(allLogs, range);
+        telemetryCount = ctx.logs.length;
+        sampledCount = ctx.recentLogs.length;
+        telemetryBlock = `
+Telemetry Context (window: ${range}, ${ctx.logs.length} total records, ${ctx.recentLogs.length} evenly sampled):
+- Average DC Solar Power Input: ${(ctx.totalInputW / ctx.logs.length).toFixed(1)} W
+- Average AC Inverter Power Output: ${(ctx.totalOutputW / ctx.logs.length).toFixed(1)} W
+- Calculated Average Inverter Efficiency: ${ctx.avgEff.toFixed(1)}%
+- Peak Solar Array DC Power: ${ctx.peakDC} W
+- Peak Inverter AC Power Output: ${ctx.peakAC} W
+- Average System Power Loss: ${ctx.avgLoss.toFixed(1)} W
+- Weather conditions recorded: ${ctx.weatherSummary}
+- System modes recorded: ${JSON.stringify(ctx.modeCounts)}
+- Average Battery State of Charge (SoC): ${ctx.avgBatterySoC}
+
+Sampled CSV (${range}):
+${ctx.summaryCsv}
+`;
+      } else {
+        telemetryBlock = `\nTelemetry Context: User opted to include telemetry logs, but no log records exist yet.\n`;
+      }
+
+      if (typeof priorReport === "string" && priorReport.trim()) {
+        const clippedReport = priorReport.trim().slice(0, 4000);
+        telemetryBlock += `\nLatest Diagnostic Report (for follow-up reference):\n${clippedReport}\n`;
+      }
+    }
+
+    const safeHistory = Array.isArray(history)
+      ? history
+          .filter(
+            (m: any) =>
+              m &&
+              (m.role === "user" || m.role === "assistant") &&
+              typeof m.content === "string" &&
+              m.content.trim().length > 0
+          )
+          .slice(-10)
+      : [];
+
+    const historyBlock =
+      safeHistory.length > 0
+        ? `\nRecent Conversation History:\n${safeHistory
+            .map((m: any) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content.trim().slice(0, 1500)}`)
+            .join("\n\n")}\n`
+        : "";
+
+    const systemInstruction =
+      "You are Sunny Side Up, a sharp, practical AI solar & inverter diagnostic engineer. Answer the user's question directly and concisely in clean Markdown. When telemetry logs are provided, ground your answer in the actual numbers, timestamps, and modes from the logs and call out exact figures rather than guessing. When telemetry logs are NOT provided, answer using solar/inverter engineering knowledge tailored to their configured hardware profile, and never invent live readings.";
+
+    const prompt = `
+${ownerGreeting}Configured Hardware Profile:
+- Solar Array Capacity: ${effectiveCapacityW} W
+- Battery Bank: ${batteryProfile}
+- Inverter: ${inverterLabel} (protocol: ${activeProtocolDef.shortName}, rated AC output: ${activeModelProfile.ratedAcWatts} W)
+${telemetryBlock}${historyBlock}
+Current User Question:
+${cleanQuestion}
+    `.trim();
+
+    const { text, usedModel } = await runGeminiWithFallback(
+      prompt,
+      systemInstruction,
+      `ask includeTelemetry=${shouldIncludeTelemetry} range=${range} records=${telemetryCount} sampled=${sampledCount} history=${safeHistory.length}`
+    );
+
+    res.json({
+      timestamp: new Date().toISOString(),
+      answer: text || "No response generated. Please try rephrasing your question.",
+      model: usedModel,
+      includedTelemetry: shouldIncludeTelemetry && telemetryCount > 0,
+      telemetryCount,
+      range,
+    });
+  } catch (err: any) {
+    console.error("Gemini Q&A Error:", err);
+    res.status(500).json({ error: err.message || "Failed to get answer from AI model." });
   }
 });
 
@@ -1105,6 +1356,7 @@ async function startServer() {
 
   if (process.env.NODE_ENV !== "production") {
     console.log("Starting server in DEVELOPMENT mode with Vite Middleware...");
+    const { createServer: createViteServer } = await import("vite"); // dev-only: never loaded in production bundles
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -1115,7 +1367,15 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     console.log("Starting server in PRODUCTION mode...");
-    const distPath = path.join(process.cwd(), 'dist');
+    // Resolve the built frontend: explicit STATIC_DIR, else the folder this bundle lives in (works when the
+    // Tauri .deb/AppImage launches us with cwd = app-data dir), else ./dist relative to the cwd.
+    const distCandidates = [
+      process.env.STATIC_DIR,
+      typeof __dirname !== 'undefined' ? __dirname : undefined,
+      path.join(process.cwd(), 'dist'),
+    ].filter(Boolean) as string[];
+    const distPath = distCandidates.find((d) => fs.existsSync(path.join(d, 'index.html'))) || path.join(process.cwd(), 'dist');
+    console.log(`[static] serving frontend from ${distPath}`);
     app.use('/api', (_req, res) => {
       res.status(404).json({ error: 'API endpoint not found' });
     });

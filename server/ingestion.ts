@@ -20,14 +20,24 @@ export interface SanitizeResult {
   entry?: Record<string, any>;
 }
 
+export interface SocState {
+  soc: number;
+  tsMs: number;
+}
+
 const DEADBAND_AMPS = 0.2;
 const TRANSIENT_BATT_DEADBAND = 0.25;
 const MIN_ACTIVE_AC_WATTS = 18;
 const MAX_PHYSICAL_EFFICIENCY = 95.5;
+const MIN_VALID_TIMESTAMP_MS = Date.UTC(2024, 0, 1);
+const MAX_SOC_SLEW_PCT_PER_MIN = 2.0; // ±10% per 5 minutes
+const SOC_SMOOTH_MAX_GAP_MIN = 30;
+const SOC_HOLD_MAX_GAP_MIN = 10;
 
 export function sanitizeIngestedLog(
   raw: Record<string, any>,
-  mappedWeather?: string
+  mappedWeather?: string,
+  prevSocState?: SocState
 ): SanitizeResult {
   if (!raw || typeof raw !== 'object') {
     return { action: 'drop', reason: 'invalid_object' };
@@ -135,6 +145,50 @@ export function sanitizeIngestedLog(
     extra.pvStatusLabel = 'No PV Input';
   }
 
+  // 4. Clock sanity: an ESP32 with no internet (NTP unreachable) reports 1970-01-01. Stamp such rows with
+  // server receive time so they land on today's chart and are not rolled up as >72h-old history.
+  let timestamp = raw.timestamp;
+  if (timestamp !== undefined && timestamp !== null) {
+    const t = Date.parse(String(timestamp));
+    if (!Number.isFinite(t) || t < MIN_VALID_TIMESTAMP_MS) {
+      timestamp = new Date().toISOString();
+      extra.clockUnsynced = true;
+    }
+  }
+
+  // 5. SoC slew-rate limiter (dampens PowMr/SRNE voltage-lookup table spikes under load/bulk charge)
+  const rawSocNum =
+    raw.batterySoC !== undefined && raw.batterySoC !== null && Number.isFinite(Number(raw.batterySoC))
+      ? Math.max(0, Math.min(100, Number(raw.batterySoC)))
+      : undefined;
+  let smoothedSoc = rawSocNum;
+
+  if (rawSocNum !== undefined) {
+    extra.rawBatterySoC = rawSocNum;
+  }
+
+  if (prevSocState && Number.isFinite(prevSocState.soc) && Number.isFinite(prevSocState.tsMs)) {
+    const curTsMs = timestamp !== undefined && timestamp !== null ? Date.parse(String(timestamp)) : Date.now();
+    if (Number.isFinite(curTsMs) && curTsMs >= prevSocState.tsMs) {
+      const dtMin = (curTsMs - prevSocState.tsMs) / 60_000;
+      if (rawSocNum !== undefined) {
+        if (dtMin <= SOC_SMOOTH_MAX_GAP_MIN) {
+          const maxDelta = Math.max(0.2, dtMin * MAX_SOC_SLEW_PCT_PER_MIN);
+          const diff = rawSocNum - prevSocState.soc;
+          if (Math.abs(diff) > maxDelta) {
+            smoothedSoc = Number(
+              Math.max(0, Math.min(100, prevSocState.soc + Math.sign(diff) * maxDelta)).toFixed(1)
+            );
+            extra.socSmoothed = true;
+          }
+        }
+      } else if (dtMin <= SOC_HOLD_MAX_GAP_MIN) {
+        smoothedSoc = prevSocState.soc;
+        extra.socHeld = true;
+      }
+    }
+  }
+
   const curW = String(raw.weather || '').toLowerCase();
   const weather = (!curW || curW === 'unknown') && mappedWeather ? mappedWeather : raw.weather;
 
@@ -142,7 +196,9 @@ export function sanitizeIngestedLog(
     action: 'keep',
     entry: {
       ...raw,
+      ...(timestamp !== undefined ? { timestamp } : {}),
       ...(battA !== undefined ? { batteryAmps: battA } : {}),
+      ...(smoothedSoc !== undefined ? { batterySoC: smoothedSoc } : {}),
       efficiency: eff,
       lossWatts: lossW,
       weather,

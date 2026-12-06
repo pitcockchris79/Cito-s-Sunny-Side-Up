@@ -16,6 +16,7 @@ PORT="${PORT:-3000}"
 STORAGE_MODE="${STORAGE_MODE:-local}"
 GEMINI_KEY_ARG="${GEMINI_API_KEY:-}"
 NO_START=false
+BIND_HOST="${SUNNY_HOST:-0.0.0.0}"   # 0.0.0.0 so an ESP32 bridge on the LAN can POST telemetry; use --local-only for loopback
 DEV_MODE=false
 
 # ANSI colors (disabled automatically if not a TTY)
@@ -45,6 +46,8 @@ Options:
   --mode <mode>        Storage mode: local (SQLite/JSON) or firebase (default: local)
   --gemini-key <key>   Configure GEMINI_API_KEY in .env.local
   --dev                Launch development server after install instead of production build
+  --local-only         Bind 127.0.0.1 only (ESP32 bridge on the LAN will NOT be able to push)
+  --lan                Bind 0.0.0.0 (default; required for the ESP32 bridge)
   --no-start           Install, build, and configure desktop launcher without starting server
   -h, --help           Show this help message
 EOF
@@ -58,13 +61,15 @@ while [[ $# -gt 0 ]]; do
     --gemini-key) GEMINI_KEY_ARG="$2"; shift 2 ;;
     --dev)        DEV_MODE=true; shift ;;
     --no-start)   NO_START=true; shift ;;
+    --local-only) BIND_HOST=127.0.0.1; shift ;;
+    --lan)        BIND_HOST=0.0.0.0; shift ;;
     -h|--help)    usage; exit 0 ;;
     *)            err "Unknown option: $1"; usage; exit 1 ;;
   esac
 done
 
 printf "\n${YELLOW}☀  Sunny Side Up — Solar Inverter Telemetry Installer${RESET}\n"
-printf "${DIM}--------------------------------------------------------${RESET}\n\n"
+printf -- "${DIM}--------------------------------------------------------${RESET}\n\n"
 
 # 1. Ensure Node.js (>= 18) and npm are available
 ensure_node() {
@@ -140,7 +145,7 @@ if [[ ! -f "$ENV_FILE" ]]; then
 STORAGE_MODE=$STORAGE_MODE
 SQLITE_PATH=./data/sunny.db
 PORT=$PORT
-HOST=127.0.0.1
+HOST=$BIND_HOST
 GEMINI_API_KEY=$GEMINI_KEY_ARG
 # API_TOKEN=$(openssl rand -hex 24 2>/dev/null || echo "")
 EOF

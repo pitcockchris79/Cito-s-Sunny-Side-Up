@@ -1361,7 +1361,7 @@ static void checkConnectionWatchdog() {
     lastWifiOkMs = now;
   } else {
     uint32_t wifiDownMs = now - lastWifiOkMs;
-    if (wifiDownMs >= WIFI_FAIL_REBOOT_MS) {
+    if (lastWifiOkMs != 0 && wifiDownMs >= WIFI_FAIL_REBOOT_MS) {
       watchdogReboot("Wi-Fi STA disconnected > 120s");
     }
     if (wifiDownMs >= WIFI_RECONNECT_MS && (now - lastWifiReconnectTryMs >= WIFI_RECONNECT_MS)) {
@@ -1372,11 +1372,11 @@ static void checkConnectionWatchdog() {
     }
   }
 
-  if (now - lastInverterOkMs >= INV_FAIL_REBOOT_MS) {
+  if (lastInverterOkMs != 0 && now - lastInverterOkMs >= INV_FAIL_REBOOT_MS) {
     watchdogReboot("USB-OTG/Modbus inverter link silent > 90s");
   }
 
-  if (WiFi.status() == WL_CONNECTED && (now - lastServerOkMs >= SERVER_FAIL_REBOOT_MS)) {
+  if (WiFi.status() == WL_CONNECTED && lastServerOkMs != 0 && (now - lastServerOkMs >= SERVER_FAIL_REBOOT_MS)) {
     watchdogReboot("Server HTTP push failed > 180s");
   }
 }
@@ -1438,10 +1438,12 @@ void setup() {
 
   initArduinoOta();
 
-  uint32_t bootMs = millis();
-  lastWifiOkMs = bootMs;
-  lastServerOkMs = bootMs;
-  lastInverterOkMs = bootMs;
+  // 0 = "this link has not worked yet since boot". The reboot watchdogs below only arm once a link
+  // has worked at least once, so a freshly unboxed unit (no Wi-Fi creds yet / PC app not running /
+  // inverter not plugged in) stays up long enough to be configured instead of rebooting every 90-180 s.
+  lastWifiOkMs = 0;
+  lastServerOkMs = 0;
+  lastInverterOkMs = 0;
 }
 
 static uint16_t voltronicCrc16(const uint8_t* data, size_t len) {

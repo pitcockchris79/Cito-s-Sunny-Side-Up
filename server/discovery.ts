@@ -48,7 +48,7 @@ export class LanDiscoveryService {
   private bridges = new Map<string, DiscoveredBridge>();
   private running = false;
 
-  constructor(private readonly httpPort: number) {}
+  constructor(private readonly httpPort: number, private readonly bindHost: string = '0.0.0.0') {}
 
   getServerUrl(): string {
     const ip = process.env.ADVERTISE_HOST?.trim() || detectLanIpv4();
@@ -123,6 +123,9 @@ export class LanDiscoveryService {
         this.running = true;
         try { sock.setBroadcast(true); } catch {}
         console.log(`[discovery] UDP auto-discovery listening on 0.0.0.0:${DISCOVERY_UDP_PORT} (advertising ${this.getServerUrl()})`);
+        if (['127.0.0.1', 'localhost', '::1'].includes(this.bindHost)) {
+          console.warn(`[discovery] WARNING: HTTP server is bound to ${this.bindHost} (loopback only). ESP32 bridges can find this PC but their POSTs to ${this.getServerUrl()} will be refused. Set HOST=0.0.0.0 in .env.local (and ideally API_TOKEN) and restart.`);
+        }
       });
     } catch (err: any) {
       console.warn('[discovery] Failed to start UDP listener:', err?.message || err);
