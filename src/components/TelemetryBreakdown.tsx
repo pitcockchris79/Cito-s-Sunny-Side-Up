@@ -64,15 +64,17 @@ export const TelemetryBreakdown: React.FC<Props> = ({ log, logs = [] }) => {
   const batteryEstimate = React.useMemo(() => {
     let ratedAh = 100;
     let nominalVolts = 24;
+    let batteryType: string | undefined;
     try {
       const saved = localStorage.getItem('sunny_system_settings');
       if (saved) {
         const parsed = JSON.parse(saved);
         if (typeof parsed.batteryCapacityAh === 'number' && parsed.batteryCapacityAh > 0) ratedAh = parsed.batteryCapacityAh;
         if (typeof parsed.batteryNominalVolts === 'number' && parsed.batteryNominalVolts > 0) nominalVolts = parsed.batteryNominalVolts;
+        if (typeof parsed.batteryType === 'string' && parsed.batteryType.trim()) batteryType = parsed.batteryType.trim();
       }
     } catch {}
-    return estimateBatteryCapacity(logs, { ratedAh, nominalVolts });
+    return estimateBatteryCapacity(logs, { ratedAh, nominalVolts, batteryType });
   }, [logs]);
 
   if (!log) {
@@ -191,9 +193,15 @@ export const TelemetryBreakdown: React.FC<Props> = ({ log, logs = [] }) => {
         <Row label="STATE OF CHARGE" value={num(log.batterySoC, ' %', 0)} />
         <Row label="BATTERY USED KWH" value={num(extra.batteryUsedKwh, ' kWh', 3)} />
         <Row
-          label="CHARGE CURRENT"
-          value={formatBatteryFlow(extra.batteryChargeAmps ?? battAmps, extra.batteryDisplayAmps).text}
-          accent={formatBatteryFlow(extra.batteryChargeAmps ?? battAmps, extra.batteryDisplayAmps).accent}
+          label="CHARGE RATE"
+          value={
+            extra.acChargeAmps !== undefined && Number(extra.acChargeAmps) > 0
+              ? `+${Number(extra.acChargeAmps).toFixed(1)} A (AC)`
+              : extra.batteryChargeRate !== undefined && Number(extra.batteryChargeRate) > 0
+              ? `+${Number(extra.batteryChargeRate).toFixed(1)} A`
+              : '--'
+          }
+          accent={Number(extra.acChargeAmps || extra.batteryChargeRate || 0) > 0 ? 'text-emerald-400' : undefined}
         />
         <Row
           label="EST. BANK CAPACITY"
@@ -222,10 +230,27 @@ export const TelemetryBreakdown: React.FC<Props> = ({ log, logs = [] }) => {
           }
         />
         <Row
-          label="EST. RUNTIME"
-          value={formatRuntime(batteryEstimate.runtimeHours)}
-          accent={batteryEstimate.runtimeHours !== null ? 'text-emerald-400' : undefined}
+          label={batteryEstimate.chargeEtaHours !== null ? 'EST. TIME TO FULL' : 'EST. RUNTIME'}
+          value={
+            batteryEstimate.chargeEtaHours !== null
+              ? formatRuntime(batteryEstimate.chargeEtaHours)
+              : formatRuntime(batteryEstimate.runtimeHours)
+          }
+          accent={
+            batteryEstimate.chargeEtaHours !== null
+              ? 'text-sky-400'
+              : batteryEstimate.runtimeHours !== null
+              ? 'text-emerald-400'
+              : undefined
+          }
         />
+        {batteryEstimate.internalResistanceMohm !== null && (
+          <Row
+            label="EST. INTERNAL R"
+            value={`${batteryEstimate.internalResistanceMohm.toFixed(1)} mΩ${batteryEstimate.irCompensatedVolts !== null ? ` (Voc ${batteryEstimate.irCompensatedVolts.toFixed(1)}V)` : ''}`}
+            accent="text-slate-300"
+          />
+        )}
       </Panel>
     </div>
   );

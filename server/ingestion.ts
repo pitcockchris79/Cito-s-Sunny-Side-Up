@@ -23,6 +23,10 @@ export interface SanitizeResult {
 export interface SocState {
   soc: number;
   tsMs: number;
+  /** Optional configured bank capacity (Ah) to enable Coulomb-counting + OCV-anchor hybrid SoC. */
+  capacityAh?: number;
+  /** Optional Coulombic efficiency (0.85..1.0, default 0.96). */
+  coulombicEff?: number;
 }
 
 const DEADBAND_AMPS = 0.2;
@@ -121,7 +125,9 @@ export function sanitizeIngestedLog(
       batteryDisplayAmps = Number(Math.abs(battA).toFixed(2));
       batteryFlowState = 'CHARGING';
     } else if (explicitChargingFlag && mainsBypass && battA > 0) {
-      // Guard against drivers that send positive current while explicitly flagged as charging in bypass
+      // Guard against drivers that send positive current while explicitly flagged as charging in bypass:
+      // normalize both stored batteryAmps (< 0 = charging) and consumer batteryDisplayAmps (+A)
+      battA = Number((-Math.abs(battA)).toFixed(2));
       batteryDisplayAmps = Number(Math.abs(battA).toFixed(2));
       batteryFlowState = 'CHARGING';
     } else {
@@ -171,7 +177,39 @@ export function sanitizeIngestedLog(
     const curTsMs = timestamp !== undefined && timestamp !== null ? Date.parse(String(timestamp)) : Date.now();
     if (Number.isFinite(curTsMs) && curTsMs >= prevSocState.tsMs) {
       const dtMin = (curTsMs - prevSocState.tsMs) / 60_000;
-      if (rawSocNum !== undefined) {
+      const capAh = typeof prevSocState.capacityAh === 'number' && prevSocState.capacityAh > 0 ? prevSocState.capacityAh : undefined;
+      const etaC = typeof prevSocState.coulombicEff === 'number' && prevSocState.coulombicEff > 0.5 && prevSocState.coulombicEff <= 1 ? prevSocState.coulombicEff : 0.96;
+
+      if (capAh && battA !== undefined && dtMin > 0 && dtMin <= SOC_SMOOTH_MAX_GAP_MIN) {
+        // Hybrid Coulomb-counting + OCV-anchor estimator:
+        //   battA > 0 discharges SoC down, battA < 0 charges SoC up
+        const dtHr = dtMin / 60;
+        const effFactor = battA < 0 ? etaC : 1.0;
+        const deltaSocCoulomb = (-(battA * effFactor) * dtHr / capAh) * 100;
+        let predictedSoc = Math.max(0, Math.min(100, prevSocState.soc + deltaSocCoulomb));
+
+        if (rawSocNum !== undefined) {
+          const isResting = Math.abs(battA) < Math.max(0.5, 0.02 * capAh);
+          const isTopAbsorb = rawSocNum >= 99 && battA <= 0 && Math.abs(battA) < Math.max(1.0, 0.05 * capAh);
+          if (isTopAbsorb) {
+            predictedSoc = 100;
+          } else if (isResting) {
+            // Gently fuse 15% toward inverter OCV when resting
+            predictedSoc = predictedSoc * 0.85 + rawSocNum * 0.15;
+          } else {
+            // Under load/charge, allow a small 5% drift toward OCV to prevent unbounded drift
+            predictedSoc = predictedSoc * 0.95 + rawSocNum * 0.05;
+          }
+          if (Math.abs(rawSocNum - predictedSoc) > 1.0) {
+            extra.socSmoothed = true;
+            extra.socMethod = 'coulomb_ocv';
+          }
+        } else {
+          extra.socHeld = true;
+          extra.socMethod = 'coulomb_only';
+        }
+        smoothedSoc = Number(Math.max(0, Math.min(100, predictedSoc)).toFixed(1));
+      } else if (rawSocNum !== undefined) {
         if (dtMin <= SOC_SMOOTH_MAX_GAP_MIN) {
           const maxDelta = Math.max(0.2, dtMin * MAX_SOC_SLEW_PCT_PER_MIN);
           const diff = rawSocNum - prevSocState.soc;

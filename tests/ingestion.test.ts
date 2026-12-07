@@ -143,4 +143,24 @@ describe('Ingestion Guardrails & Normalization', () => {
     expect(relocked.entry!.batterySoC).toBe(95);
     expect(relocked.entry!.extra.socSmoothed).toBeUndefined();
   });
+
+  it('uses Coulomb-counting + OCV-anchor hybrid SoC when capacityAh is provided', () => {
+    const t0 = Date.parse('2026-12-06T12:00:00Z');
+    // 100Ah bank discharging at +10A for 6 minutes = -1Ah = -1% SoC (from 80% -> ~79%)
+    // even if raw voltage-lookup SoC spikes down to 50% under load sag.
+    const res = sanitizeIngestedLog(
+      {
+        timestamp: '2026-12-06T12:06:00Z',
+        solarVolts: 0, solarAmps: 0, solarWatts: 0,
+        inverterVolts: 120, inverterWatts: 240,
+        batteryVolts: 25.8, batteryAmps: 10, batterySoC: 50, efficiency: 88,
+      },
+      undefined,
+      { soc: 80, tsMs: t0, capacityAh: 100, coulombicEff: 0.99 }
+    );
+    expect(res.entry!.batterySoC).toBeGreaterThan(75);
+    expect(res.entry!.batterySoC).toBeLessThan(80);
+    expect(res.entry!.extra.socSmoothed).toBe(true);
+    expect(res.entry!.extra.socMethod).toBe('coulomb_ocv');
+  });
 });

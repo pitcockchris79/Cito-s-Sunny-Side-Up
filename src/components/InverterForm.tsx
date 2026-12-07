@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { efficiency as computeEfficiency, lossWatts as computeLossWatts } from '../lib/metrics';
 import { LogEntry } from '../types';
 import { Zap, Sun, PlusCircle, RefreshCw, Thermometer, Info } from 'lucide-react';
 
@@ -39,8 +40,8 @@ export const InverterForm: React.FC<InverterFormProps> = ({ systemMode, onAddLog
 
     const sW = Math.round(sv * sa);
     const iW = Math.round(iv * ia);
-    const eff = sW > 0 ? Number(((iW / sW) * 100).toFixed(1)) : 0;
-    const loss = sW - iW;
+    const eff = computeEfficiency({ solarWatts: sW, inverterWatts: iW });
+    const loss = computeLossWatts({ solarWatts: sW, inverterWatts: iW });
 
     setSolarWatts(sW);
     setInverterWatts(iW);

@@ -67,10 +67,13 @@ export const SystemEventsLog: React.FC<Props> = ({ logs }) => {
       const ts = new Date(log.timestamp).getTime();
       const ex: Record<string, any> = (log as any).extra || {};
 
-      // 1. Telemetry disconnect / gap > 90s
+      // 1. Telemetry disconnect / gap (> 90s for live 5s rows, > 600s for 5m rolled-up rows)
       if (prevTs !== null) {
         const gapSec = (ts - prevTs) / 1000;
-        if (gapSec > 90) {
+        const prevLog = sorted[i - 1];
+        const isRollupPair = String(log.id || '').startsWith('rollup-') || String(prevLog?.id || '').startsWith('rollup-');
+        const gapThresholdSec = isRollupPair ? 600 : 90;
+        if (gapSec > gapThresholdSec) {
           out.push({
             id: `disc-${i}`,
             timestamp: log.timestamp,
@@ -115,7 +118,7 @@ export const SystemEventsLog: React.FC<Props> = ({ logs }) => {
         prevInvOn = ex.inverterOn;
       }
 
-      // 3. Inverter fault state (SRNE machineState >= 7)
+      // 3. Inverter fault state (SRNE machineState >= 7; some older models use 6)
       const ms = Number(ex.machineState);
       if (Number.isFinite(ms) && ms >= 7) {
         if (!invFaultActive) {

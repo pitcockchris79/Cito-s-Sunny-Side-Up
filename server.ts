@@ -22,6 +22,7 @@ import {
   compareRawAgainstExpected,
 } from "./server/drivers/index.js";
 import { sanitizeIngestedLog, type SocState } from "./server/ingestion.js";
+import { lttbDownsample } from "./src/lib/metrics.js";
 import { LanDiscoveryService, DISCOVERY_UDP_PORT, detectLanIpv4 } from "./server/discovery.js";
 
 const envFiles = ['.env.local', '.env'].filter(p => fs.existsSync(path.resolve(process.cwd(), p)));
@@ -202,13 +203,26 @@ let lastDirectPushMs = 0;
 let lastAutoPulledId = "";
 let lastSocState: SocState | undefined;
 
+function getBatteryConfigForSoc(): { capacityAh?: number; coulombicEff?: number } {
+  try {
+    if (fs.existsSync(settingsFile)) {
+      const s = JSON.parse(fs.readFileSync(settingsFile, "utf8")) || {};
+      const capacityAh = typeof s.batteryCapacityAh === "number" && s.batteryCapacityAh > 0 ? s.batteryCapacityAh : undefined;
+      const t = String(s.batteryType || "").toLowerCase();
+      const coulombicEff = t.includes("lifepo4") || t.includes("lfp") ? 0.99 : t.includes("agm") || t.includes("gel") ? 0.92 : t.includes("flooded") ? 0.88 : 0.96;
+      return { capacityAh, coulombicEff };
+    }
+  } catch { /* ignore */ }
+  return {};
+}
+
 if (storage.mode === 'local') {
   try {
     const latestRow = storage.listLogs(1)[0];
     if (latestRow && typeof latestRow.batterySoC === 'number' && Number.isFinite(latestRow.batterySoC)) {
       const tsMs = Date.parse(latestRow.timestamp);
       if (Number.isFinite(tsMs)) {
-        lastSocState = { soc: latestRow.batterySoC, tsMs };
+        lastSocState = { soc: latestRow.batterySoC, tsMs, ...getBatteryConfigForSoc() };
       }
     }
   } catch { /* ignore */ }
@@ -219,7 +233,7 @@ function updateLastSocState(entry: Record<string, any>) {
   const tsMs = entry.timestamp ? Date.parse(String(entry.timestamp)) : Date.now();
   if (!Number.isFinite(tsMs)) return;
   if (!lastSocState || tsMs >= lastSocState.tsMs) {
-    lastSocState = { soc: entry.batterySoC, tsMs };
+    lastSocState = { soc: entry.batterySoC, tsMs, ...getBatteryConfigForSoc() };
   }
 }
 
@@ -590,19 +604,37 @@ app.get("/api/weather", requireAuth, async (_req, res) => {
     const lat = Number.isFinite(Number(cfg.weatherLat)) ? Number(cfg.weatherLat) : 43.6156;
     const lon = Number.isFinite(Number(cfg.weatherLon)) ? Number(cfg.weatherLon) : -84.2472;
     const arrayWatts = Number(cfg.maxSolarArrayWatts) > 0 ? Number(cfg.maxSolarArrayWatts) : 2600;
+    const tiltDeg = Number.isFinite(Number(cfg.panelTiltDeg)) ? Math.max(0, Math.min(90, Number(cfg.panelTiltDeg))) : Math.round(Math.abs(lat));
+    const azimuthDeg = Number.isFinite(Number(cfg.panelAzimuthDeg)) ? Number(cfg.panelAzimuthDeg) : 0;
     const apiKey = String(cfg.weatherApiKey || "").trim();
-    const cacheKey = `${provider}:${lat.toFixed(4)}:${lon.toFixed(4)}:${arrayWatts}`;
+    const cacheKey = `${provider}:${lat.toFixed(4)}:${lon.toFixed(4)}:${arrayWatts}:${tiltDeg}:${azimuthDeg}`;
+
+    const pad2 = (n: number) => String(n).padStart(2, "0");
+    const toLocalHourKey = (d: Date) =>
+      `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}`;
+    const toLocalDayKey = (d: Date) =>
+      `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 
     let rawWeather: {
       current: { tempC: number; cloudCoverPct: number; irradianceWm2: number; condition: string };
-      hourly: Array<{ iso: string; hourLabel: string; dayKey: string; tempC: number; cloudCoverPct: number; irradianceWm2: number; condition: string }>;
+      hourly: Array<{
+        iso: string;
+        hrKey: string;
+        hourLabel: string;
+        dayKey: string;
+        stepHours: number;
+        tempC: number;
+        cloudCoverPct: number;
+        irradianceWm2: number;
+        condition: string;
+      }>;
     };
 
     if (weatherCache && weatherCache.key === cacheKey && Date.now() - weatherCache.fetchedAt < 15 * 60 * 1000) {
       rawWeather = weatherCache.payload;
     } else if (provider === "openweathermap" && apiKey) {
       const url = `https://api.openweathermap.org/data/2.5/forecast?lat=${lat}&lon=${lon}&appid=${encodeURIComponent(apiKey)}&units=metric`;
-      const r = await fetch(url);
+      const r = await fetch(url, { signal: AbortSignal.timeout(8000) });
       if (!r.ok) throw new Error(`OpenWeatherMap HTTP ${r.status}`);
       const owm: any = await r.json();
       const list = Array.isArray(owm?.list) ? owm.list.slice(0, 16) : [];
@@ -610,13 +642,14 @@ app.get("/api/weather", requireAuth, async (_req, res) => {
         const d = new Date((item.dt || 0) * 1000);
         const hr = d.getHours();
         const clouds = Number(item.clouds?.all) || 0;
-        // Approximate clear-sky irradiance curve (W/m²) modulated by cloud cover
         const sunElev = Math.max(0, Math.sin(((hr - 6) / 12) * Math.PI));
         const irr = Math.round(900 * sunElev * (1 - 0.75 * Math.pow(clouds / 100, 3)));
         return {
           iso: d.toISOString(),
+          hrKey: toLocalHourKey(d),
           hourLabel: d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-          dayKey: d.toISOString().slice(0, 10),
+          dayKey: toLocalDayKey(d),
+          stepHours: 3, // OWM /data/2.5/forecast returns 3-hour buckets
           tempC: Number(item.main?.temp) || 0,
           cloudCoverPct: clouds,
           irradianceWm2: irr,
@@ -635,34 +668,46 @@ app.get("/api/weather", requireAuth, async (_req, res) => {
       };
       weatherCache = { key: cacheKey, fetchedAt: Date.now(), payload: rawWeather };
     } else {
-      const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,cloud_cover,weather_code,shortwave_radiation&hourly=temperature_2m,cloud_cover,shortwave_radiation,weather_code&forecast_days=2&timezone=auto`;
-      const r = await fetch(url);
+      // Request past_days=3 so empirical derate learning never resets at midnight,
+      // and global_tilted_irradiance (POA) for seasonal tilt accuracy.
+      const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&tilt=${tiltDeg}&azimuth=${azimuthDeg}&current=temperature_2m,cloud_cover,weather_code,shortwave_radiation,global_tilted_irradiance&hourly=temperature_2m,cloud_cover,shortwave_radiation,global_tilted_irradiance,weather_code&past_days=3&forecast_days=2&timezone=auto`;
+      const r = await fetch(url, { signal: AbortSignal.timeout(8000) });
       if (!r.ok) throw new Error(`Open-Meteo HTTP ${r.status}`);
       const om: any = await r.json();
       const times: string[] = Array.isArray(om?.hourly?.time) ? om.hourly.time : [];
       const temps: number[] = Array.isArray(om?.hourly?.temperature_2m) ? om.hourly.temperature_2m : [];
       const clouds: number[] = Array.isArray(om?.hourly?.cloud_cover) ? om.hourly.cloud_cover : [];
-      const rads: number[] = Array.isArray(om?.hourly?.shortwave_radiation) ? om.hourly.shortwave_radiation : [];
+      const radsGhi: number[] = Array.isArray(om?.hourly?.shortwave_radiation) ? om.hourly.shortwave_radiation : [];
+      const radsPoa: number[] = Array.isArray(om?.hourly?.global_tilted_irradiance) ? om.hourly.global_tilted_irradiance : [];
       const codes: number[] = Array.isArray(om?.hourly?.weather_code) ? om.hourly.weather_code : [];
 
       const hourly = times.map((t, idx) => {
         const d = new Date(t);
+        const poaVal = Number(radsPoa[idx]);
+        const ghiVal = Number(radsGhi[idx]);
+        const irr = Number.isFinite(poaVal) && poaVal >= 0 ? poaVal : (Number.isFinite(ghiVal) ? ghiVal : 0);
         return {
           iso: t,
+          hrKey: t.slice(0, 13),
           hourLabel: Number.isNaN(d.getTime()) ? t.slice(11, 16) : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
           dayKey: t.slice(0, 10),
+          stepHours: 1,
           tempC: Number(temps[idx]) || 0,
           cloudCoverPct: Number(clouds[idx]) || 0,
-          irradianceWm2: Math.max(0, Math.round(Number(rads[idx]) || 0)),
+          irradianceWm2: Math.max(0, Math.round(irr)),
           condition: wmoCondition(Number(codes[idx]) || 0),
         };
       });
+
+      const curPoa = Number(om?.current?.global_tilted_irradiance);
+      const curGhi = Number(om?.current?.shortwave_radiation);
+      const curIrr = Number.isFinite(curPoa) && curPoa >= 0 ? curPoa : (Number.isFinite(curGhi) ? curGhi : 0);
 
       rawWeather = {
         current: {
           tempC: Number(om?.current?.temperature_2m) || 0,
           cloudCoverPct: Number(om?.current?.cloud_cover) || 0,
-          irradianceWm2: Math.max(0, Math.round(Number(om?.current?.shortwave_radiation) || 0)),
+          irradianceWm2: Math.max(0, Math.round(curIrr)),
           condition: wmoCondition(Number(om?.current?.weather_code) || 0),
         },
         hourly,
@@ -670,9 +715,15 @@ app.get("/api/weather", requireAuth, async (_req, res) => {
       weatherCache = { key: cacheKey, fetchedAt: Date.now(), payload: rawWeather };
     }
 
-    // Self-learning PV forecast: correlate actual logged solarWatts by hour with irradiance (last 48h only)
+    // NOCT cell-temperature derating: T_cell = T_amb + ((45 - 20)/800) * G_POA, γ = -0.4%/°C
+    const tempDerate = (tempC: number, irrWm2: number) => {
+      const cellC = tempC + (25 / 800) * irrWm2;
+      return Math.max(0.75, Math.min(1.12, 1 - 0.004 * (cellC - 25)));
+    };
+
+    // Self-learning PV forecast: correlate actual logged solarWatts by hour with POA irradiance (last 72h)
     const actualByHourKey = new Map<string, { sum: number; count: number }>();
-    const weatherCutoffIso = new Date(Date.now() - 48 * 3_600_000).toISOString();
+    const weatherCutoffIso = new Date(Date.now() - 72 * 3_600_000).toISOString();
     const logs = storage.mode === "local"
       ? (storage.listLogsSince ? storage.listLogsSince(weatherCutoffIso) : storage.listLogs())
       : [];
@@ -680,9 +731,7 @@ app.get("/api/weather", requireAuth, async (_req, res) => {
       if (!l?.timestamp) continue;
       const d = new Date(l.timestamp);
       if (Number.isNaN(d.getTime())) continue;
-      // Local YYYY-MM-DDTHH bucket
-      const pad = (n: number) => String(n).padStart(2, "0");
-      const key = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}`;
+      const key = toLocalHourKey(d);
       const cur = actualByHourKey.get(key) || { sum: 0, count: 0 };
       cur.sum += Math.max(0, Number(l.solarWatts) || 0);
       cur.count += 1;
@@ -692,11 +741,10 @@ app.get("/api/weather", requireAuth, async (_req, res) => {
     // Learn empirical array derate factor from matched daylight hours (irradiance >= 80 W/m²)
     const ratios: number[] = [];
     for (const h of rawWeather.hourly) {
-      const hrKey = h.iso.slice(0, 13);
-      const act = actualByHourKey.get(hrKey);
+      const act = actualByHourKey.get(h.hrKey);
       if (act && act.count > 0 && h.irradianceWm2 >= 80) {
         const avgW = act.sum / act.count;
-        const theoreticalW = arrayWatts * (h.irradianceWm2 / 1000);
+        const theoreticalW = arrayWatts * (h.irradianceWm2 / 1000) * tempDerate(h.tempC, h.irradianceWm2);
         if (theoreticalW > 20 && avgW > 5) {
           const ratio = avgW / theoreticalW;
           if (ratio >= 0.15 && ratio <= 1.15) ratios.push(ratio);
@@ -708,26 +756,38 @@ app.get("/api/weather", requireAuth, async (_req, res) => {
     let learnedDerate = defaultDerate;
     if (ratios.length > 0) {
       ratios.sort((a, b) => a - b);
-      const med = ratios[Math.floor(ratios.length / 2)];
+      const mid = Math.floor(ratios.length / 2);
+      const med = ratios.length % 2 === 0 ? (ratios[mid - 1] + ratios[mid]) / 2 : ratios[mid];
       // Smoothly blend empirical median with default as more daylight hours are observed
       const weight = Math.min(0.85, ratios.length / 10);
       learnedDerate = Math.max(0.25, Math.min(1.0, defaultDerate * (1 - weight) + med * weight));
     }
 
-    const enrichedHourly = rawWeather.hourly.map((h) => {
-      const hrKey = h.iso.slice(0, 13);
-      const act = actualByHourKey.get(hrKey);
+    const todayKey = toLocalDayKey(new Date());
+    const tomorrowDate = new Date();
+    tomorrowDate.setDate(tomorrowDate.getDate() + 1);
+    const tomorrowKey = toLocalDayKey(tomorrowDate);
+
+    // Return today + tomorrow to the forecast chart while using past_days for calibration
+    const forecastWindow = rawWeather.hourly.filter(
+      (h) => h.dayKey >= todayKey
+    );
+    const displayHourly = (forecastWindow.length > 0 ? forecastWindow : rawWeather.hourly).map((h) => {
+      const act = actualByHourKey.get(h.hrKey);
       const actualPvWatts = act && act.count > 0 ? Math.round(act.sum / act.count) : null;
-      const forecastPvWatts = Math.round(arrayWatts * (h.irradianceWm2 / 1000) * learnedDerate);
+      const forecastPvWatts = Math.round(
+        arrayWatts * (h.irradianceWm2 / 1000) * tempDerate(h.tempC, h.irradianceWm2) * learnedDerate
+      );
       return { ...h, actualPvWatts, forecastPvWatts };
     });
 
-    const days = Array.from(new Set(enrichedHourly.map((h) => h.dayKey)));
-    const todayKey = days[0] || "";
-    const tomorrowKey = days[1] || "";
     const sumKwh = (day: string) =>
       Math.round(
-        (enrichedHourly.filter((h) => h.dayKey === day).reduce((s, h) => s + h.forecastPvWatts, 0) / 1000) * 100
+        (displayHourly
+          .filter((h) => h.dayKey === day)
+          .reduce((s, h) => s + h.forecastPvWatts * (h.stepHours || 1), 0) /
+          1000) *
+          100
       ) / 100;
 
     res.json({
@@ -736,12 +796,13 @@ app.get("/api/weather", requireAuth, async (_req, res) => {
       lat,
       lon,
       arrayWatts,
+      tiltDeg,
       current: rawWeather.current,
       learnedDeratePct: Math.round(learnedDerate * 100),
       learnedHours: ratios.length,
       todayForecastKwh: sumKwh(todayKey),
       tomorrowForecastKwh: sumKwh(tomorrowKey),
-      hourly: enrichedHourly,
+      hourly: displayHourly,
     });
   } catch (err: any) {
     console.error("[weather] Fetch failed:", err?.message || err);
@@ -755,20 +816,28 @@ app.get("/api/logs", requireAuth, (req, res) => {
     if (storage.mode === 'local') {
       const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : undefined;
       const allFlag = req.query.all === '1' || req.query.all === 'true';
-      const maxPoints = req.query.maxPoints
-        ? parseInt(req.query.maxPoints as string, 10)
+      const rawMax = req.query.maxPoints ? parseInt(req.query.maxPoints as string, 10) : NaN;
+      const maxPoints = Number.isFinite(rawMax) && rawMax > 0
+        ? rawMax
         : (!limit && !allFlag ? 4000 : undefined);
 
       let logs = storage.listLogs(limit);
 
-      // Keep the newest 200 raw readings intact and evenly downsample older history
-      // so the browser stays fast even with 500k+ rows in SQLite.
+      // Keep the newest 200 raw readings intact and LTTB-downsample older history
+      // so peaks/sags stay visible while keeping payloads fast.
       if (maxPoints && maxPoints > 200 && logs.length > maxPoints) {
         const newestRaw = logs.slice(0, 200);
-        const older = logs.slice(200);
+        const olderAsc = logs.slice(200).reverse();
         const budget = maxPoints - 200;
-        const step = Math.ceil(older.length / budget);
-        const sampledOlder = older.filter((_, idx) => idx % step === 0 || idx === older.length - 1);
+        const sampledOlder = lttbDownsample(
+          olderAsc,
+          budget,
+          (l, idx) => {
+            const t = Date.parse(l.timestamp);
+            return Number.isFinite(t) ? t : idx;
+          },
+          (l) => (Number(l.solarWatts) || 0) + (Number(l.inverterWatts) || 0)
+        ).reverse();
         logs = [...newestRaw, ...sampledOlder];
       }
       return res.json({ logs });
@@ -967,10 +1036,20 @@ function buildTelemetryContext(allLogs: any[], range: string) {
   const totalOutputW = logs.reduce((sum, l) => sum + (Number(l.inverterWatts) || 0), 0);
   const activeEffLogs = logs.filter((l: any) => {
     const e = Number(l.efficiency);
-    return Number.isFinite(e) && e > 0 && e <= 98;
+    const acW = Number(l.inverterWatts) || 0;
+    return Number.isFinite(e) && e > 0 && e <= 98 && acW >= 18;
   });
+  // Energy-weighted efficiency across active inverting rows: Σ(acW) / Σ(acW + lossW)
+  const activeAcSum = activeEffLogs.reduce((sum, l: any) => sum + Math.max(0, Number(l.inverterWatts) || 0), 0);
+  const activeInSum = activeEffLogs.reduce((sum, l: any) => {
+    const ac = Math.max(0, Number(l.inverterWatts) || 0);
+    const loss = Math.max(0, Number(l.lossWatts) || 0);
+    return sum + ac + loss;
+  }, 0);
   const avgEff =
-    activeEffLogs.length > 0
+    activeInSum > 0
+      ? Math.min(98, (activeAcSum / activeInSum) * 100)
+      : activeEffLogs.length > 0
       ? activeEffLogs.reduce((sum, l: any) => sum + Number(l.efficiency), 0) / activeEffLogs.length
       : 0;
   let peakDC = 0;
@@ -1144,7 +1223,7 @@ app.post("/api/analyze-performance", requireAuth, async (req, res) => {
       prevModeScan = m;
       if ((Number(l.inverterWatts) || 0) === 0 && (Number(l.inverterVolts) || 0) === 0 && (Number(l.solarWatts) || 0) > 10) zeroInvVCount++;
       if ((Number(l.efficiency) || 0) > 98) impossibleEffCount++;
-      if (!ex.mainsBypass && (Number(l.inverterWatts) || 0) > 20 && Math.abs(Number(l.batteryAmps) || 0) < 0.2) zeroBattAWhileInverting++;
+      if (!ex.mainsBypass && (Number(l.inverterWatts) || 0) > 20 && (Number(l.solarWatts) || 0) < (Number(l.inverterWatts) || 0) * 0.5 && Math.abs(Number(l.batteryAmps) || 0) < 0.2) zeroBattAWhileInverting++;
     }
 
     const systemInstruction = isDevDiagnostics

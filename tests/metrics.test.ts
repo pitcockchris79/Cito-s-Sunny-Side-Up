@@ -8,6 +8,7 @@ import {
   apparentPowerVA,
   powerFactor,
   estimateBatteryCapacity,
+  lttbDownsample,
 } from '../src/lib/metrics';
 
 describe('efficiency()', () => {
@@ -197,5 +198,36 @@ describe('estimateBatteryCapacity()', () => {
     expect(res.cyclesAnalyzed).toBe(1);
     expect(res.runtimeHours).not.toBeNull();
     expect(res.runtimeHours!).toBeGreaterThan(3);
+  });
+
+  it('estimates online internal resistance (R_int) from step-load edges and charge ETA when charging', () => {
+    const base = new Date('2026-12-06T12:00:00Z').getTime();
+    const logs = [
+      { timestamp: new Date(base).toISOString(), batteryVolts: 26.8, batteryAmps: 2, batterySoC: 70 },
+      // +20A load step -> -0.8V sag => R_int = 0.8 / 20 = 40 mΩ
+      { timestamp: new Date(base + 10_000).toISOString(), batteryVolts: 26.0, batteryAmps: 22, batterySoC: 70 },
+      // Transition to -10A charging (-32A step -> +1.28V rise => 40 mΩ)
+      { timestamp: new Date(base + 20_000).toISOString(), batteryVolts: 27.28, batteryAmps: -10, batterySoC: 70 },
+      { timestamp: new Date(base + 30_000).toISOString(), batteryVolts: 27.2, batteryAmps: -10, batterySoC: 70 },
+      { timestamp: new Date(base + 40_000).toISOString(), batteryVolts: 27.2, batteryAmps: -10, batterySoC: 70 },
+      { timestamp: new Date(base + 50_000).toISOString(), batteryVolts: 27.2, batteryAmps: -10, batterySoC: 70 },
+    ];
+    const res = estimateBatteryCapacity(logs, { ratedAh: 100, nominalVolts: 24, batteryType: 'LiFePO4' });
+    expect(res.internalResistanceMohm).not.toBeNull();
+    expect(res.internalResistanceMohm!).toBeCloseTo(40, 0);
+    expect(res.irCompensatedVolts).not.toBeNull();
+    expect(res.chargeEtaHours).not.toBeNull();
+    expect(res.chargeEtaHours!).toBeGreaterThan(2);
+  });
+});
+
+describe('lttbDownsample()', () => {
+  it('preserves endpoints and sharp transient peaks that stride sampling drops', () => {
+    const pts = Array.from({ length: 100 }, (_, i) => ({ x: i, y: i === 53 ? 2500 : 100 }));
+    const out = lttbDownsample(pts, 10, (p) => p.x, (p) => p.y);
+    expect(out.length).toBe(10);
+    expect(out[0].x).toBe(0);
+    expect(out[out.length - 1].x).toBe(99);
+    expect(out.some((p) => p.y === 2500)).toBe(true);
   });
 });

@@ -18,6 +18,7 @@ import {
 } from 'recharts';
 import { LogEntry } from '../types';
 import { apiFetch } from '../lib/api';
+import { lttbDownsample } from '../lib/metrics';
 import { TrendingUp, Activity, Battery, Zap, Thermometer, BarChart3, Gauge, Calendar, CloudSun } from 'lucide-react';
 
 interface AnalyticsChartsProps {
@@ -81,8 +82,17 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({ logs }) => {
 
   const chartData = React.useMemo(() => {
     const maxPoints = 160;
-    const step = filteredLogs.length > maxPoints ? Math.ceil(filteredLogs.length / maxPoints) : 1;
-    const sampled = step > 1 ? filteredLogs.filter((_, idx) => idx % step === 0 || idx === filteredLogs.length - 1) : filteredLogs;
+    const sampled = filteredLogs.length > maxPoints
+      ? lttbDownsample(
+          filteredLogs,
+          maxPoints,
+          (l, idx) => {
+            const t = new Date(l.timestamp).getTime();
+            return Number.isFinite(t) ? t : idx;
+          },
+          (l) => (Number(l.solarWatts) || 0) + (Number(l.inverterWatts) || 0)
+        )
+      : filteredLogs;
 
     return sampled.map((log) => {
       const d = new Date(log.timestamp);
@@ -90,9 +100,11 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({ logs }) => {
       const extra: Record<string, any> = (log as any).extra || {};
       const battAmps = Number(extra.batteryAmps ?? log.batteryAmps);
       const battVolts = Number(extra.batteryVolts ?? log.batteryVolts) || 0;
-      // Convention in this app: negative batteryAmps = charging, positive = discharging
-      const netBattAmps = Number.isFinite(battAmps) ? Number((-battAmps).toFixed(2)) : 0;
-      const netBattWatts = Number.isFinite(battAmps) && battVolts > 0 ? Math.round(-battAmps * battVolts) : 0;
+      // Prefer normalized consumer display amps (+ = charging, - = discharging)
+      const netBattAmps = typeof extra.batteryDisplayAmps === 'number' && Number.isFinite(extra.batteryDisplayAmps)
+        ? Number(extra.batteryDisplayAmps.toFixed(2))
+        : (Number.isFinite(battAmps) ? Number((-battAmps).toFixed(2)) : 0);
+      const netBattWatts = battVolts > 0 ? Math.round(netBattAmps * battVolts) : 0;
       return {
         shortTime: validDate ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '--:--',
         'PV Solar (W)': Number(log.solarWatts) || 0,
@@ -105,7 +117,7 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({ logs }) => {
         'Inverter Load (%)': Number(extra.loadPct) || 0,
         'Efficiency (%)': (() => {
           const e = Number(log.efficiency);
-          return Number.isFinite(e) && e > 0 && e <= 98 ? e : 0;
+          return Number.isFinite(e) && e > 0 && e <= 98 ? e : null;
         })(),
         'Mains Volts (V)': Number(extra.mainsVolts) || 0,
         'Grid Freq (Hz)': Number(extra.gridFreq ?? log.gridFreq) || 0,
@@ -130,26 +142,36 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({ logs }) => {
 
   const dailyYield = React.useMemo(() => {
     const groupByHour = range === '15M' || range === '1H' || range === '6H' || range === '24H';
-    const byBucket = new Map<string, { pvWh: number; acWh: number; mainsWh: number }>();
-    for (let i = 0; i < filteredLogs.length; i++) {
+    const byBucket = new Map<string, { label: string; pvWh: number; acWh: number; mainsWh: number }>();
+    for (let i = 1; i < filteredLogs.length; i++) {
+      const prev = filteredLogs[i - 1];
       const log = filteredLogs[i];
-      const d = new Date(log.timestamp);
-      const key = groupByHour
-        ? d.toLocaleTimeString([], { hour: '2-digit', minute: range === '15M' ? '2-digit' : undefined })
-        : d.toLocaleDateString([], { month: 'short', day: '2-digit' });
-      const prevTs = i > 0 ? new Date(filteredLogs[i - 1].timestamp).getTime() : d.getTime() - 60_000;
-      const dtHours = Math.min(1, Math.max(1 / 3600, (d.getTime() - prevTs) / 3_600_000));
-      const extra: Record<string, any> = (log as any).extra || {};
-      const entry = byBucket.get(key) || { pvWh: 0, acWh: 0, mainsWh: 0 };
-      entry.pvWh += (Number(log.solarWatts) || 0) * dtHours;
-      entry.acWh += (Number(log.inverterWatts) || 0) * dtHours;
-      entry.mainsWh += (Number(extra.mainsWatts) || 0) * dtHours;
+      const t0 = new Date(prev.timestamp).getTime();
+      const t1 = new Date(log.timestamp).getTime();
+      if (!Number.isFinite(t0) || !Number.isFinite(t1)) continue;
+      const dtHours = (t1 - t0) / 3_600_000;
+      // Drop disconnect gaps > 1h instead of clamping to 1h and fabricating energy
+      if (dtHours <= 0 || dtHours > 1) continue;
+
+      const d = new Date(t1);
+      const dayTag = d.toLocaleDateString([], { month: 'short', day: '2-digit' });
+      const timeTag = d.toLocaleTimeString([], { hour: '2-digit', minute: range === '15M' ? '2-digit' : undefined });
+      // Include date in hourly key so 24H windows spanning two days never collide on the same hour
+      const key = groupByHour ? `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}-${d.getHours()}${range === '15M' ? `-${d.getMinutes()}` : ''}` : dayTag;
+      const label = groupByHour ? (range === '24H' ? `${dayTag} ${timeTag}` : timeTag) : dayTag;
+
+      const prevEx: Record<string, any> = (prev as any).extra || {};
+      const currEx: Record<string, any> = (log as any).extra || {};
+      const entry = byBucket.get(key) || { label, pvWh: 0, acWh: 0, mainsWh: 0 };
+      entry.pvWh += ((Math.max(0, Number(prev.solarWatts) || 0) + Math.max(0, Number(log.solarWatts) || 0)) / 2) * dtHours;
+      entry.acWh += ((Math.max(0, Number(prev.inverterWatts) || 0) + Math.max(0, Number(log.inverterWatts) || 0)) / 2) * dtHours;
+      entry.mainsWh += ((Math.max(0, Number(prevEx.mainsWatts) || 0) + Math.max(0, Number(currEx.mainsWatts) || 0)) / 2) * dtHours;
       byBucket.set(key, entry);
     }
-    return Array.from(byBucket.entries())
+    return Array.from(byBucket.values())
       .slice(-24)
-      .map(([day, v]) => ({
-        day,
+      .map((v) => ({
+        day: v.label,
         'PV (kWh)': Number((v.pvWh / 1000).toFixed(3)),
         'Inverter AC (kWh)': Number((v.acWh / 1000).toFixed(3)),
         'Mains Grid (kWh)': Number((v.mainsWh / 1000).toFixed(3)),

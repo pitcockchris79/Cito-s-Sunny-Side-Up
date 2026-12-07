@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { jsPDF } from 'jspdf';
 import { LogEntry, InverterStats } from './types';
+import { aggregateStats, energyBreakdown, isMainsBypass, totalKWh as computeTotalKWh } from './lib/metrics';
 import { MetricCard, EfficiencyGauge } from './components/MetricCard';
 import { TelemetryBreakdown } from './components/TelemetryBreakdown';
 import { InverterForm } from './components/InverterForm';
@@ -897,7 +898,7 @@ export default function App() {
     doc.setTextColor(17, 19, 24);
     doc.text(co2Val, col2X + 4, y + 18);
 
-    const treesVal = Math.max(0.1, Number((totalKWh * 0.39 / 21.8).toFixed(1)));
+    const treesVal = totalKWh > 0 ? Number((totalKWh * 0.39 / 21.8).toFixed(1)) : 0;
     doc.setFont("Helvetica", "normal");
     doc.setFontSize(8);
     doc.setTextColor(100, 116, 139);
@@ -962,7 +963,7 @@ export default function App() {
     doc.text(`${stats.avgEfficiency}%`, 14 + (colW * 2) + 10, y + 12);
     doc.setFont("Helvetica", "normal");
     doc.setFontSize(7);
-    doc.text(`Cumulative Loss: ${stats.totalLossWatts.toLocaleString()} W`, 14 + (colW * 2) + 10, y + 17);
+    doc.text(`Cumulative Loss: ${energyStats.lossKWh.toFixed(2)} kWh`, 14 + (colW * 2) + 10, y + 17);
 
     // 4. Historical Telemetry Log Table (last 10 entries)
     y += 30;
@@ -1046,71 +1047,30 @@ export default function App() {
     }
   };
 
-  // Calculate stats based on logs
+  // Calculate time-weighted & energy-weighted stats via shared metrics.ts
   const stats = useMemo<InverterStats>(() => {
-    if (logs.length === 0) {
-      return {
-        totalLogs: 0,
-        avgSolarWatts: 0,
-        avgInverterWatts: 0,
-        avgEfficiency: 0,
-        peakSolarWatts: 0,
-        peakInverterWatts: 0,
-        peakSolarAmps: 0,
-        peakInverterAmps: 0,
-        totalLossWatts: 0
-      };
-    }
-
-    const totalInput = logs.reduce((sum, l) => sum + (Number(l.solarWatts) || 0), 0);
-    const totalOutput = logs.reduce((sum, l) => sum + (Number(l.inverterWatts) || 0), 0);
-    const avgEff = logs.reduce((sum, l) => sum + (Number(l.efficiency) || 0), 0) / logs.length;
-    const peakDC = logs.reduce((max, l) => Math.max(max, Number(l.solarWatts) || 0), 0);
-    const peakAC = logs.reduce((max, l) => Math.max(max, Number(l.inverterWatts) || 0), 0);
-    const peakDCAmps = logs.reduce((max, l) => Math.max(max, Number(l.solarAmps) || 0), 0);
-    const peakACAmps = logs.reduce((max, l) => Math.max(max, Number(l.inverterAmps) || 0), 0);
-    const totalLoss = logs.reduce((sum, l) => sum + (Number(l.lossWatts) || 0), 0);
-
+    const s = aggregateStats(logs);
     return {
-      totalLogs: logs.length,
-      avgSolarWatts: Math.round(totalInput / logs.length),
-      avgInverterWatts: Math.round(totalOutput / logs.length),
-      avgEfficiency: Number(avgEff.toFixed(1)),
-      peakSolarWatts: peakDC,
-      peakInverterWatts: peakAC,
-      peakSolarAmps: peakDCAmps,
-      peakInverterAmps: peakACAmps,
-      totalLossWatts: totalLoss
+      totalLogs: s.totalLogs,
+      avgSolarWatts: s.timeWeightedSolarWatts,
+      avgInverterWatts: s.timeWeightedInverterWatts,
+      avgEfficiency: s.activeAvgEfficiency,
+      peakSolarWatts: s.peakSolarWatts,
+      peakInverterWatts: s.peakInverterWatts,
+      peakSolarAmps: s.peakSolarAmps,
+      peakInverterAmps: s.peakInverterAmps,
+      totalLossWatts: s.totalLossWatts,
     };
   }, [logs]);
 
-  // Calculate cumulative energy yield in kWh from chronologically ordered logs using trapezoidal rule
-  const totalKWh = useMemo(() => {
-    if (logs.length === 0) return 0;
-    if (logs.length === 1) {
-      return Number((((Number(logs[0].inverterWatts) || 0) * 1) / 1000).toFixed(2));
-    }
-    
-    const sorted = [...logs].sort(
-      (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
-    );
-    
-    let sumKWh = 0;
-    for (let i = 1; i < sorted.length; i++) {
-      const prev = sorted[i - 1];
-      const curr = sorted[i];
-      const prevTime = new Date(prev.timestamp).getTime();
-      const currTime = new Date(curr.timestamp).getTime();
-      const timeDiffMs = currTime - prevTime;
-      const hours = timeDiffMs / 3600000;
-      
-      if (hours > 0 && hours < 24) {
-        const avgWatts = ((Number(prev.inverterWatts) || 0) + (Number(curr.inverterWatts) || 0)) / 2;
-        sumKWh += (avgWatts * hours) / 1000;
-      }
-    }
-    return Number(sumKWh.toFixed(2));
-  }, [logs]);
+  // Separate solar/battery inverter AC yield from utility MAINS BYPASS pass-through
+  const energyStats = useMemo(() => energyBreakdown(logs, 1), [logs]);
+
+  // Solar/battery-displaced AC kWh (excludes utility MAINS BYPASS so savings & CO₂ are accurate)
+  const totalKWh = useMemo(
+    () => computeTotalKWh(logs, { maxGapHours: 1, excludeBypass: true }),
+    [logs]
+  );
 
   // Current latest reading
   const latestLog = useMemo<LogEntry | null>(() => {
@@ -1608,7 +1568,7 @@ export default function App() {
               <span className="font-extrabold text-sm text-white">{(stats.peakSolarWatts ?? 0).toLocaleString()} W</span>
             </div>
             <div className="flex justify-between items-baseline text-xs text-slate-400 mt-1.5">
-              <span className="uppercase text-[10px] font-semibold">AVERAGE DC CURRENT:</span>
+              <span className="uppercase text-[10px] font-semibold">AVERAGE DC POWER:</span>
               <span className="font-extrabold text-sm text-white">{(stats.avgSolarWatts ?? 0).toLocaleString()} W</span>
             </div>
           </MetricCard>
@@ -1668,6 +1628,7 @@ export default function App() {
                         if (dispA < -0.2) return 'BANK STATUS: BATTERY DISCHARGING (-)';
                         return 'BANK STATUS: IDLE';
                       }
+                      if (isMainsBypass(latestLog)) return 'BANK STATUS: STANDBY (MAINS BYPASS)';
                       return `BANK STATUS: ${latestLog.solarWatts > (latestLog.inverterWatts + 150) ? 'BATTERY CHARGING (+)' : latestLog.solarWatts < latestLog.inverterWatts ? 'BATTERY DISCHARGING (-)' : 'STANDBY'}`;
                     })()
                   : 'NO INVERTER DATA - BRIDGE NOT REPORTING'
@@ -1676,7 +1637,7 @@ export default function App() {
               <div className="w-full bg-slate-900 h-2 border border-slate-800 p-0.5 mt-2">
                 <div 
                   className="bg-yellow-500 h-full transition-all duration-500"
-                  style={{ width: `${latestLog?.batterySoC !== undefined ? latestLog.batterySoC : 72}%` }}
+                  style={{ width: `${latestLog?.batterySoC !== undefined ? Math.max(0, Math.min(100, latestLog.batterySoC)) : 0}%` }}
                 />
               </div>
               <div className="flex justify-between items-baseline text-xs text-slate-400 mt-3">
@@ -1801,7 +1762,7 @@ export default function App() {
                   <div className="text-2xl select-none">🌳</div>
                   <div>
                     <div className="text-[10px] font-bold text-white uppercase tracking-wider">
-                      {Math.max(0.1, Number((totalKWh * 0.39 / 21.8).toFixed(1)))} TREES DECLARED EQUIVALENT
+                      {totalKWh > 0 ? Number((totalKWh * 0.39 / 21.8).toFixed(1)) : 0} TREES DECLARED EQUIVALENT
                     </div>
                     <p className="text-[9px] text-slate-500 uppercase font-mono mt-0.5 leading-normal">
                       Equivalent 12-month carbon sequestration capacity of young pine tree seedlings.

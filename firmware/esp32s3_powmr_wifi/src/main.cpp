@@ -1652,10 +1652,11 @@ void pollPowMrSrne() {
   float rawAcChgA  = hasInv ? b1[14] * 0.1f : 0;
   float acChgA     = (mainsA >= 0.1f) ? rawAcChgA : 0.0f;
   float acW        = hasInv ? b1[11] : 0;
+  float apparentVA = hasInv ? b1[12] : 0;
   float loadPct    = hasInv ? b1[15] : 0;
 
-  float dcdcC      = hasTmp ? b2[0] * 0.1f : 0;
-  float heatsinkC  = hasTmp ? b2[1] * 0.1f : 0;
+  float dcdcC      = hasTmp ? ((int16_t)b2[0]) * 0.1f : 0;
+  float heatsinkC  = hasTmp ? ((int16_t)b2[1]) * 0.1f : 0;
 
   bool mainsBypass = (machineState == 4);
   float bypassW    = mainsBypass ? acW : 0.0f;
@@ -1691,9 +1692,10 @@ void pollPowMrSrne() {
 
   float effPct = 0.0f;
   float lossW  = 0.0f;
-  const char* effMethod = "idle";
+  const char* effMethod = mainsBypass ? "bypass" : "idle";
 
-  if (totalOutW > 5.0f) {
+  // Only compute DC->AC inverter efficiency when H-bridge is actively inverting (not in mains bypass)
+  if (!mainsBypass && invOutW >= 18.0f) {
     // Only trust raw P_out/P_in when measured loss >= 18W (minimum 3000W HF tare)
     // and ratio <= 94.5% (no 24V HF hybrid inverter exceeds ~94% real efficiency).
     if (totalInW > totalOutW + 18.0f && (totalOutW / totalInW) <= 0.945f) {
@@ -1707,8 +1709,8 @@ void pollPowMrSrne() {
       const float K1 = 0.045f;    // Switching & magnetic core loss
       const float K2 = 0.035f;    // I^2R MOSFET & copper conduction loss
       float tempFactor = 1.0f + max(0.0f, (heatsinkC - 35.0f)) * 0.004f;
-      lossW = P0 + (K1 * totalOutW) + (K2 * (totalOutW * totalOutW) / P_RATED) * tempFactor;
-      effPct = round((totalOutW / (totalOutW + lossW)) * 1000.0f) / 10.0f;
+      lossW = P0 + (K1 * invOutW) + (K2 * (invOutW * invOutW) / P_RATED) * tempFactor;
+      effPct = round((invOutW / (invOutW + lossW)) * 1000.0f) / 10.0f;
       lossW = round(lossW);
       effMethod = "modeled";
     }
@@ -1763,6 +1765,7 @@ void pollPowMrSrne() {
   ex["inverterStageAmps"] = mainsBypass ? 0.0 : acA;
   ex["inverterStageWatts"] = mainsBypass ? 0.0 : acW;
   ex["acOutputWatts"] = acW;
+  ex["apparentVA"] = apparentVA;
   ex["acFreq"] = acHz;
   ex["loadPct"] = loadPct;
   ex["loadPercent"] = loadPct;
@@ -1777,7 +1780,8 @@ void pollPowMrSrne() {
   float pvToBattW = 0.0f;
   if (pvW > 0.0f) {
     if (mainsBypass) {
-      pvToBattW = (battA < -0.1f && battV > 10.0f) ? round(battV * (-battA)) : round(pvW * 0.96f);
+      float battChgW = (battA < -0.1f && battV > 10.0f) ? round(battV * (-battA)) : round(pvW * 0.96f);
+      pvToBattW = min(pvW, battChgW);
     } else {
       pvToBattW = max(0.0f, round(pvW - (invOutW + lossW)));
     }
@@ -1787,7 +1791,7 @@ void pollPowMrSrne() {
   ex["pvToBatteryWatts"] = pvToBattW;
   ex["pvToBatteryAmps"] = pvToBattA;
   ex["pvToBatteryVolts"] = pvToBattV;
-  ex["solarOutputTarget"] = (pvW <= 0.0f) ? "IDLE" : (pvToBattW > 0.0f ? "BATTERY" : "AC LOAD");
+  ex["solarOutputTarget"] = (pvW <= 0.0f) ? "IDLE" : (pvToBattW > 0.0f ? (invOutW > 18.0f ? "BATTERY + LOAD" : "BATTERY") : "AC LOAD");
   ex["pvKwh"] = kwh.pvKwh;
   ex["acTotalKwh"] = kwh.acTotalKwh;
   ex["acMainsKwh"] = kwh.acMainsKwh;

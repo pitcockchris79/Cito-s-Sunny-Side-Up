@@ -206,6 +206,55 @@ class SqliteStorage implements Storage {
     for (const [bKey, rows] of buckets.entries()) {
       const last = rows[rows.length - 1];
       const avgSoc = avg(rows, 'battery_soc');
+
+      // Energy-weighted active efficiency across the bucket
+      let activeAcSum = 0;
+      let activeInSum = 0;
+      let pvMaxW = 0;
+      let acMaxW = 0;
+      let battMinV = Infinity;
+      const extraSums: Record<string, { sum: number; count: number }> = {};
+      const extraNumericKeys = ['mainsWatts', 'mainsVolts', 'mainsAmps', 'loadPct', 'heatsinkTempC', 'dcdcTempC', 'apparentVA'];
+
+      for (const r of rows) {
+        const pvW = Number(r.solar_watts) || 0;
+        const acW = Number(r.inverter_watts) || 0;
+        const lossW = Number(r.loss_watts) || 0;
+        const effVal = Number(r.efficiency) || 0;
+        const bV = r.battery_volts !== null && r.battery_volts !== undefined ? Number(r.battery_volts) : NaN;
+        if (pvW > pvMaxW) pvMaxW = pvW;
+        if (acW > acMaxW) acMaxW = acW;
+        if (Number.isFinite(bV) && bV > 0 && bV < battMinV) battMinV = bV;
+        if (acW >= 18 && effVal > 0 && effVal <= 98) {
+          activeAcSum += acW;
+          activeInSum += acW + Math.max(0, lossW);
+        }
+        const ex = r.extra ? safeParseExtra(r.extra) : undefined;
+        if (ex) {
+          for (const k of extraNumericKeys) {
+            const v = Number(ex[k]);
+            if (ex[k] !== null && ex[k] !== undefined && Number.isFinite(v)) {
+              const cur = extraSums[k] || { sum: 0, count: 0 };
+              cur.sum += v;
+              cur.count += 1;
+              extraSums[k] = cur;
+            }
+          }
+        }
+      }
+
+      const bucketEff = activeInSum > 0
+        ? Math.min(98, Math.round((activeAcSum / activeInSum) * 1000) / 10)
+        : Math.min(98, avg(rows, 'efficiency') ?? 0);
+
+      const mergedExtra: Record<string, any> = { ...(safeParseExtra(last.extra) || {}) };
+      for (const [k, agg] of Object.entries(extraSums)) {
+        if (agg.count > 0) mergedExtra[k] = Math.round((agg.sum / agg.count) * 100) / 100;
+      }
+      mergedExtra.pvMaxW = Math.round(pvMaxW);
+      mergedExtra.acMaxW = Math.round(acMaxW);
+      if (Number.isFinite(battMinV)) mergedExtra.battMinV = Math.round(battMinV * 100) / 100;
+
       rolled.push({
         id: `rollup-${bKey}`,
         timestamp: new Date(bKey).toISOString(),
@@ -215,14 +264,14 @@ class SqliteStorage implements Storage {
         inverterVolts: avg(rows, 'inverter_volts') ?? 0,
         inverterAmps: avg(rows, 'inverter_amps') ?? 0,
         inverterWatts: Math.round(avg(rows, 'inverter_watts') ?? 0),
-        efficiency: Math.min(98, avg(rows, 'efficiency') ?? 0),
+        efficiency: bucketEff,
         lossWatts: Math.round(avg(rows, 'loss_watts') ?? 0),
         panelTemp: avg(rows, 'panel_temp') ?? undefined,
         gridFreq: avg(rows, 'grid_freq') ?? undefined,
         batterySoC: avgSoc !== null ? Math.round(avgSoc) : undefined,
         batteryVolts: avg(rows, 'battery_volts') ?? undefined,
         batteryAmps: avg(rows, 'battery_amps') ?? undefined,
-        extra: safeParseExtra(last.extra),
+        extra: mergedExtra,
         systemMode: last.system_mode || 'hybrid',
         weather: last.weather || 'unknown',
         notes: `Rolled up (${rows.length} samples / ${bucketMinutes}m avg)`,
