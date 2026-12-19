@@ -172,8 +172,8 @@ export const TelemetryBreakdown: React.FC<Props> = ({ log, logs = [] }) => {
               : undefined
           }
         />
-        <Row label="WATTS TO BATTERY" value={num(extra.pvToBatteryWatts, ' W', 0)} />
-        <Row label="AMPS TO BATTERY" value={num(extra.pvToBatteryAmps, ' A', 2)} />
+        <Row label="PV SURPLUS TO BATT" value={num(extra.pvToBatteryWatts, ' W', 0)} />
+        <Row label="PV SURPLUS AMPS" value={num(extra.pvToBatteryAmps, ' A', 2)} />
         <Row label="VOLTS TO BATTERY" value={num(extra.pvToBatteryVolts, ' V', 1)} />
         <Row label="PV INPUT KWH" value={num(extra.pvKwh, ' kWh', 3)} />
       </Panel>

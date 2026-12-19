@@ -193,12 +193,12 @@ export function sanitizeIngestedLog(
           const isTopAbsorb = rawSocNum >= 99 && battA <= 0 && Math.abs(battA) < Math.max(1.0, 0.05 * capAh);
           if (isTopAbsorb) {
             predictedSoc = 100;
-          } else if (isResting) {
-            // Gently fuse 15% toward inverter OCV when resting
-            predictedSoc = predictedSoc * 0.85 + rawSocNum * 0.15;
           } else {
-            // Under load/charge, allow a small 5% drift toward OCV to prevent unbounded drift
-            predictedSoc = predictedSoc * 0.95 + rawSocNum * 0.05;
+            // Time-based exponential OCV fusion (immune to 5s vs 5m polling cadence):
+            // τ = 20 min at rest, τ = 60 min under active charge/discharge
+            const tauMin = isResting ? 20 : 60;
+            const alpha = 1 - Math.exp(-dtMin / tauMin);
+            predictedSoc = predictedSoc * (1 - alpha) + rawSocNum * alpha;
           }
           if (Math.abs(rawSocNum - predictedSoc) > 1.0) {
             extra.socSmoothed = true;

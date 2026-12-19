@@ -502,11 +502,14 @@ export function estimateBatteryCapacity(
         segAh = 0;
       } else {
         const deltaSoC = curr.soc - segStartSoC;
-        // Enforce sign consistency: charging (segAh < 0) raises SoC (deltaSoC > 0),
-        // discharging (segAh > 0) lowers SoC (deltaSoC < 0) => segAh * deltaSoC < 0
-        if (Math.abs(deltaSoC) >= minDeltaSoC && Math.abs(segAh) >= 0.5 && segAh * deltaSoC < 0) {
+        const minSegAh = Math.max(0.5, ratedAh * 0.1);
+        const minValidAh = Math.max(5, ratedAh * 0.25);
+        const maxValidAh = Math.min(5000, ratedAh * 2.0);
+        // Enforce sign consistency & minimum Ah swing (>= 10% of rated bank) so brief
+        // voltage-lookup SoC jumps cannot produce bogus 10–15 Ah capacity estimates.
+        if (Math.abs(deltaSoC) >= minDeltaSoC && Math.abs(segAh) >= minSegAh && segAh * deltaSoC < 0) {
           const estAh = Math.abs(segAh) / (Math.abs(deltaSoC) / 100);
-          if (estAh >= 5 && estAh <= 5000) {
+          if (estAh >= minValidAh && estAh <= maxValidAh) {
             cycleEstimates.push(estAh);
           }
           segStartSoC = curr.soc;
@@ -552,7 +555,17 @@ export function estimateBatteryCapacity(
       ? Math.round((latest.volts + (latest.amps as number) * (internalResistanceMohm / 1000)) * 100) / 100
       : null;
 
-  const effectiveAh = estimatedAh ?? ratedAh;
+  const confidence: BatteryCapacityEstimate['confidence'] =
+    cycleEstimates.length >= 5
+      ? 'high'
+      : cycleEstimates.length >= 2
+      ? 'medium'
+      : cycleEstimates.length === 1
+      ? 'low'
+      : 'learning';
+
+  // Only override ratedAh for runtime/ETA once capacity estimate reaches high confidence
+  const effectiveAh = confidence === 'high' && estimatedAh !== null ? estimatedAh : ratedAh;
   let runtimeHours: number | null = null;
   let chargeEtaHours: number | null = null;
 
@@ -572,15 +585,6 @@ export function estimateBatteryCapacity(
       chargeEtaHours = Math.round((effNeededAh / chargeAmps) * 10) / 10;
     }
   }
-
-  const confidence: BatteryCapacityEstimate['confidence'] =
-    cycleEstimates.length >= 5
-      ? 'high'
-      : cycleEstimates.length >= 2
-      ? 'medium'
-      : cycleEstimates.length === 1
-      ? 'low'
-      : 'learning';
 
   return {
     estimatedAh,

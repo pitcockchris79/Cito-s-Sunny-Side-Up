@@ -32,7 +32,19 @@ export function detectLanIpv4(): string {
       else if (a.address.startsWith('10.')) score += 40;
       else if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(a.address)) score += 30;
       if (lower.startsWith('wl') || lower.startsWith('en') || lower.startsWith('eth')) score += 20;
-      if (lower.includes('docker') || lower.startsWith('br-') || lower.startsWith('veth') || lower.includes('tailscale')) {
+      if (
+        lower.includes('docker') ||
+        lower.startsWith('br-') ||
+        lower.startsWith('veth') ||
+        lower.includes('tailscale') ||
+        lower.startsWith('wwan') ||
+        lower.startsWith('tun') ||
+        lower.startsWith('utun') ||
+        lower.startsWith('wg') ||
+        lower.startsWith('ham') ||
+        lower.startsWith('zt') ||
+        a.address.startsWith('100.')
+      ) {
         score -= 40;
       }
       candidates.push({ ip: a.address, score });

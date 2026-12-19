@@ -203,6 +203,8 @@ let lastDirectPushMs = 0;
 let lastAutoPulledId = "";
 let lastSocState: SocState | undefined;
 
+const settingsFile = path.resolve(process.cwd(), "data", "settings.json");
+
 function getBatteryConfigForSoc(): { capacityAh?: number; coulombicEff?: number } {
   try {
     if (fs.existsSync(settingsFile)) {
@@ -405,7 +407,6 @@ app.post("/api/bridge/status", requireAuth, (req, res) => {
 });
 
 // System & Inverter settings + Modbus write command queue (60s TTL, deduped by register)
-const settingsFile = path.resolve(process.cwd(), "data", "settings.json");
 const COMMAND_TTL_MS = 60_000;
 let pendingInverterCommands: Array<{ id: string; addr: number; value: number; label?: string; queuedAt: number }> = [];
 let weatherCache: { key: string; fetchedAt: number; payload: any } | null = null;
@@ -1266,6 +1267,11 @@ Aggregated Metrics:
 - Weather conditions recorded: ${weatherSummary}
 - System modes recorded: ${JSON.stringify(modeCounts)}
 - Average Battery State of Charge (SoC): ${avgBatterySoC}
+
+Telemetry Conventions (ground truth — do NOT flag these as bugs):
+- battA: positive (+) = discharging, negative (-) = charging (normal internal convention).
+- Calculated Average Inverter Efficiency (${avgEff.toFixed(1)}%) is ALREADY energy-weighted over active non-bypass inverting intervals only (MAINS BYPASS rows have eff=0 and are excluded).
+- pvV > 5V with pvA = 0 and pvW = 0 is normal dawn/dusk/overcast open-circuit voltage (Standby Voc), not a firmware calculation bug.
 
 Detailed Log Entries (evenly sampled CSV across window ${range}):
 ${summaryCsv}

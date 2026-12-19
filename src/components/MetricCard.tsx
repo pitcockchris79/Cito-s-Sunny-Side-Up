@@ -23,10 +23,20 @@ export const MetricCard: React.FC<MetricCardProps> = ({
   children
 }) => {
   // Determine border and accent based on title/type
-  const isDC = title.toLowerCase().includes('solar') || title.toLowerCase().includes('dc');
-  const accentColorClass = isDC ? 'border-yellow-500 text-yellow-500' : 'border-emerald-500 text-emerald-400';
-  const tagText = isDC ? 'DC SOURCE' : 'AC OUTPUT';
-  const tagBg = isDC ? 'bg-yellow-500/10 text-yellow-500 border-yellow-500/20' : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20';
+  const lower = title.toLowerCase();
+  const isDC = lower.includes('solar') || lower.includes('dc');
+  const isStorage = lower.includes('battery') || lower.includes('storage');
+  const accentColorClass = isDC
+    ? 'border-yellow-500 text-yellow-500'
+    : isStorage
+    ? 'border-sky-500 text-sky-400'
+    : 'border-emerald-500 text-emerald-400';
+  const tagText = isDC ? 'DC SOURCE' : isStorage ? 'STORAGE' : 'AC OUTPUT';
+  const tagBg = isDC
+    ? 'bg-yellow-500/10 text-yellow-500 border-yellow-500/20'
+    : isStorage
+    ? 'bg-sky-500/10 text-sky-400 border-sky-500/20'
+    : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20';
 
   return (
     <div className="bg-[#111318] border border-slate-800 p-5 flex flex-col justify-between h-full relative overflow-hidden">

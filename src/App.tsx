@@ -1609,9 +1609,20 @@ export default function App() {
           />
 
           {/* Gauge 4: Battery Storage (Conditional for Hybrid/Off-Grid) */}
-          {systemMode !== 'grid-tied' && (
+          {systemMode !== 'grid-tied' && (() => {
+            let batteryTypeLabel = 'Battery';
+            try {
+              const saved = localStorage.getItem('sunny_system_settings');
+              if (saved) {
+                const parsed = JSON.parse(saved);
+                if (typeof parsed.batteryType === 'string' && parsed.batteryType.trim()) {
+                  batteryTypeLabel = parsed.batteryType.trim();
+                }
+              }
+            } catch {}
+            return (
             <MetricCard
-              title="Battery Storage (LFP Bank)"
+              title={`Battery Storage (${batteryTypeLabel} Bank)`}
               value={latestLog?.batterySoC !== undefined ? `${latestLog.batterySoC}` : "--"}
               unit="%"
               icon={TrendingUp}
@@ -1667,7 +1678,8 @@ export default function App() {
                 </span>
               </div>
             </MetricCard>
-          )}
+            );
+          })()}
         </div>
 
         {/* Full inverter telemetry breakdown */}
