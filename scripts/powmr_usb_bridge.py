@@ -140,8 +140,8 @@ def update_kwh(solar_w: float, ac_w: float, mains_w: float, batt_v: float, batt_
         save_kwh_state(state_path)
 
 # Registers that are signed 16-bit. 0x0102 is the battery current: 65330
-# is -66 raw = -6.6 A (charging), not +6533 A.
-SIGNED_FIELDS = {"battery_amps"}
+# is -206 raw = -20.6 A (charging), not +6533 A. 0x0103 is signed battery temp.
+SIGNED_FIELDS = {"battery_amps", "battery_temp_c"}
 
 
 def note_flap(reason):
@@ -199,21 +199,18 @@ def modbus_valid(resp: bytes, slave: int) -> bool:
 # --------------------------------------------------------------------------
 
 MAPS = {
-    # matches src/components/UsbInverterModal.tsx (the app's Web Serial parser)
+    # Verified SRNE / PowMr POW-LVM3K-24V-H P01 DC Data Area (0x0100-0x010F)
     "ui": {
-        "battery_soc":      (0x0100, 1.0),
-        "battery_volts":    (0x0101, 0.1),
-        "battery_amps":     (0x0102, 0.1),
-        "solar_volts":      (0x0109, 0.1),
-        "solar_amps":       (0x010A, 0.1),
-        "ac_volts":         (0x010C, 0.1),
-        "grid_freq":        (0x010D, 0.01),
-        "ac_watts":         (0x010E, 1.0),
-        "load_pct":         (0x0113, 1.0),
-        "heatsink_c":       (0x0115, 1.0),
-        # 0x010B is a state code on this unit: 1 = battery/inverter mode,
-        # 2 = AC mains bypass (the output watts are then MAIN AC power).
-        "mode_code":        (0x010B, 1.0),
+        "battery_soc":       (0x0100, 1.0),
+        "battery_volts":     (0x0101, 0.1),
+        "battery_amps":      (0x0102, 0.1),   # signed int16: >0 discharging, <0 charging
+        "battery_temp_c":    (0x0103, 0.1),   # signed int16: battery temperature
+        "solar_volts":       (0x0107, 0.1),   # Pv1Volt
+        "solar_amps":        (0x0108, 0.1),   # Pv1Curr
+        "solar_watts":       (0x0109, 1.0),   # Pv1ChargePower
+        "pv_total_watts":    (0x010A, 1.0),   # PvTotalPower
+        "charge_state":      (0x010B, 1.0),   # ChargeState (0=Off,1=Quick,2=Boost,4=Float,6=LiAct,8=Full)
+        "total_charge_watts":(0x010E, 1.0),   # ChargePower (PV + AC charging W)
     },
     # classic Voltronic / PowMr VM III "real time" map
     "classic": {
@@ -507,38 +504,124 @@ def read_qpigs(ser, timeout):
     return None
 
 
-def read_srne_inverter_block(ser, slave, timeout) -> dict:
-    """Read SRNE/PowMr inverter AC, grid, load & temp registers (0x0210-0x0225).
+def _s16(v: int) -> int:
+    return v - 0x10000 if v >= 0x8000 else v
 
-    On the PowMr LMV3K24V-H over direct USB, 0x0100-0x010F only carries
-    battery & PV data, while 0x0210-0x0225 carries the live inverter AC,
-    mains/grid, frequency, load, DC bus, and temperature telemetry.
+
+def _opt_temp_c(raw: int):
+    if raw is None or raw == 0 or raw == 0xFFFF:
+        return None
+    c = round(_s16(raw) * 0.1, 1)
+    return c if -40.0 <= c <= 125.0 else None
+
+
+SRNE_MACHINE_STATES = {
+    0: "POWER-ON DELAY",
+    1: "STANDBY",
+    2: "INITIALIZING",
+    3: "SOFT START",
+    4: "MAINS BYPASS",
+    5: "INVERTER / BATTERY",
+    6: "INV -> MAINS",
+    7: "MAINS -> INV",
+    8: "BATTERY ACTIVATION",
+    9: "MANUAL SHUTDOWN",
+    10: "FAULT",
+}
+
+SRNE_CHARGE_STATES = {
+    0: "Charge Off",
+    1: "Quick / Bulk",
+    2: "Boost / Const Voltage",
+    4: "Float",
+    6: "Li Battery Activate",
+    8: "Full",
+}
+
+SRNE_OUT_PRIO = {0: "SOL", 1: "UTI", 2: "SBU", 3: "MIX"}
+SRNE_CHG_PRIO = {0: "CSO", 1: "CUB", 2: "SNU", 3: "OSO"}
+
+SLOW_POLL = {"last_ts": 0.0, "stats": None, "cfg_e2": None, "cfg_e0": None, "cfg_sw": None}
+
+
+def read_srne_inverter_block(ser, slave, timeout) -> dict:
+    """Read SRNE/PowMr inverter AC, grid, load, temp, fault & slow-poll blocks.
+
+    Verified against SRNE Energy Storage Inverter Modbus Protocol V1.7-V1.96:
+      - 0x0210 (16 regs): MachineState, DC Bus, Mains V/A/Hz, AC V/A/Hz, LoadCurrA (0x0219),
+                          LoadW (0x021B), LoadVA (0x021C), LineChgCurr (0x021E), LoadRatio (0x021F)
+      - 0x0220 (6 regs):  DC-DC Temp, Inv Heatsink Temp, Transformer Temp, Ambient Temp, Ibuck1 (0x0224)
+      - 0x0204 (4 regs):  Active Fault Codes (CurrFcode[0..3])
+      - 0xF02D (19 regs): Daily/Lifetime kWh & Ah counters (slow poll every 30s)
+      - 0xE204/0xE003/0xE01B/0xE022: Active inverter configuration readback (slow poll every 30s)
     """
     out = {}
     b1 = _modbus_read(ser, slave, 0x0210, 16, timeout)
     if b1 and len(b1) >= 32:
         regs = [int.from_bytes(b1[2 * i:2 * i + 2], "big") for i in range(16)]
-        out["machine_state"] = regs[0]            # 0x0210
-        out["bus_volts"] = round(regs[2] * 0.1, 1)         # 0x0212
-        out["mains_volts"] = round(regs[3] * 0.1, 1)       # 0x0213
-        out["mains_amps"] = round(regs[4] * 0.1, 2)        # 0x0214
-        out["grid_freq"] = round(regs[5] * 0.01, 2)        # 0x0215
-        out["ac_volts"] = round(regs[6] * 0.1, 1)          # 0x0216
-        out["ac_amps"] = round(regs[7] * 0.1, 2)           # 0x0217
-        out["ac_freq"] = round(regs[8] * 0.01, 2)          # 0x0218
-        out["ac_charge_amps"] = round(regs[9] * 0.1, 2)    # 0x0219
-        out["ac_charge_watts"] = float(regs[10])           # 0x021A
-        out["ac_watts"] = float(regs[11])                  # 0x021B
-        out["ac_va"] = float(regs[12])                     # 0x021C
-        out["load_pct"] = float(regs[15])                  # 0x021F
+        out["machine_state"] = regs[0]                      # 0x0210 MachineState
+        out["bus_volts"] = round(regs[2] * 0.1, 1)          # 0x0212 BusVoltSum
+        out["mains_volts"] = round(regs[3] * 0.1, 1)        # 0x0213 GridVoltA
+        out["mains_amps"] = round(regs[4] * 0.1, 2)         # 0x0214 GridCurrA
+        out["grid_freq"] = round(regs[5] * 0.01, 2)         # 0x0215 GridFreq
+        out["ac_volts"] = round(regs[6] * 0.1, 1)           # 0x0216 InvVoltA
+        out["inv_ind_amps"] = round(regs[7] * 0.1, 2)       # 0x0217 InvCurrA
+        out["ac_freq"] = round(regs[8] * 0.01, 2)           # 0x0218 InvFreq
+        out["load_amps"] = round(regs[9] * 0.1, 2)          # 0x0219 LoadCurrA (AC load output A)
+        out["ac_amps"] = out["load_amps"] if out["load_amps"] > 0 else out["inv_ind_amps"]
+        out["ac_watts"] = float(regs[11])                   # 0x021B LoadActivePowerA
+        out["ac_va"] = float(regs[12])                      # 0x021C LoadApparentPowerA
+        raw_ac_chg_a = round(regs[14] * 0.1, 2)             # 0x021E LineChgCurr (true Mains AC batt charge A)
+        out["ac_charge_amps"] = raw_ac_chg_a if (out["mains_amps"] >= 0.1 or out["mains_volts"] >= 50.0) else 0.0
+        out["load_pct"] = float(regs[15])                   # 0x021F LoadRatioA
 
     b2 = _modbus_read(ser, slave, 0x0220, 6, timeout)
     if b2 and len(b2) >= 12:
         tregs = [int.from_bytes(b2[2 * i:2 * i + 2], "big") for i in range(6)]
-        out["dcdc_temp_c"] = round(tregs[0] * 0.1, 1)      # 0x0220
-        out["heatsink_c"] = round(tregs[1] * 0.1, 1)       # 0x0221
-        out["temp3_c"] = round(tregs[2] * 0.1, 1)          # 0x0222
-        out["temp4_c"] = round(tregs[3] * 0.1, 1)          # 0x0223
+        out["dcdc_temp_c"] = round(_s16(tregs[0]) * 0.1, 1)         # 0x0220 Tempera (signed)
+        out["heatsink_c"] = round(_s16(tregs[1]) * 0.1, 1)          # 0x0221 Temperb (signed)
+        t_trans = _opt_temp_c(tregs[2])                             # 0x0222 Temperc (Transformer)
+        if t_trans is not None:
+            out["transformer_temp_c"] = t_trans
+        t_amb = _opt_temp_c(tregs[3])                               # 0x0223 Temperd (Ambient)
+        if t_amb is not None:
+            out["ambient_temp_c"] = t_amb
+        out["pv_batt_charge_amps"] = round(tregs[4] * 0.1, 2)       # 0x0224 Ibuck1 (PV batt-side charge A)
+
+    bf = _modbus_read(ser, slave, 0x0204, 4, timeout)
+    if bf and len(bf) >= 8:
+        fregs = [int.from_bytes(bf[2 * i:2 * i + 2], "big") for i in range(4)]
+        out["fault_codes"] = [c for c in fregs if 0 < c < 256]
+
+    now = time.time()
+    if now - SLOW_POLL["last_ts"] >= 30.0:
+        SLOW_POLL["last_ts"] = now
+        bs = _modbus_read(ser, slave, 0xF02D, 19, timeout)
+        if bs and len(bs) >= 38:
+            SLOW_POLL["stats"] = [int.from_bytes(bs[2 * i:2 * i + 2], "big") for i in range(19)]
+        ce2 = _modbus_read(ser, slave, 0xE204, 12, timeout)
+        if ce2 and len(ce2) >= 24:
+            SLOW_POLL["cfg_e2"] = [int.from_bytes(ce2[2 * i:2 * i + 2], "big") for i in range(12)]
+        ce0 = _modbus_read(ser, slave, 0xE003, 7, timeout)
+        if ce0 and len(ce0) >= 14:
+            SLOW_POLL["cfg_e0"] = [int.from_bytes(ce0[2 * i:2 * i + 2], "big") for i in range(7)]
+        c1b = _modbus_read(ser, slave, 0xE01B, 1, timeout)
+        c22 = _modbus_read(ser, slave, 0xE022, 1, timeout)
+        if c1b or c22:
+            SLOW_POLL["cfg_sw"] = (
+                int.from_bytes(c1b[:2], "big") if c1b and len(c1b) >= 2 else 0,
+                int.from_bytes(c22[:2], "big") if c22 and len(c22) >= 2 else 0,
+            )
+
+    if SLOW_POLL["stats"]:
+        out["_stats"] = SLOW_POLL["stats"]
+    if SLOW_POLL["cfg_e2"]:
+        out["_cfg_e2"] = SLOW_POLL["cfg_e2"]
+    if SLOW_POLL["cfg_e0"]:
+        out["_cfg_e0"] = SLOW_POLL["cfg_e0"]
+    if SLOW_POLL["cfg_sw"]:
+        out["_cfg_sw"] = SLOW_POLL["cfg_sw"]
+
     return out
 
 
@@ -552,18 +635,22 @@ def poll_once(ser, args, active_protocol):
             if map_name != ACTIVE_MAP["name"]:
                 print("[i] register map: %s -> %s" % (ACTIVE_MAP["name"] or "none", map_name))
                 ACTIVE_MAP["name"] = map_name
-            # Also read SRNE PV registers (0x0107-0x0109) if present in 0x0100 block
-            if len(RAW["values"]) >= 10:
+            # Ensure verified SRNE P01 registers (0x0103, 0x0107-0x010B, 0x010E) are populated
+            if len(RAW["values"]) >= 16:
+                bt = _opt_temp_c(RAW["values"][3])
+                if bt is not None:
+                    values["battery_temp_c"] = bt
+                else:
+                    values.pop("battery_temp_c", None)
                 pv_v = round(RAW["values"][7] * 0.1, 1)
                 pv_a = round(RAW["values"][8] * 0.1, 2)
-                pv_w = float(RAW["values"][9])
-                if not values.get("solar_volts") and pv_v:
-                    values["solar_volts"] = pv_v
-                if not values.get("solar_amps") and pv_a:
-                    values["solar_amps"] = pv_a
-                if not values.get("solar_watts") and pv_w:
-                    values["solar_watts"] = pv_w
-            # Read the 0x0210-0x0225 inverter/AC/temperature block
+                pv_w = float(max(RAW["values"][9], RAW["values"][10]))
+                values["solar_volts"] = pv_v
+                values["solar_amps"] = pv_a
+                values["solar_watts"] = pv_w
+                values["charge_state"] = int(RAW["values"][11])
+                values["total_charge_watts"] = float(RAW["values"][14])
+            # Read the 0x0210-0x0225 inverter/AC/temperature + 0x0204 fault block
             inv_extra = read_srne_inverter_block(ser, args.slave, args.timeout)
             if inv_extra:
                 values.update(inv_extra)
@@ -609,68 +696,77 @@ def build_entry(values: dict, protocol: str, map_name: str) -> dict:
     if values.get("battery_amps") is not None:
         entry["batteryAmps"] = round(values["battery_amps"], 1)
     # Free-form telemetry bag: the UI renders whatever keys are present.
-    extra = {}
+    extra = {"protocol": "powmr_srne" if protocol == "modbus" else protocol}
     machine_state = values.get("machine_state")
-    mode_code = values.get("mode_code")
     if machine_state is not None:
         ms = int(machine_state)
-        state_names = {
-            0: "POWER ON", 1: "STANDBY", 2: "INIT", 3: "SOFT START",
-            4: "MAINS BYPASS", 5: "INVERTER / BATTERY", 6: "HYBRID / MIXED", 7: "FAULT",
-        }
         extra["machineState"] = ms
-        extra["inverterModeCode"] = int(mode_code) if mode_code is not None else ms
-        extra["mode"] = state_names.get(ms, "STATE %d" % ms)
+        extra["mode"] = SRNE_MACHINE_STATES.get(ms, "STATE %d" % ms)
         extra["mainsBypass"] = (ms == 4)
-        extra["inverterOn"] = ms in (5, 6)
-    elif mode_code is not None:
-        code = int(mode_code)
-        extra["inverterModeCode"] = code
-        extra["inverterOn"] = code != 2
-        extra["mode"] = {1: "INVERTER / BATTERY", 2: "MAINS BYPASS"}.get(code, "UNKNOWN")
-        extra["mainsBypass"] = (code == 2)
+        extra["inverterOn"] = ms in (3, 5, 6)
+
+    if values.get("charge_state") is not None:
+        cs = int(values["charge_state"])
+        extra["chargeState"] = cs
+        extra["chargeStateLabel"] = SRNE_CHARGE_STATES.get(cs, "Stage %d" % cs)
+    if values.get("total_charge_watts") is not None:
+        extra["totalChargeWatts"] = round(values["total_charge_watts"], 1)
 
     if values.get("battery_volts") is not None:
         extra["batteryVolts"] = round(values["battery_volts"], 1)
     if values.get("battery_amps") is not None:
         ba = round(values["battery_amps"], 1)
         extra["batteryAmps"] = ba
-        # Positive charging rate in amps (0 when idle/discharging)
         extra["batteryChargeRate"] = round(max(0.0, -ba), 2)
+    if values.get("battery_temp_c") is not None:
+        extra["batteryTempC"] = round(values["battery_temp_c"], 1)
 
     # Mains / Grid AC side
     mains_v = values.get("mains_volts")
     mains_a = values.get("mains_amps")
+    bv_val = values.get("battery_volts") or 0.0
+    ac_chg_a = values.get("ac_charge_amps")
+    ac_chg_w = round((ac_chg_a * bv_val) / 0.90, 1) if (ac_chg_a and ac_chg_a > 0.2 and bv_val > 10.0) else 0.0
     if mains_v is not None:
         extra["mainsVolts"] = round(mains_v, 1)
     if mains_a is not None:
         extra["mainsAmps"] = round(mains_a, 2)
-    if values.get("ac_charge_amps") is not None:
-        extra["acChargeAmps"] = round(values["ac_charge_amps"], 2)
+    if mains_v is not None and mains_a is not None:
+        extra["mainsVA"] = round(mains_v * mains_a, 1)
+    if ac_chg_a is not None:
+        extra["acChargeAmps"] = round(ac_chg_a, 2)
+        extra["acChargeWatts"] = ac_chg_w
     if values.get("grid_freq") is not None:
         extra["gridFreq"] = round(values["grid_freq"], 2)
 
-    mains_w = None
-    if extra.get("mainsBypass") and values.get("ac_watts") is not None:
-        mains_w = round(values["ac_watts"], 1)
-    elif mains_v is not None and mains_a is not None:
-        mains_w = round(mains_v * mains_a, 1)
-    if mains_w is not None:
-        extra["mainsWatts"] = mains_w
+    bypass_w = round(ac_w, 1) if extra.get("mainsBypass") else 0.0
+    extra["acBypassWatts"] = bypass_w
+    mains_w = round(bypass_w + ac_chg_w, 1)
+    if mains_w <= 0 and mains_v is not None and mains_a is not None and mains_v > 50 and mains_a > 0.05:
+        mains_w = round(mains_v * mains_a * 0.92, 1)
+    extra["mainsWatts"] = mains_w
 
     # Inverter / AC output side
     if values.get("ac_volts") is not None:
         extra["inverterVolts"] = round(values["ac_volts"], 1)
+    if values.get("inv_ind_amps") is not None:
+        extra["inverterInductiveAmps"] = round(values["inv_ind_amps"], 2)
+    if values.get("load_amps") is not None:
+        extra["loadAmps"] = round(values["load_amps"], 2)
     if values.get("ac_amps") is not None:
-        extra["inverterStageAmps"] = round(values["ac_amps"], 2)
+        extra["inverterStageAmps"] = 0.0 if extra.get("mainsBypass") else round(values["ac_amps"], 2)
     if values.get("ac_freq") is not None:
         extra["acFreq"] = round(values["ac_freq"], 2)
+    if values.get("ac_va") is not None:
+        extra["apparentVA"] = round(values["ac_va"], 1)
     if values.get("load_pct") is not None:
         lp = round(values["load_pct"], 1)
         extra["loadPct"] = lp
         extra["loadPercent"] = lp
     if values.get("bus_volts") is not None:
-        extra["busVolts"] = round(values["bus_volts"], 1)
+        bv_bus = round(values["bus_volts"], 1)
+        extra["busVolts"] = bv_bus
+        extra["dcBusVolts"] = bv_bus
     if values.get("dcdc_temp_c") is not None:
         dt_c = round(values["dcdc_temp_c"], 1)
         extra["dcdcTempC"] = dt_c
@@ -679,6 +775,58 @@ def build_entry(values: dict, protocol: str, map_name: str) -> dict:
         ht_c = round(values["heatsink_c"], 1)
         extra["heatsinkTempC"] = ht_c
         extra["inverterHeatsinkC"] = ht_c
+    if values.get("transformer_temp_c") is not None:
+        extra["transformerTempC"] = round(values["transformer_temp_c"], 1)
+    if values.get("ambient_temp_c") is not None:
+        extra["ambientTempC"] = round(values["ambient_temp_c"], 1)
+    if values.get("pv_batt_charge_amps") is not None:
+        extra["pvBattChargeAmps"] = round(values["pv_batt_charge_amps"], 2)
+
+    if values.get("fault_codes") is not None:
+        fc = values["fault_codes"]
+        extra["faultCodes"] = ",".join(str(c) for c in fc)
+        extra["faultCodeCount"] = len(fc)
+
+    # Slow-polled inverter daily/cumulative counters (0xF02D..0xF03F)
+    st = values.get("_stats")
+    if st and len(st) >= 19:
+        extra["invBattChgTodayAh"] = st[0]
+        extra["invBattDischgTodayAh"] = st[1]
+        extra["invPvTodayKwh"] = round(st[2] * 0.1, 2)
+        extra["invLoadTodayKwh"] = round(st[3] * 0.1, 2)
+        extra["invWorkDaysTotal"] = st[4]
+        extra["invPvTotalKwh"] = round(((st[12] << 16) | st[11]) * 0.1, 1)
+        extra["invLoadTotalKwh"] = round(((st[14] << 16) | st[13]) * 0.1, 1)
+        extra["invMainsChgTodayAh"] = st[15]
+        extra["invMainsTodayKwh"] = round(st[16] * 0.1, 2)
+        extra["invBypassTodayMin"] = st[18]
+
+    # Slow-polled live active settings readback
+    bank_mult = 2.0
+    ce0 = values.get("_cfg_e0")
+    if ce0 and len(ce0) >= 7:
+        if ce0[0] in (12, 24, 36, 48):
+            bank_mult = ce0[0] / 12.0
+            extra["cfgRatedBattVolts"] = ce0[0]
+        extra["cfgBatteryType"] = ce0[1]
+        if ce0[5] > 0:
+            extra["cfgBoostVolts"] = round(ce0[5] * 0.1 * bank_mult, 1)
+        if ce0[6] > 0:
+            extra["cfgFloatVolts"] = round(ce0[6] * 0.1 * bank_mult, 1)
+    ce2 = values.get("_cfg_e2")
+    if ce2 and len(ce2) >= 12:
+        extra["cfgOutputPriority"] = ce2[0]
+        extra["cfgOutputPriorityCode"] = SRNE_OUT_PRIO.get(ce2[0], str(ce2[0]))
+        extra["cfgMaxAcChargeAmps"] = round(ce2[1] * 0.1, 1)
+        extra["cfgMaxTotalChargeAmps"] = round(ce2[6] * 0.1, 1)
+        extra["cfgChargerPriority"] = ce2[11]
+        extra["cfgChargerPriorityCode"] = SRNE_CHG_PRIO.get(ce2[11], str(ce2[11]))
+    csw = values.get("_cfg_sw")
+    if csw:
+        if csw[0] > 0:
+            extra["cfgBattToUtilVolts"] = round(csw[0] * 0.1 * bank_mult, 1)
+        if csw[1] > 0:
+            extra["cfgUtilToBattVolts"] = round(csw[1] * 0.1 * bank_mult, 1)
 
     ac_watts_val = values.get("ac_watts")
     if ac_watts_val is not None:
@@ -700,7 +848,8 @@ def build_entry(values: dict, protocol: str, map_name: str) -> dict:
         bv = values["battery_volts"]
         extra["pvToBatteryVolts"] = round(bv, 1)
         extra["pvToBatteryWatts"] = round(solar_w, 1)
-        extra["pvToBatteryAmps"] = round(solar_w / bv, 2) if bv > 0 else 0.0
+        pv_ibuck = values.get("pv_batt_charge_amps")
+        extra["pvToBatteryAmps"] = round(pv_ibuck, 2) if (pv_ibuck and pv_ibuck > 0.05) else (round(solar_w / bv, 2) if bv > 0 else 0.0)
 
     # Accumulated kWh counters
     extra["pvKwh"] = round(KWH["pvKwh"], 3)
@@ -723,11 +872,8 @@ def build_entry(values: dict, protocol: str, map_name: str) -> dict:
         note += ", %.1fV Batt" % values["battery_volts"]
     if BATTERY_ONLY["only"]:
         note += " [USB PORT EXPOSES BATTERY DATA ONLY]"
-    mode_code = values.get("mode_code")
-    if mode_code is not None:
-        note += " [MODE %d]" % int(mode_code)
-        if int(mode_code) == 2:
-            note += " [AC MAINS BYPASS - OUTPUT WATTS ARE MAIN AC]"
+    if extra.get("mainsBypass"):
+        note += " [AC MAINS BYPASS]"
     entry["notes"] = note
     return entry
 
@@ -776,6 +922,7 @@ def process_pending_writes(ser, args) -> None:
             results.append({"id": cmd.get("id"), "addr": addr, "value": val, "ok": ok})
             time.sleep(0.15)
         requests.post(cmd_url + "/ack", json={"results": results}, headers=headers, timeout=2)
+        SLOW_POLL["last_ts"] = 0.0
     except Exception:
         pass
 

@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { LogEntry } from '../types';
 import { AlertTriangle, ShieldAlert, WifiOff, RefreshCw, Download, CheckCircle2 } from 'lucide-react';
+import { decodeFaultCode, parseActiveFaultCodes } from '../lib/powmrTelemetry';
 
 export type EventCategory = 'fault' | 'warning' | 'disconnect' | 'mode';
 
@@ -61,6 +62,7 @@ export const SystemEventsLog: React.FC<Props> = ({ logs }) => {
     let highLoadState: 'ok' | 'warn' | 'fault' = 'ok';
     let gridAnomalyActive = false;
     let invFaultActive = false;
+    let activeHwFaults = new Set<number>();
 
     for (let i = 0; i < sorted.length; i++) {
       const log = sorted[i];
@@ -118,17 +120,36 @@ export const SystemEventsLog: React.FC<Props> = ({ logs }) => {
         prevInvOn = ex.inverterOn;
       }
 
-      // 3. Inverter fault state (SRNE machineState >= 7; some older models use 6)
+      // 3a. Hardware fault codes from SRNE 0x0204–0x0207 (CurrFcode[0..3])
+      const hwCodes = parseActiveFaultCodes(ex.faultCodes);
+      const nextHwSet = new Set<number>(hwCodes);
+      for (const code of hwCodes) {
+        if (!activeHwFaults.has(code)) {
+          const def = decodeFaultCode(code);
+          out.push({
+            id: `hwf-${code}-${i}`,
+            timestamp: log.timestamp,
+            category: def.affectsOutput ? 'fault' : 'warning',
+            title: `Inverter Fault [${String(code).padStart(2, '0')}] ${def.name}`,
+            detail: `${def.description} Fix: ${def.remedy}`,
+          });
+        }
+      }
+      activeHwFaults = nextHwSet;
+
+      // 3b. Inverter fault state (SRNE V1.5-V1.96: 10 = Fault; 7=Mains->Inv, 8=Batt Activate, 9=Manual Shutdown)
       const ms = Number(ex.machineState);
-      if (Number.isFinite(ms) && ms >= 7) {
+      if (Number.isFinite(ms) && ms === 10) {
         if (!invFaultActive) {
           invFaultActive = true;
           out.push({
             id: `mstate-${i}`,
             timestamp: log.timestamp,
             category: 'fault',
-            title: `Inverter Fault State (Code ${ms})`,
-            detail: `Controller reported machineState=${ms}. Check inverter display and breaker/battery status.`,
+            title: `Inverter Fault State (MachineState 10)`,
+            detail: hwCodes.length > 0
+              ? `Active fault codes: ${hwCodes.map((c) => `[${String(c).padStart(2, '0')}] ${decodeFaultCode(c).name}`).join(', ')}.`
+              : `Controller reported MachineState=10 (FAULT). Check inverter LCD and breaker/battery status.`,
           });
         }
       } else {

@@ -459,8 +459,8 @@ bool modbusWriteSingle(uint16_t addr, uint16_t value) {
   return (got >= 8 && buf[0] == MODBUS_SLAVE && buf[1] == 0x06);
 }
 
-void processPendingCommands() {
-  if (WiFi.status() != WL_CONNECTED || !inverterOnline) return;
+bool processPendingCommands() {
+  if (WiFi.status() != WL_CONNECTED || !inverterOnline) return false;
   HTTPClient http;
   http.begin(urlCmds());
   http.setTimeout(2500);
@@ -470,15 +470,15 @@ void processPendingCommands() {
   int code = http.GET();
   if (code != 200) {
     http.end();
-    return;
+    return false;
   }
   String body = http.getString();
   http.end();
 
   JsonDocument doc;
-  if (deserializeJson(doc, body)) return;
+  if (deserializeJson(doc, body)) return false;
   JsonArray cmds = doc["commands"].as<JsonArray>();
-  if (cmds.isNull() || cmds.size() == 0) return;
+  if (cmds.isNull() || cmds.size() == 0) return false;
 
   JsonDocument ackDoc;
   JsonArray results = ackDoc["results"].to<JsonArray>();
@@ -507,6 +507,7 @@ void processPendingCommands() {
   }
   ackHttp.POST(ackPayload);
   ackHttp.end();
+  return true;
 }
 
 // ===================== PERSISTENCE =====================
@@ -723,12 +724,12 @@ static const char MINI_UI_HTML[] PROGMEM = R"rawliteral(
   </div>
 
   <div class="strip">
-    <div class="mini"><div class="lbl">PV kWh</div><div class="v y" id="kPv">0.000</div></div>
-    <div class="mini"><div class="lbl">Inverter AC kWh</div><div class="v g" id="kAc">0.000</div></div>
-    <div class="mini"><div class="lbl">Mains kWh</div><div class="v a" id="kM">0.000</div></div>
-    <div class="mini"><div class="lbl">Battery Used kWh</div><div class="v b" id="kB">0.000</div></div>
+    <div class="mini"><div class="lbl">Charge Stage</div><div class="v y" id="chgSt">--</div></div>
+    <div class="mini"><div class="lbl">PV→Batt (Ibuck)</div><div class="v y" id="pvBatA">0.0 A</div></div>
     <div class="mini"><div class="lbl">Heatsink / MPPT</div><div class="v r"><span id="tInv">0.0</span>° / <span id="tMppt">0.0</span>°C</div></div>
     <div class="mini"><div class="lbl">DC Bus</div><div class="v" id="busV">0.0 V</div></div>
+    <div class="mini"><div class="lbl">PV / AC kWh</div><div class="v g"><span id="kPv">0.00</span> / <span id="kAc">0.00</span></div></div>
+    <div class="mini"><div class="lbl">Faults</div><div class="v g" id="fltTxt">CLEAR</div></div>
   </div>
 
   <div class="card">
@@ -793,10 +794,14 @@ async function tick() {
     document.getElementById('mHz').textContent = (ex.gridFreq || d.gridFreq || 0).toFixed(2);
     document.getElementById('mW').textContent = Math.round(ex.mainsWatts || 0);
     document.getElementById('mA').textContent = (ex.mainsAmps || 0).toFixed(1);
-    document.getElementById('kPv').textContent = (s.pvKwh || 0).toFixed(3);
-    document.getElementById('kAc').textContent = (s.acTotalKwh || 0).toFixed(3);
-    document.getElementById('kM').textContent = (s.acMainsKwh || 0).toFixed(3);
-    document.getElementById('kB').textContent = (s.batteryUsedKwh || 0).toFixed(3);
+    document.getElementById('chgSt').textContent = ex.chargeStateLabel || '--';
+    document.getElementById('pvBatA').textContent = (ex.pvBattChargeAmps || 0).toFixed(1) + ' A';
+    document.getElementById('kPv').textContent = (s.pvKwh || 0).toFixed(2);
+    document.getElementById('kAc').textContent = (s.acTotalKwh || 0).toFixed(2);
+    const fltEl = document.getElementById('fltTxt');
+    const fc = ex.faultCodes || '';
+    fltEl.textContent = fc ? ('ERR ' + fc) : 'CLEAR';
+    fltEl.className = 'v ' + (fc ? 'r' : 'g');
     document.getElementById('tInv').textContent = (ex.heatsinkTempC || d.panelTemp || 0).toFixed(1);
     document.getElementById('tMppt').textContent = (ex.dcdcTempC || 0).toFixed(1);
     document.getElementById('busV').textContent = (ex.busVolts || 0).toFixed(1) + ' V';
@@ -1595,10 +1600,71 @@ void pollVoltronicQpigs() {
   }
 }
 
+static const char* srneMachineStateLabel(int s) {
+  switch (s) {
+    case 0:  return "POWER-ON DELAY";
+    case 1:  return "STANDBY";
+    case 2:  return "INITIALIZING";
+    case 3:  return "SOFT START";
+    case 4:  return "MAINS BYPASS";
+    case 5:  return "INVERTER / BATTERY";
+    case 6:  return "INV -> MAINS";
+    case 7:  return "MAINS -> INV";
+    case 8:  return "BATTERY ACTIVATION";
+    case 9:  return "MANUAL SHUTDOWN";
+    case 10: return "FAULT";
+    default: return "UNKNOWN";
+  }
+}
+
+static const char* srneChargeStateLabel(int s) {
+  switch (s) {
+    case 0: return "Charge Off";
+    case 1: return "Quick / Bulk";
+    case 2: return "Boost / Const Voltage";
+    case 4: return "Float";
+    case 6: return "Li Battery Activate";
+    case 8: return "Full";
+    default: return "Unknown";
+  }
+}
+
+static const char* srneOutPrioCode(int v) {
+  switch (v) {
+    case 0: return "SOL";
+    case 1: return "UTI";
+    case 2: return "SBU";
+    case 3: return "MIX";
+    default: return "?";
+  }
+}
+
+static const char* srneChgPrioCode(int v) {
+  switch (v) {
+    case 0: return "CSO";
+    case 1: return "CUB";
+    case 2: return "SNU";
+    case 3: return "OSO";
+    default: return "?";
+  }
+}
+
+static uint32_t lastSlowPollMs = 0;
+static bool hasSlowStats = false;
+static uint16_t cachedStats[19] = {0};
+static bool hasSlowCfgE2 = false;
+static uint16_t cachedCfgE2[12] = {0}; // 0xE204..0xE20F
+static bool hasSlowCfgE0 = false;
+static uint16_t cachedCfgE0[7] = {0};  // 0xE003..0xE009
+static bool hasSlowCfgSw = false;
+static uint16_t cachedBattToUtilRaw = 0; // 0xE01B
+static uint16_t cachedUtilToBattRaw = 0; // 0xE022
+
 void pollPowMrSrne() {
   uint16_t b0[16] = {0};
   uint16_t b1[16] = {0};
   uint16_t b2[6]  = {0};
+  uint16_t bFault[4] = {0};
 
   if (!modbusReadHolding(0x0100, 16, b0)) {
     inverterOnline = false;
@@ -1617,6 +1683,34 @@ void pollPowMrSrne() {
   }
   delay(60);
   bool hasTmp = modbusReadHolding(0x0220, 6, b2);
+  delay(50);
+  bool hasFaults = modbusReadHolding(0x0204, 4, bFault);
+
+  // Slow poll (every 30s) for inverter internal daily/total energy stats & active settings readback
+  uint32_t nowMs = millis();
+  if (lastSlowPollMs == 0 || (nowMs - lastSlowPollMs >= 30000UL)) {
+    lastSlowPollMs = nowMs;
+    delay(50);
+    if (modbusReadHolding(0xF02D, 19, cachedStats)) {
+      hasSlowStats = true;
+    }
+    delay(50);
+    if (modbusReadHolding(0xE204, 12, cachedCfgE2)) {
+      hasSlowCfgE2 = true;
+    }
+    delay(50);
+    if (modbusReadHolding(0xE003, 7, cachedCfgE0)) {
+      hasSlowCfgE0 = true;
+    }
+    delay(40);
+    uint16_t tmpSw = 0;
+    bool got1B = modbusReadHolding(0xE01B, 1, &tmpSw);
+    if (got1B) cachedBattToUtilRaw = tmpSw;
+    delay(40);
+    bool got22 = modbusReadHolding(0xE022, 1, &tmpSw);
+    if (got22) cachedUtilToBattRaw = tmpSw;
+    if (got1B || got22) hasSlowCfgSw = true;
+  }
 
   {
     JsonDocument rawDoc;
@@ -1626,37 +1720,50 @@ void pollPowMrSrne() {
     for (int i = 0; i < 16; i++) a1.add(b1[i]);
     JsonArray a2 = rawDoc["b2"].to<JsonArray>();
     for (int i = 0; i < 6; i++) a2.add(b2[i]);
+    if (hasFaults) {
+      JsonArray af = rawDoc["bFault"].to<JsonArray>();
+      for (int i = 0; i < 4; i++) af.add(bFault[i]);
+    }
     latestRawFrame = "";
     serializeJson(rawDoc, latestRawFrame);
   }
 
-  float battSoc = b0[0];
-  float battV   = b0[1] * 0.1f;
+  float battSoc   = b0[0];
+  float battV     = b0[1] * 0.1f;
   int16_t battARaw = (int16_t)b0[2];
-  float battA   = battARaw * 0.1f;
-  float pvV     = b0[7] * 0.1f;
-  float pvA     = b0[8] * 0.1f;
-  float pvW     = b0[9];
-  int modeCode  = b0[11];
+  float battA     = battARaw * 0.1f;
+  float battTempC = ((int16_t)b0[3]) * 0.1f;
+  bool hasBattTemp = (b0[3] != 0 && b0[3] != 0xFFFF && battTempC >= -40.0f && battTempC <= 100.0f);
+  float pvV       = b0[7] * 0.1f;
+  float pvA       = b0[8] * 0.1f;
+  float pvW       = max((float)b0[9], (float)b0[10]);
+  int chargeState = b0[11]; // 0x010B ChargeState
+  float totalChgW = b0[14]; // 0x010E ChargePower (PV + AC charge W)
 
-  int machineState = hasInv ? b1[0] : 5;
-  float busV       = hasInv ? b1[2] * 0.1f : 0;
-  float mainsV     = hasInv ? b1[3] * 0.1f : 0;
-  float mainsA     = hasInv ? b1[4] * 0.1f : 0;
-  float gridHz     = hasInv ? b1[5] * 0.01f : 0;
-  float acV        = hasInv ? b1[6] * 0.1f : 0;
-  float acA        = hasInv ? b1[7] * 0.1f : 0;
-  float acHz       = hasInv ? b1[8] * 0.01f : 0;
-  // On PowMr LMV3K24V-H, 0x0219 (b1[9]) mirrors inverter output current, not grid
-  // charging current. Only report AC charge current when mains is actually drawing amps.
-  float rawAcChgA  = hasInv ? b1[14] * 0.1f : 0;
-  float acChgA     = (mainsA >= 0.1f) ? rawAcChgA : 0.0f;
-  float acW        = hasInv ? b1[11] : 0;
-  float apparentVA = hasInv ? b1[12] : 0;
-  float loadPct    = hasInv ? b1[15] : 0;
+  int machineState   = hasInv ? b1[0] : 5;
+  float busV         = hasInv ? b1[2] * 0.1f : 0;
+  float mainsV       = hasInv ? b1[3] * 0.1f : 0;
+  float mainsA       = hasInv ? b1[4] * 0.1f : 0;
+  float gridHz       = hasInv ? b1[5] * 0.01f : 0;
+  float acV          = hasInv ? b1[6] * 0.1f : 0;
+  float invIndA      = hasInv ? b1[7] * 0.1f : 0;
+  float acHz         = hasInv ? b1[8] * 0.01f : 0;
+  float loadA        = hasInv ? b1[9] * 0.1f : 0;  // 0x0219 LoadCurrA
+  float acA          = (loadA > 0.0f) ? loadA : invIndA;
+  // 0x021E (b1[14]) is true Mains AC battery-side charging current (LineChgCurr)
+  float rawAcChgA    = hasInv ? b1[14] * 0.1f : 0;
+  float acChgA       = (mainsA >= 0.1f || mainsV >= 50.0f) ? rawAcChgA : 0.0f;
+  float acW          = hasInv ? b1[11] : 0;
+  float apparentVA   = hasInv ? b1[12] : 0;
+  float loadPct      = hasInv ? b1[15] : 0;
 
-  float dcdcC      = hasTmp ? ((int16_t)b2[0]) * 0.1f : 0;
-  float heatsinkC  = hasTmp ? ((int16_t)b2[1]) * 0.1f : 0;
+  float dcdcC        = hasTmp ? ((int16_t)b2[0]) * 0.1f : 0;
+  float heatsinkC    = hasTmp ? ((int16_t)b2[1]) * 0.1f : 0;
+  float transformerC = hasTmp ? ((int16_t)b2[2]) * 0.1f : 0;
+  bool hasTransTemp  = (hasTmp && b2[2] != 0 && b2[2] != 0xFFFF && transformerC >= -40.0f && transformerC <= 125.0f);
+  float ambientC     = hasTmp ? ((int16_t)b2[3]) * 0.1f : 0;
+  bool hasAmbTemp    = (hasTmp && b2[3] != 0 && b2[3] != 0xFFFF && ambientC >= -40.0f && ambientC <= 100.0f);
+  float pvBattChgA   = hasTmp ? b2[4] * 0.1f : 0; // 0x0224 Ibuck1 (PV battery-side charge A)
 
   bool mainsBypass = (machineState == 4);
   float bypassW    = mainsBypass ? acW : 0.0f;
@@ -1678,9 +1785,9 @@ void pollPowMrSrne() {
   doc["inverterWatts"] = acW;
   // True efficiency & conversion loss algorithm:
   // 1) Use direct measured P_out / P_in ONLY when all inputs are metered and
-  //    physically plausible (P_in > P_out and ratio <= 97.5% — no 24V HF inverter
+  //    physically plausible (P_in > P_out and ratio <= 94.5% — no 24V HF inverter
   //    can physically reach 100%).
-  // 2) When P_out >= 0.975 * P_in (e.g. PowMr Modbus doesn't report the full
+  // 2) When P_out >= 0.945 * P_in (e.g. PowMr Modbus doesn't report the full
   //    H-bridge battery discharge shunt current), use the 3-parameter physical
   //    inverter loss model: P_loss = P0 + k1*P + k2*(P^2 / P_rated) * tempFactor
   //    (PowMr 24V 3000W HF: P0=28W tare, k1=0.045 switching, k2=0.035 I^2R).
@@ -1696,14 +1803,11 @@ void pollPowMrSrne() {
 
   // Only compute DC->AC inverter efficiency when H-bridge is actively inverting (not in mains bypass)
   if (!mainsBypass && invOutW >= 18.0f) {
-    // Only trust raw P_out/P_in when measured loss >= 18W (minimum 3000W HF tare)
-    // and ratio <= 94.5% (no 24V HF hybrid inverter exceeds ~94% real efficiency).
     if (totalInW > totalOutW + 18.0f && (totalOutW / totalInW) <= 0.945f) {
       effPct = round((totalOutW / totalInW) * 1000.0f) / 10.0f;
       lossW  = round(totalInW - totalOutW);
       effMethod = "measured";
     } else {
-      // Physical 3-parameter loss model (24V 3000W HF hybrid inverter)
       const float P_RATED = 3000.0f;
       const float P0 = 28.0f;     // Idle / tare self-consumption (W)
       const float K1 = 0.045f;    // Switching & magnetic core loss
@@ -1720,10 +1824,8 @@ void pollPowMrSrne() {
   doc["lossWatts"] = lossW;
 
   // On PowMr LMV3K24V-H, 0x0102 often under-reports or drops to 0.0A during battery
-  // discharge (it only measures part of the charger leg). When actively inverting off
-  // DC bus (!mainsBypass, mainsAmps == 0) and (AC + loss) > PV, derive true battery
-  // discharge current whenever 0x0102 contradicts or severely under-reports the deficit:
-  //   I_batt = ((P_ac + P_loss) - P_pv) / V_batt
+  // discharge (it only measures part of the charger leg). Derive true discharge current
+  // whenever actively inverting off DC bus and (AC + loss) > PV:
   bool battAmpsEstimated = false;
   if (!mainsBypass && mainsA < 0.1f && invOutW > 5.0f && battV > 10.0f) {
     float deficitW = (invOutW + lossW) - pvW;
@@ -1746,22 +1848,29 @@ void pollPowMrSrne() {
   doc["notes"] = usbReady ? "ESP32-S3 USB-OTG PowMr Logger" : "ESP32-S3 UART2 PowMr Logger";
 
   JsonObject ex = doc["extra"].to<JsonObject>();
+  ex["protocol"] = "powmr_srne";
   ex["machineState"] = machineState;
-  ex["inverterModeCode"] = modeCode;
-  ex["mode"] = mainsBypass ? "MAINS BYPASS" : "INVERTER / BATTERY";
+  ex["chargeState"] = chargeState;
+  ex["chargeStateLabel"] = srneChargeStateLabel(chargeState);
+  ex["totalChargeWatts"] = totalChgW;
+  ex["mode"] = srneMachineStateLabel(machineState);
   ex["mainsBypass"] = mainsBypass;
-  ex["inverterOn"] = (machineState == 5 || machineState == 6);
+  ex["inverterOn"] = (machineState == 3 || machineState == 5 || machineState == 6);
   ex["batteryVolts"] = battV;
   ex["batteryAmps"] = battA;
   ex["batteryChargeRate"] = max(0.0f, -battA);
+  if (hasBattTemp) ex["batteryTempC"] = battTempC;
   ex["mainsVolts"] = mainsV;
   ex["mainsAmps"] = mainsA;
   ex["mainsWatts"] = mainsW;
+  ex["mainsVA"] = round(mainsVA);
   ex["acBypassWatts"] = bypassW;
   ex["acChargeWatts"] = acChgW;
   ex["gridFreq"] = gridHz;
   ex["acChargeAmps"] = acChgA;
   ex["inverterVolts"] = acV;
+  ex["inverterInductiveAmps"] = invIndA;
+  ex["loadAmps"] = loadA;
   ex["inverterStageAmps"] = mainsBypass ? 0.0 : acA;
   ex["inverterStageWatts"] = mainsBypass ? 0.0 : acW;
   ex["acOutputWatts"] = acW;
@@ -1770,24 +1879,89 @@ void pollPowMrSrne() {
   ex["loadPct"] = loadPct;
   ex["loadPercent"] = loadPct;
   ex["busVolts"] = busV;
+  ex["dcBusVolts"] = busV;
   ex["dcdcTempC"] = dcdcC;
   ex["mpptHeatsinkC"] = dcdcC;
   ex["heatsinkTempC"] = heatsinkC;
   ex["inverterHeatsinkC"] = heatsinkC;
+  if (hasTransTemp) ex["transformerTempC"] = transformerC;
+  if (hasAmbTemp) ex["ambientTempC"] = ambientC;
+  ex["pvBattChargeAmps"] = pvBattChgA;
   ex["pvVolts"] = pvV;
   ex["pvAmps"] = pvA;
   ex["pvWatts"] = pvW;
+
+  // Active fault codes from 0x0204–0x0207
+  if (hasFaults) {
+    String fcStr = "";
+    int fcCount = 0;
+    for (int i = 0; i < 4; i++) {
+      if (bFault[i] > 0 && bFault[i] < 256) {
+        if (fcCount > 0) fcStr += ",";
+        fcStr += String(bFault[i]);
+        fcCount++;
+      }
+    }
+    ex["faultCodes"] = fcStr;
+    ex["faultCodeCount"] = fcCount;
+  }
+
+  // Inverter internal daily & lifetime counters from 0xF02D..0xF03F
+  if (hasSlowStats) {
+    ex["invBattChgTodayAh"] = cachedStats[0];
+    ex["invBattDischgTodayAh"] = cachedStats[1];
+    ex["invPvTodayKwh"] = round(cachedStats[2] * 10.0f) / 100.0f;
+    ex["invLoadTodayKwh"] = round(cachedStats[3] * 10.0f) / 100.0f;
+    ex["invWorkDaysTotal"] = cachedStats[4];
+    uint32_t pvTotRaw = ((uint32_t)cachedStats[12] << 16) | cachedStats[11];
+    uint32_t ldTotRaw = ((uint32_t)cachedStats[14] << 16) | cachedStats[13];
+    ex["invPvTotalKwh"] = round(pvTotRaw * 1.0f) / 10.0f;
+    ex["invLoadTotalKwh"] = round(ldTotRaw * 1.0f) / 10.0f;
+    ex["invMainsChgTodayAh"] = cachedStats[15];
+    ex["invMainsTodayKwh"] = round(cachedStats[16] * 10.0f) / 100.0f;
+    ex["invBypassTodayMin"] = cachedStats[18];
+  }
+
+  // Live active inverter settings readback
+  float bankMult = 2.0f; // default 24V
+  if (hasSlowCfgE0) {
+    int ratedV = cachedCfgE0[0]; // 0xE003
+    if (ratedV == 12 || ratedV == 24 || ratedV == 36 || ratedV == 48) {
+      bankMult = ratedV / 12.0f;
+      ex["cfgRatedBattVolts"] = ratedV;
+    }
+    ex["cfgBatteryType"] = cachedCfgE0[1]; // 0xE004
+    if (cachedCfgE0[5] > 0) ex["cfgBoostVolts"] = round(cachedCfgE0[5] * bankMult) / 10.0f; // 0xE008
+    if (cachedCfgE0[6] > 0) ex["cfgFloatVolts"] = round(cachedCfgE0[6] * bankMult) / 10.0f; // 0xE009
+  }
+  if (hasSlowCfgE2) {
+    ex["cfgOutputPriority"] = cachedCfgE2[0]; // 0xE204
+    ex["cfgOutputPriorityCode"] = srneOutPrioCode(cachedCfgE2[0]);
+    ex["cfgMaxAcChargeAmps"] = round(cachedCfgE2[1] * 1.0f) / 10.0f; // 0xE205
+    ex["cfgMaxTotalChargeAmps"] = round(cachedCfgE2[6] * 1.0f) / 10.0f; // 0xE20A
+    ex["cfgChargerPriority"] = cachedCfgE2[11]; // 0xE20F
+    ex["cfgChargerPriorityCode"] = srneChgPrioCode(cachedCfgE2[11]);
+  }
+  if (hasSlowCfgSw) {
+    if (cachedBattToUtilRaw > 0) ex["cfgBattToUtilVolts"] = round(cachedBattToUtilRaw * bankMult) / 10.0f;
+    if (cachedUtilToBattRaw > 0) ex["cfgUtilToBattVolts"] = round(cachedUtilToBattRaw * bankMult) / 10.0f;
+  }
+
   float pvToBattW = 0.0f;
   if (pvW > 0.0f) {
     if (mainsBypass) {
-      float battChgW = (battA < -0.1f && battV > 10.0f) ? round(battV * (-battA)) : round(pvW * 0.96f);
+      float battChgW = (pvBattChgA > 0.1f && battV > 10.0f)
+        ? round(battV * pvBattChgA)
+        : ((battA < -0.1f && battV > 10.0f) ? round(battV * (-battA)) : round(pvW * 0.96f));
       pvToBattW = min(pvW, battChgW);
     } else {
       pvToBattW = max(0.0f, round(pvW - (invOutW + lossW)));
     }
   }
   float pvToBattV = (pvW > 0.0f && battV > 0.0f) ? battV : 0.0f;
-  float pvToBattA = (pvToBattW > 0.0f && battV > 10.0f) ? round((pvToBattW / battV) * 100.0f) / 100.0f : 0.0f;
+  float pvToBattA = (pvBattChgA > 0.05f)
+    ? pvBattChgA
+    : ((pvToBattW > 0.0f && battV > 10.0f) ? round((pvToBattW / battV) * 100.0f) / 100.0f : 0.0f);
   ex["pvToBatteryWatts"] = pvToBattW;
   ex["pvToBatteryAmps"] = pvToBattA;
   ex["pvToBatteryVolts"] = pvToBattV;
@@ -1807,7 +1981,9 @@ void pollPowMrSrne() {
   if (postBatch(latestJson)) {
     lastServerOkMs = millis();
     flushSpool();
-    processPendingCommands();
+    if (processPendingCommands()) {
+      lastSlowPollMs = 0; // Refresh active settings readback on next poll
+    }
   } else {
     spoolAppend(latestJson);
   }

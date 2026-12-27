@@ -1571,6 +1571,17 @@ export default function App() {
               <span className="uppercase text-[10px] font-semibold">AVERAGE DC POWER:</span>
               <span className="font-extrabold text-sm text-white">{(stats.avgSolarWatts ?? 0).toLocaleString()} W</span>
             </div>
+            {(latestLog?.extra?.chargeStateLabel || latestLog?.extra?.pvBattChargeAmps !== undefined) && (
+              <div className="flex justify-between items-baseline text-xs text-slate-400 mt-1.5 pt-1.5 border-t border-slate-800/70">
+                <span className="uppercase text-[10px] font-semibold">MPPT STAGE / IBUCK:</span>
+                <span className="font-extrabold text-xs text-yellow-400 font-mono">
+                  {String(latestLog?.extra?.chargeStateLabel || '--')}
+                  {typeof latestLog?.extra?.pvBattChargeAmps === 'number'
+                    ? ` · ${latestLog.extra.pvBattChargeAmps.toFixed(1)}A`
+                    : ''}
+                </span>
+              </div>
+            )}
           </MetricCard>
 
           {/* Gauge 2: Inverter Output */}
@@ -1599,6 +1610,14 @@ export default function App() {
               <span className="uppercase text-[10px] font-semibold">AVERAGE AC LOAD:</span>
               <span className="font-extrabold text-sm text-white">{(stats.avgInverterWatts ?? 0).toLocaleString()} W</span>
             </div>
+            {typeof latestLog?.extra?.mode === 'string' && (
+              <div className="flex justify-between items-baseline text-xs text-slate-400 mt-1.5 pt-1.5 border-t border-slate-800/70">
+                <span className="uppercase text-[10px] font-semibold">INVERTER STATE:</span>
+                <span className={`font-extrabold text-xs font-mono ${latestLog.extra.machineState === 10 ? 'text-rose-400' : bypassMode ? 'text-amber-400' : 'text-emerald-400'}`}>
+                  {latestLog.extra.mode}
+                </span>
+              </div>
+            )}
           </MetricCard>
 
           {/* Gauge 3: Efficiency Circular Gauge */}
@@ -1672,9 +1691,11 @@ export default function App() {
                 })()}
               </div>
               <div className="flex justify-between items-baseline text-xs text-slate-400 mt-1.5">
-                <span className="uppercase text-[10px] font-semibold">HEATSINK:</span>
-                <span className="font-extrabold text-sm text-white">
+                <span className="uppercase text-[10px] font-semibold">INV / MPPT TEMP:</span>
+                <span className="font-extrabold text-sm text-white font-mono">
                   {latestLog?.panelTemp !== undefined ? `${latestLog.panelTemp}°C` : '--'}
+                  {typeof latestLog?.extra?.dcdcTempC === 'number' ? ` / ${latestLog.extra.dcdcTempC}°C` : ''}
+                  {typeof latestLog?.extra?.batteryTempC === 'number' ? ` · B:${latestLog.extra.batteryTempC}°C` : ''}
                 </span>
               </div>
             </MetricCard>

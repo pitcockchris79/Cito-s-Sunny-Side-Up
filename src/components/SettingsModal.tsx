@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { X, Settings, Battery, Clock, Sliders, ShieldAlert, CheckCircle2, AlertTriangle, RefreshCw, Wifi, Usb, Radio, Lock, Unlock } from 'lucide-react';
+import { X, Settings, Battery, Clock, Sliders, ShieldAlert, CheckCircle2, AlertTriangle, RefreshCw, Wifi, Usb, Radio, Lock, Unlock, BookOpen, Sun, Search } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { DarkSelect } from './DarkSelect';
 import {
@@ -11,8 +11,25 @@ import {
   getProtocolById,
   type ProtocolId,
 } from '../lib/inverters';
+import {
+  BATTERY_TYPE_OPTIONS,
+  BMS_PROTOCOL_OPTIONS,
+  DEFAULT_POWMR_HARDWARE_SETTINGS,
+  LEAD_ACID_BATTERY_TABLE,
+  LEAD_ACID_BATTERY_TABLE_COLUMNS,
+  LITHIUM_BATTERY_TABLE,
+  LITHIUM_BATTERY_TABLE_COLUMNS,
+  POWMR_MANUAL_SETTINGS,
+  SOLAR_MODE_PRESETS,
+  buildPowMrModbusWrites,
+  validatePowMrVoltages,
+  type InverterWriteItem,
+  type ParameterCategory,
+  type PowMrHardwareSettings,
+  type SolarModePreset,
+} from '../lib/powmrParameters';
 
-export interface SystemSettings {
+export interface SystemSettings extends PowMrHardwareSettings {
   connectionMethod: 'esp32_wifi' | 'usb_bridge' | 'web_serial' | 'rs485' | 'manual';
   inverterProtocol: ProtocolId;
   inverterModelId: string;
@@ -33,32 +50,6 @@ export interface SystemSettings {
   uiScale: 'normal' | 'large' | 'xlarge';
   pageWidth: 'standard' | 'wide' | 'full';
   highContrast: boolean;
-  // Inverter & AC Output (0xE200-0xE20F & 0xE001)
-  outputSourcePriority: number;  // 0xE204
-  chargerSourcePriority: number; // 0xE20F
-  maxChargeAmps: number;         // 0xE001 (x0.1A)
-  maxPvChargeAmps: number;       // 0xE20A (x0.1A)
-  maxAcChargeAmps: number;       // 0xE205 (x0.1A)
-  acInputRange: number;          // 0xE206: 0=APL, 1=UPS
-  acOutputVolts: number;         // 0xE208 (x0.1V)
-  acOutputFreqHz: number;        // 0xE209 (x0.01Hz)
-  overloadAutoRestart: boolean;  // 0xE20B
-  overTempAutoRestart: boolean;  // 0xE20C
-  buzzerEnabled: boolean;        // 0xE20D
-  overloadBypass: boolean;       // 0xE20E
-  // Battery Voltage & Protection (0xE005-0xE018, displayed as 24V bank volts)
-  overVoltageDisconnect: number; // 0xE005
-  chargingLimitVolts: number;    // 0xE006
-  boostChargeVolts: number;      // 0xE009
-  floatChargeVolts: number;      // 0xE00A
-  boostReconnectVolts: number;   // 0xE00B
-  lowVoltageReconnect: number;   // 0xE00C
-  underVoltageWarning: number;   // 0xE00D
-  lowVoltageDisconnect: number;  // 0xE00E
-  equalizationMinutes: number;   // 0xE010
-  boostMinutes: number;          // 0xE011
-  chargeHighTempC: number;       // 0xE015
-  chargeLowTempC: number;        // 0xE016 (signed 16-bit)
 }
 
 const DEFAULT_SETTINGS: SystemSettings = {
@@ -80,37 +71,16 @@ const DEFAULT_SETTINGS: SystemSettings = {
   uiScale: 'normal',
   pageWidth: 'standard',
   highContrast: false,
-  outputSourcePriority: 2,
-  chargerSourcePriority: 2,
-  maxChargeAmps: 80,
-  maxPvChargeAmps: 60,
-  maxAcChargeAmps: 40,
-  acInputRange: 1,
-  acOutputVolts: 120,
-  acOutputFreqHz: 60,
-  overloadAutoRestart: true,
-  overTempAutoRestart: true,
-  buzzerEnabled: true,
-  overloadBypass: true,
-  overVoltageDisconnect: 30.0,
-  chargingLimitVolts: 28.8,
-  boostChargeVolts: 27.0,
-  floatChargeVolts: 25.6,
-  boostReconnectVolts: 25.6,
-  lowVoltageReconnect: 23.0,
-  underVoltageWarning: 22.0,
-  lowVoltageDisconnect: 21.8,
-  equalizationMinutes: 15,
-  boostMinutes: 120,
-  chargeHighTempC: 60,
-  chargeLowTempC: -30,
+  ...DEFAULT_POWMR_HARDWARE_SETTINGS,
 };
+
+export type SettingsTabId = 'connection' | 'system' | 'inverter' | 'battery' | 'manual';
 
 interface Props {
   isOpen: boolean;
   onClose: () => void;
   apiToken?: string;
-  initialTab?: 'connection' | 'system' | 'inverter' | 'battery';
+  initialTab?: SettingsTabId;
   onOpenUsbModal?: () => void;
   onOpenConnectionMethodsModal?: () => void;
   onUtilityRateChange?: (rate: number) => void;
@@ -127,6 +97,20 @@ const FieldHint: React.FC<{ children: React.ReactNode }> = ({ children }) => (
   <span className="text-[9px] text-slate-500 block mt-0.5 leading-tight">{children}</span>
 );
 
+const SettingTag: React.FC<{ no: string; reg?: string; warn?: string }> = ({ no, reg, warn }) => (
+  <span className="inline-flex items-center gap-1 mr-1.5 align-middle">
+    <span className="px-1 py-0.2 bg-yellow-500/15 border border-yellow-500/40 text-yellow-300 font-mono text-[9px] font-bold">
+      [{no}]
+    </span>
+    {reg && <span className="text-[9px] font-mono text-slate-500">{reg}</span>}
+    {warn && (
+      <span className="px-1 py-0.2 bg-amber-500/15 border border-amber-500/40 text-amber-300 font-mono text-[8px] uppercase">
+        {warn}
+      </span>
+    )}
+  </span>
+);
+
 export const SettingsModal: React.FC<Props> = ({
   isOpen,
   onClose,
@@ -139,7 +123,7 @@ export const SettingsModal: React.FC<Props> = ({
   onVisualsChange,
   onOpenSetupWizard,
 }) => {
-  const [tab, setTab] = useState<'connection' | 'system' | 'inverter' | 'battery'>(initialTab);
+  const [tab, setTab] = useState<SettingsTabId>(initialTab);
   const [settings, setSettings] = useState<SystemSettings>(() => {
     try {
       const saved = localStorage.getItem('sunny_system_settings');
@@ -153,8 +137,11 @@ export const SettingsModal: React.FC<Props> = ({
   const [writesUnlocked, setWritesUnlocked] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState<{
     scope: 'inverter' | 'battery';
-    writes: Array<{ addr: number; value: number; label: string; display: string }>;
+    writes: InverterWriteItem[];
+    selectedAddrs: number[];
   } | null>(null);
+  const [manualSearch, setManualSearch] = useState('');
+  const [manualCategory, setManualCategory] = useState<'all' | ParameterCategory>('all');
   const [status, setStatus] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
   const [showRawDebug, setShowRawDebug] = useState(false);
   const [expectedSpec, setExpectedSpec] = useState<{
@@ -316,13 +303,6 @@ export const SettingsModal: React.FC<Props> = ({
     update('timezone', Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC');
   };
 
-  const to12vReg = (bankVolts: number) => {
-    const mult = settings.batteryNominalVolts === 48 ? 4 : settings.batteryNominalVolts === 24 ? 2 : 1;
-    return Math.round((bankVolts / mult) * 10);
-  };
-
-  const toSigned16 = (val: number) => (val < 0 ? (0x10000 + Math.round(val)) & 0xffff : Math.round(val) & 0xffff);
-
   const saveSystemSettings = async () => {
     setSaving(true);
     setStatus(null);
@@ -347,94 +327,74 @@ export const SettingsModal: React.FC<Props> = ({
     }
   };
 
-  const validateBatterySettings = (): string | null => {
-    const mult = settings.batteryNominalVolts === 48 ? 4 : settings.batteryNominalVolts === 24 ? 2 : 1;
-    const minV = 9 * mult;
-    const maxV = 16.5 * mult;
-    const voltages = [
-      ['Low-Voltage Cutoff', settings.lowVoltageDisconnect],
-      ['Under-Voltage Warning', settings.underVoltageWarning],
-      ['Low-Voltage Reconnect', settings.lowVoltageReconnect],
-      ['Float Charge', settings.floatChargeVolts],
-      ['Boost / Bulk', settings.boostChargeVolts],
-      ['Charging Limit', settings.chargingLimitVolts],
-      ['Over-Voltage Disconnect', settings.overVoltageDisconnect],
-    ] as const;
-
-    for (const [name, v] of voltages) {
-      if (!Number.isFinite(v) || v < minV || v > maxV) {
-        return `${name} (${v}V) is outside safe bounds (${minV.toFixed(1)}V–${maxV.toFixed(1)}V) for a ${settings.batteryNominalVolts}V bank.`;
-      }
-    }
-    if (settings.lowVoltageDisconnect >= settings.lowVoltageReconnect) {
-      return `Low-Voltage Cutoff (${settings.lowVoltageDisconnect}V) must be below Low-Voltage Reconnect (${settings.lowVoltageReconnect}V).`;
-    }
-    if (settings.floatChargeVolts > settings.boostChargeVolts) {
-      return `Float Charge (${settings.floatChargeVolts}V) cannot exceed Boost/Bulk (${settings.boostChargeVolts}V).`;
-    }
-    if (settings.boostChargeVolts > settings.chargingLimitVolts) {
-      return `Boost/Bulk (${settings.boostChargeVolts}V) cannot exceed Charging Limit (${settings.chargingLimitVolts}V).`;
-    }
-    if (settings.chargingLimitVolts > settings.overVoltageDisconnect) {
-      return `Charging Limit (${settings.chargingLimitVolts}V) cannot exceed Over-Voltage Disconnect (${settings.overVoltageDisconnect}V).`;
-    }
-    return null;
+  const applySolarPreset = (preset: SolarModePreset) => {
+    setSettings((prev) => ({ ...prev, ...preset.patch }));
+    setStatus({
+      type: 'ok',
+      msg: `Loaded preset "${preset.name}". Review values, unlock hardware writes below, and click Review & Apply to push to inverter.`,
+    });
   };
 
-  const buildWrites = (scope: 'inverter' | 'battery') =>
-    scope === 'inverter'
-      ? [
-          { addr: 0xe204, value: settings.outputSourcePriority, label: 'Output Source Priority', display: `${settings.outputSourcePriority}` },
-          { addr: 0xe20f, value: settings.chargerSourcePriority, label: 'Charger Source Priority', display: `${settings.chargerSourcePriority}` },
-          { addr: 0xe001, value: Math.round(settings.maxChargeAmps * 10), label: 'Max Total Charge Current', display: `${settings.maxChargeAmps} A` },
-          { addr: 0xe20a, value: Math.round(settings.maxPvChargeAmps * 10), label: 'Max PV Charge Current', display: `${settings.maxPvChargeAmps} A` },
-          { addr: 0xe205, value: Math.round(settings.maxAcChargeAmps * 10), label: 'Max AC Charge Current', display: `${settings.maxAcChargeAmps} A` },
-          { addr: 0xe206, value: settings.acInputRange, label: 'AC Input Voltage Range', display: settings.acInputRange === 1 ? 'UPS' : 'APL' },
-          { addr: 0xe208, value: Math.round(settings.acOutputVolts * 10), label: 'AC Output Voltage', display: `${settings.acOutputVolts} V` },
-          { addr: 0xe209, value: Math.round(settings.acOutputFreqHz * 100), label: 'AC Output Frequency', display: `${settings.acOutputFreqHz} Hz` },
-          { addr: 0xe20b, value: settings.overloadAutoRestart ? 1 : 0, label: 'Overload Auto-Restart', display: settings.overloadAutoRestart ? 'ON' : 'OFF' },
-          { addr: 0xe20c, value: settings.overTempAutoRestart ? 1 : 0, label: 'Over-Temp Auto-Restart', display: settings.overTempAutoRestart ? 'ON' : 'OFF' },
-          { addr: 0xe20d, value: settings.buzzerEnabled ? 1 : 0, label: 'Buzzer / Alarm', display: settings.buzzerEnabled ? 'ON' : 'OFF' },
-          { addr: 0xe20e, value: settings.overloadBypass ? 1 : 0, label: 'Overload Bypass', display: settings.overloadBypass ? 'ON' : 'OFF' },
-        ]
-      : [
-          { addr: 0xe002, value: Math.round(settings.batteryCapacityAh), label: 'Battery Capacity (Ah)', display: `${settings.batteryCapacityAh} Ah` },
-          { addr: 0xe005, value: to12vReg(settings.overVoltageDisconnect), label: 'Over-Voltage Disconnect', display: `${settings.overVoltageDisconnect} V` },
-          { addr: 0xe006, value: to12vReg(settings.chargingLimitVolts), label: 'Charging Limit Voltage', display: `${settings.chargingLimitVolts} V` },
-          { addr: 0xe009, value: to12vReg(settings.boostChargeVolts), label: 'Boost / Bulk Voltage', display: `${settings.boostChargeVolts} V` },
-          { addr: 0xe00a, value: to12vReg(settings.floatChargeVolts), label: 'Float Charge Voltage', display: `${settings.floatChargeVolts} V` },
-          { addr: 0xe00b, value: to12vReg(settings.boostReconnectVolts), label: 'Boost Reconnect Voltage', display: `${settings.boostReconnectVolts} V` },
-          { addr: 0xe00c, value: to12vReg(settings.lowVoltageReconnect), label: 'Low-Voltage Reconnect', display: `${settings.lowVoltageReconnect} V` },
-          { addr: 0xe00d, value: to12vReg(settings.underVoltageWarning), label: 'Under-Voltage Warning', display: `${settings.underVoltageWarning} V` },
-          { addr: 0xe00e, value: to12vReg(settings.lowVoltageDisconnect), label: 'Low-Voltage Cutoff', display: `${settings.lowVoltageDisconnect} V` },
-          { addr: 0xe010, value: Math.round(settings.equalizationMinutes), label: 'Equalization Duration', display: `${settings.equalizationMinutes} min` },
-          { addr: 0xe011, value: Math.round(settings.boostMinutes), label: 'Boost Duration', display: `${settings.boostMinutes} min` },
-          { addr: 0xe015, value: toSigned16(settings.chargeHighTempC), label: 'Charge High-Temp Limit', display: `${settings.chargeHighTempC} °C` },
-          { addr: 0xe016, value: toSigned16(settings.chargeLowTempC), label: 'Charge Low-Temp Limit', display: `${settings.chargeLowTempC} °C` },
-        ];
+  const buildWrites = (scope: 'inverter' | 'battery'): InverterWriteItem[] =>
+    buildPowMrModbusWrites(scope, settings);
+
+  const defaultSelectedAddrs = (writes: InverterWriteItem[]): number[] =>
+    writes
+      .filter((w) => {
+        if (w.standbyOnly || w.oneShotAction) return false;
+        if (w.bmsOnly && settings.rs485CommMode === 0) return false;
+        return true;
+      })
+      .map((w) => w.addr);
 
   const requestInverterWrite = (scope: 'inverter' | 'battery') => {
     setStatus(null);
     if (!writesUnlocked) {
-      setStatus({ type: 'err', msg: 'Hardware writes are locked (Read-Only Mode). Unlock writes above first.' });
+      setStatus({ type: 'err', msg: 'Hardware writes are locked (Read-Only Mode). Unlock writes below first.' });
       return;
     }
-    if (scope === 'battery') {
-      const err = validateBatterySettings();
-      if (err) {
-        setStatus({ type: 'err', msg: `Validation blocked write: ${err}` });
-        return;
-      }
+    const err = validatePowMrVoltages(settings, settings.batteryNominalVolts);
+    if (err) {
+      setStatus({ type: 'err', msg: `Validation blocked write: ${err}` });
+      return;
     }
-    setPendingConfirm({ scope, writes: buildWrites(scope) });
+    const writes = buildWrites(scope);
+    setPendingConfirm({
+      scope,
+      writes,
+      selectedAddrs: defaultSelectedAddrs(writes),
+    });
   };
 
-  const pushInverterSettings = async (scope: 'inverter' | 'battery') => {
+  const toggleConfirmAddr = (addr: number) => {
+    setPendingConfirm((prev) => {
+      if (!prev) return prev;
+      const exists = prev.selectedAddrs.includes(addr);
+      return {
+        ...prev,
+        selectedAddrs: exists
+          ? prev.selectedAddrs.filter((a) => a !== addr)
+          : [...prev.selectedAddrs, addr],
+      };
+    });
+  };
+
+  const pushInverterSettings = async () => {
+    if (!pendingConfirm) return;
+    const chosen = pendingConfirm.writes.filter((w) => pendingConfirm.selectedAddrs.includes(w.addr));
+    if (chosen.length === 0) {
+      setStatus({ type: 'err', msg: 'Select at least one register to write.' });
+      return;
+    }
     setPushingInverter(true);
     setPendingConfirm(null);
     setStatus(null);
     try {
-      const writes = buildWrites(scope).map(({ addr, value, label }) => ({ addr, value, label }));
+      const writes = chosen.map(({ addr, value, settingNo, label }) => ({
+        addr,
+        value,
+        label: `[${settingNo}] ${label}`,
+      }));
 
       localStorage.setItem('sunny_system_settings', JSON.stringify(settings));
       const res = await apiFetch('/api/settings', {
@@ -448,7 +408,7 @@ export const SettingsModal: React.FC<Props> = ({
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       setStatus({
         type: 'ok',
-        msg: `Queued ${writes.length} Modbus register writes for the USB bridge (60s TTL). They will apply on the next poll (~3s).`,
+        msg: `Queued ${writes.length} Modbus 0x06 register writes for the bridge (60s TTL). They will apply on the next poll (~3–5s).`,
       });
     } catch (err: any) {
       setStatus({ type: 'err', msg: `Failed to queue inverter writes: ${err?.message || 'error'}` });
@@ -458,23 +418,26 @@ export const SettingsModal: React.FC<Props> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-      <div className="bg-[#0e1015] border border-slate-800 w-full max-w-3xl max-h-[90vh] flex flex-col shadow-2xl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-3 sm:p-4">
+      <div className="bg-[#0e1015] border border-slate-800 w-full max-w-4xl max-h-[92vh] flex flex-col shadow-2xl">
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800">
           <div className="flex items-center gap-2.5">
             <Settings className="w-4 h-4 text-yellow-500" />
             <h2 className="text-xs font-bold uppercase tracking-widest text-white">System &amp; Inverter Settings</h2>
+            <span className="hidden sm:inline text-[9px] font-mono px-1.5 py-0.5 bg-slate-800 border border-slate-700 text-slate-300">
+              PowMr LMV3K24V-H · Full [00]–[62] Map
+            </span>
           </div>
-          <button onClick={onClose} className="text-slate-400 hover:text-white p-1">
+          <button onClick={onClose} className="text-slate-400 hover:text-white p-1 cursor-pointer">
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Section Tabs */}
-        <div className="flex flex-wrap border-b border-slate-800 bg-[#12151d] px-5 gap-2">
+        <div className="flex flex-wrap border-b border-slate-800 bg-[#12151d] px-5 gap-1.5">
           <button
             onClick={() => setTab('connection')}
-            className={`px-3 py-2.5 text-[10px] font-bold uppercase tracking-wider border-b-2 flex items-center gap-1.5 ${
+            className={`px-3 py-2.5 text-[10px] font-bold uppercase tracking-wider border-b-2 flex items-center gap-1.5 cursor-pointer ${
               tab === 'connection' ? 'border-sky-400 text-sky-400' : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
@@ -482,7 +445,7 @@ export const SettingsModal: React.FC<Props> = ({
           </button>
           <button
             onClick={() => setTab('system')}
-            className={`px-3 py-2.5 text-[10px] font-bold uppercase tracking-wider border-b-2 flex items-center gap-1.5 ${
+            className={`px-3 py-2.5 text-[10px] font-bold uppercase tracking-wider border-b-2 flex items-center gap-1.5 cursor-pointer ${
               tab === 'system' ? 'border-yellow-500 text-yellow-400' : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
@@ -490,19 +453,27 @@ export const SettingsModal: React.FC<Props> = ({
           </button>
           <button
             onClick={() => setTab('inverter')}
-            className={`px-3 py-2.5 text-[10px] font-bold uppercase tracking-wider border-b-2 flex items-center gap-1.5 ${
+            className={`px-3 py-2.5 text-[10px] font-bold uppercase tracking-wider border-b-2 flex items-center gap-1.5 cursor-pointer ${
               tab === 'inverter' ? 'border-emerald-400 text-emerald-400' : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
-            <Sliders className="w-3.5 h-3.5" /> Inverter &amp; AC (0xE200)
+            <Sliders className="w-3.5 h-3.5" /> Inverter &amp; AC ([01]–[38])
           </button>
           <button
             onClick={() => setTab('battery')}
-            className={`px-3 py-2.5 text-[10px] font-bold uppercase tracking-wider border-b-2 flex items-center gap-1.5 ${
+            className={`px-3 py-2.5 text-[10px] font-bold uppercase tracking-wider border-b-2 flex items-center gap-1.5 cursor-pointer ${
               tab === 'battery' ? 'border-amber-400 text-amber-400' : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
-            <ShieldAlert className="w-3.5 h-3.5" /> Battery &amp; Protection (0xE000)
+            <ShieldAlert className="w-3.5 h-3.5" /> Battery &amp; BMS ([08]–[62])
+          </button>
+          <button
+            onClick={() => setTab('manual')}
+            className={`px-3 py-2.5 text-[10px] font-bold uppercase tracking-wider border-b-2 flex items-center gap-1.5 cursor-pointer ${
+              tab === 'manual' ? 'border-purple-400 text-purple-300' : 'border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <BookOpen className="w-3.5 h-3.5" /> Manual Tables (00–62)
           </button>
         </div>
 
@@ -1034,165 +1005,333 @@ export const SettingsModal: React.FC<Props> = ({
           )}
 
           {tab === 'inverter' && (
-            <section className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <label className="block">
-                  <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Output Source Priority (0xE204)</span>
-                  <DarkSelect
-                    value={settings.outputSourcePriority}
-                    onChange={(e) => update('outputSourcePriority', Number(e.target.value))}
-                    className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
+            <section className="space-y-5">
+              {/* Quick Solar-Utilization Presets */}
+              <div className="p-3.5 bg-emerald-950/20 border border-emerald-500/30 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-[10px] font-bold uppercase tracking-widest text-emerald-300 flex items-center gap-1.5">
+                    <Sun className="w-3.5 h-3.5 text-yellow-400" />
+                    Solar Utilization &amp; Switching Quick Presets (Fixes Mains-Starving-Solar)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setTab('manual')}
+                    className="text-[9px] font-mono uppercase text-purple-300 hover:text-purple-200 underline cursor-pointer"
                   >
-                    <option value={0}>0 — Solar First (SOL)</option>
-                    <option value={1}>1 — Utility First (UTI)</option>
-                    <option value={2}>2 — SBU (Solar → Battery → Utility)</option>
-                  </DarkSelect>
-                  <FieldHint>Decides which power source feeds your AC loads first.</FieldHint>
-                </label>
-                <label className="block">
-                  <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Charger Source Priority (0xE20F)</span>
-                  <DarkSelect
-                    value={settings.chargerSourcePriority}
-                    onChange={(e) => update('chargerSourcePriority', Number(e.target.value))}
-                    className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
-                  >
-                    <option value={0}>0 — Solar First (CSO)</option>
-                    <option value={1}>1 — Utility First</option>
-                    <option value={2}>2 — Solar + Utility (SNU)</option>
-                    <option value={3}>3 — Only Solar (OSO)</option>
-                  </DarkSelect>
-                  <FieldHint>Controls whether the battery charges from PV, grid AC, or both.</FieldHint>
-                </label>
-                <label className="block">
-                  <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Max Total Charge Current (A, 0xE001)</span>
-                  <input
-                    type="number"
-                    min={10}
-                    max={80}
-                    step={5}
-                    value={settings.maxChargeAmps}
-                    onChange={(e) => update('maxChargeAmps', Number(e.target.value))}
-                    className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
-                  />
-                  <FieldHint>Combined PV + AC maximum charging current sent to the battery.</FieldHint>
-                </label>
-                <label className="block">
-                  <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Max PV Charge Current (A, 0xE20A)</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={80}
-                    step={5}
-                    value={settings.maxPvChargeAmps}
-                    onChange={(e) => update('maxPvChargeAmps', Number(e.target.value))}
-                    className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
-                  />
-                  <FieldHint>Maximum solar MPPT charging current limit.</FieldHint>
-                </label>
-                <label className="block">
-                  <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Max AC Charge Current (A, 0xE205)</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={60}
-                    step={5}
-                    value={settings.maxAcChargeAmps}
-                    onChange={(e) => update('maxAcChargeAmps', Number(e.target.value))}
-                    className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
-                  />
-                  <FieldHint>Maximum grid/utility battery charger current limit.</FieldHint>
-                </label>
-                <label className="block">
-                  <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">AC Input Voltage Range (0xE206)</span>
-                  <DarkSelect
-                    value={settings.acInputRange}
-                    onChange={(e) => update('acInputRange', Number(e.target.value))}
-                    className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
-                  >
-                    <option value={0}>0 — APL (Wide Appliance Range)</option>
-                    <option value={1}>1 — UPS (Tight Computer / UPS Range)</option>
-                  </DarkSelect>
-                  <FieldHint>UPS transfers faster for sensitive electronics; APL tolerates wider grid swings.</FieldHint>
-                </label>
-                <label className="block">
-                  <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">AC Output Voltage (V, 0xE208)</span>
-                  <DarkSelect
-                    value={settings.acOutputVolts}
-                    onChange={(e) => update('acOutputVolts', Number(e.target.value))}
-                    className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
-                  >
-                    <option value={110}>110 V</option>
-                    <option value={120}>120 V</option>
-                  </DarkSelect>
-                  <FieldHint>Nominal AC output voltage produced while inverting.</FieldHint>
-                </label>
-                <label className="block">
-                  <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">AC Output Frequency (Hz, 0xE209)</span>
-                  <DarkSelect
-                    value={settings.acOutputFreqHz}
-                    onChange={(e) => update('acOutputFreqHz', Number(e.target.value))}
-                    className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
-                  >
-                    <option value={50}>50 Hz</option>
-                    <option value={60}>60 Hz</option>
-                  </DarkSelect>
-                  <FieldHint>North American standard is 60 Hz.</FieldHint>
-                </label>
+                    View Manual Tables [00]–[62] →
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {SOLAR_MODE_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => applySolarPreset(preset)}
+                      className="text-left p-2.5 bg-[#12151d] hover:bg-[#171b26] border border-slate-700/80 hover:border-emerald-500/50 transition-colors cursor-pointer space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-bold text-white">{preset.name}</span>
+                        <span className="text-[8px] font-mono font-bold px-1.5 py-0.5 bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 shrink-0">
+                          {preset.badge}
+                        </span>
+                      </div>
+                      <p className="text-[9px] text-slate-400 leading-snug">{preset.summary}</p>
+                    </button>
+                  ))}
+                </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-800/80">
-                <label className="flex items-start gap-2.5 p-2.5 bg-[#151821] border border-slate-800 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={settings.overloadAutoRestart}
-                    onChange={(e) => update('overloadAutoRestart', e.target.checked)}
-                    className="mt-0.5 accent-emerald-500"
-                  />
-                  <span>
-                    <span className="text-[10px] font-bold uppercase text-slate-200 block">Overload Auto-Restart (0xE20B)</span>
-                    <FieldHint>Automatically restart inverter output after an overload fault clears.</FieldHint>
-                  </span>
-                </label>
-                <label className="flex items-start gap-2.5 p-2.5 bg-[#151821] border border-slate-800 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={settings.overTempAutoRestart}
-                    onChange={(e) => update('overTempAutoRestart', e.target.checked)}
-                    className="mt-0.5 accent-emerald-500"
-                  />
-                  <span>
-                    <span className="text-[10px] font-bold uppercase text-slate-200 block">Over-Temp Auto-Restart (0xE20C)</span>
-                    <FieldHint>Automatically resume operation after heatsink cools down.</FieldHint>
-                  </span>
-                </label>
-                <label className="flex items-start gap-2.5 p-2.5 bg-[#151821] border border-slate-800 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={settings.buzzerEnabled}
-                    onChange={(e) => update('buzzerEnabled', e.target.checked)}
-                    className="mt-0.5 accent-emerald-500"
-                  />
-                  <span>
-                    <span className="text-[10px] font-bold uppercase text-slate-200 block">Buzzer / Alarm (0xE20D)</span>
-                    <FieldHint>Enable or mute the inverter's audible alarm beeper.</FieldHint>
-                  </span>
-                </label>
-                <label className="flex items-start gap-2.5 p-2.5 bg-[#151821] border border-slate-800 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={settings.overloadBypass}
-                    onChange={(e) => update('overloadBypass', e.target.checked)}
-                    className="mt-0.5 accent-emerald-500"
-                  />
-                  <span>
-                    <span className="text-[10px] font-bold uppercase text-slate-200 block">Overload Bypass (0xE20E)</span>
-                    <FieldHint>Automatically transfer loads to grid bypass if battery mode overloads.</FieldHint>
-                  </span>
-                </label>
+              {/* Group 1: Power Source & Switching */}
+              <div className="space-y-3">
+                <h3 className="text-[10px] font-bold uppercase tracking-widest text-emerald-400 border-b border-slate-800 pb-1">
+                  1. Power Source Priority &amp; Solar/Mains Switching
+                </h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1">
+                      <SettingTag no="01" reg="0xE204" /> Output Source Priority
+                    </span>
+                    <DarkSelect
+                      value={settings.outputSourcePriority}
+                      onChange={(e) => update('outputSourcePriority', Number(e.target.value))}
+                      className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
+                    >
+                      <option value={0}>0 — SOL (Solar First → Battery → Utility)</option>
+                      <option value={1}>1 — UTI (Utility First / Mains Bypass Default)</option>
+                      <option value={2}>2 — SBU (Solar → Battery → Utility)</option>
+                    </DarkSelect>
+                    <FieldHint>Use SBU or SOL to discharge battery &amp; harvest solar. Factory default UTI keeps loads on mains.</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1">
+                      <SettingTag no="06" reg="0xE20F" /> Charger Source Priority
+                    </span>
+                    <DarkSelect
+                      value={settings.chargerSourcePriority}
+                      onChange={(e) => update('chargerSourcePriority', Number(e.target.value))}
+                      className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
+                    >
+                      <option value={0}>0 — CSO (PV Priority; Mains if PV fails / at night)</option>
+                      <option value={1}>1 — CUB (Mains Priority; PV only if grid fails)</option>
+                      <option value={2}>2 — SNU (PV + Mains Hybrid Default)</option>
+                      <option value={3}>3 — OSO (Only Solar — No Mains Charging)</option>
+                    </DarkSelect>
+                    <FieldHint>Set to OSO (Only Solar) to stop mains from filling the battery overnight and starving daytime PV.</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1">
+                      <SettingTag no="04" reg="0xE01B" /> Battery → Utility Setpoint (V)
+                    </span>
+                    <input
+                      type="number"
+                      step={0.2}
+                      value={settings.battToUtilityVolts}
+                      onChange={(e) => update('battToUtilityVolts', Number(e.target.value))}
+                      className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
+                    />
+                    <FieldHint>In SBU/SOL, switches to Mains when battery drops below this V (Range 20–26V; ~24.8V for 24V LiFePO4).</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1">
+                      <SettingTag no="05" reg="0xE022" /> Utility → Battery Setpoint (V)
+                    </span>
+                    <input
+                      type="number"
+                      step={0.2}
+                      value={settings.utilityToBattVolts}
+                      onChange={(e) => update('utilityToBattVolts', Number(e.target.value))}
+                      className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
+                    />
+                    <FieldHint>Switches BACK from Mains to Battery above this V (Factory 28.8V traps LiFePO4 on mains! Use ~26.8V).</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1">
+                      <SettingTag no="34" reg="0xE037" /> Hybrid Output Function
+                    </span>
+                    <DarkSelect
+                      value={settings.hybridOutputMode}
+                      onChange={(e) => update('hybridOutputMode', Number(e.target.value))}
+                      className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
+                    >
+                      <option value={0}>0 — DIS (Disabled, Default)</option>
+                      <option value={1}>1 — Lod (UTI Hybrid: PV charges batt + feeds load, no export)</option>
+                    </DarkSelect>
+                    <FieldHint>In UTI mode, Lod lets excess PV assist the AC load after battery charging without grid feed-in.</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1">
+                      <SettingTag no="MB" reg="0xE039" /> PV Output Priority (SRNE v1.90+)
+                    </span>
+                    <DarkSelect
+                      value={settings.pvOutputPriority}
+                      onChange={(e) => update('pvOutputPriority', Number(e.target.value))}
+                      className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
+                    >
+                      <option value={0}>0 — Charging Priority (Battery first, then load)</option>
+                      <option value={1}>1 — Load Priority (AC load first, surplus to battery)</option>
+                    </DarkSelect>
+                    <FieldHint>Choose whether MPPT solar energy prioritizes battery charging or live AC loads first.</FieldHint>
+                  </label>
+                </div>
               </div>
 
-              <div className="flex items-center justify-between pt-2">
-                <span className="text-[10px] text-slate-500">Writes 12 registers via Modbus 0x06 on the next USB bridge poll.</span>
+              {/* Group 2: Charge Currents & AC Output */}
+              <div className="space-y-3 pt-2 border-t border-slate-800/80">
+                <h3 className="text-[10px] font-bold uppercase tracking-widest text-sky-400 border-b border-slate-800 pb-1">
+                  2. Charger Current Limits &amp; AC Output Configuration
+                </h3>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1">
+                      <SettingTag no="07" reg="0xE20A" /> Max Total Charge (A)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={80}
+                      step={5}
+                      value={settings.maxChargeAmps}
+                      onChange={(e) => update('maxChargeAmps', Number(e.target.value))}
+                      className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
+                    />
+                    <FieldHint>Combined PV + AC max charge current (0–80A, default 60A).</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1">
+                      <SettingTag no="MB" reg="0xE001" /> Max PV-Only Charge (A)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={80}
+                      step={5}
+                      value={settings.maxPvChargeAmps}
+                      onChange={(e) => update('maxPvChargeAmps', Number(e.target.value))}
+                      className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
+                    />
+                    <FieldHint>Dedicated solar MPPT charge current cap (0–80A).</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1">
+                      <SettingTag no="28" reg="0xE205" /> Max AC Charger (A)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={60}
+                      step={5}
+                      value={settings.maxAcChargeAmps}
+                      onChange={(e) => update('maxAcChargeAmps', Number(e.target.value))}
+                      className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
+                    />
+                    <FieldHint>Mains/utility battery charger current cap (0–40A on LVM3K).</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1">
+                      <SettingTag no="02" reg="0xE209" /> Output Frequency
+                    </span>
+                    <DarkSelect
+                      value={settings.acOutputFreqHz}
+                      onChange={(e) => update('acOutputFreqHz', Number(e.target.value))}
+                      className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
+                    >
+                      <option value={50}>50.0 Hz</option>
+                      <option value={60}>60.0 Hz (120V Default)</option>
+                    </DarkSelect>
+                    <FieldHint>Auto-adapts in bypass; sets off-grid frequency.</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1">
+                      <SettingTag no="03" reg="0xE20B" /> AC Input Range
+                    </span>
+                    <DarkSelect
+                      value={settings.acInputRange}
+                      onChange={(e) => update('acInputRange', Number(e.target.value))}
+                      className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
+                    >
+                      <option value={0}>0 — APL (Wide Appliance, 90–140V)</option>
+                      <option value={1}>1 — UPS (Tight UPS, fast transfer)</option>
+                    </DarkSelect>
+                    <FieldHint>UPS for sensitive electronics; APL for generators/weak grid.</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1">
+                      <SettingTag no="38" reg="0xE208" warn="Standby" /> AC Output Voltage
+                    </span>
+                    <DarkSelect
+                      value={settings.acOutputVolts}
+                      onChange={(e) => update('acOutputVolts', Number(e.target.value))}
+                      className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
+                    >
+                      <option value={100}>100 Vac</option>
+                      <option value={105}>105 Vac</option>
+                      <option value={110}>110 Vac</option>
+                      <option value={120}>120 Vac (Default)</option>
+                    </DarkSelect>
+                    <FieldHint>Only writable in Standby mode (unchecked by default on Apply).</FieldHint>
+                  </label>
+                </div>
+              </div>
+
+              {/* Group 3: Protection, ECO & Alarms */}
+              <div className="space-y-3 pt-2 border-t border-slate-800/80">
+                <h3 className="text-[10px] font-bold uppercase tracking-widest text-amber-400 border-b border-slate-800 pb-1">
+                  3. Power Saving, Auto-Restart, Alarms &amp; Transformer Switches
+                </h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <label className="flex items-start gap-2.5 p-2.5 bg-[#151821] border border-slate-800 cursor-pointer">
+                    <input type="checkbox" checked={settings.powerSavingMode} onChange={(e) => update('powerSavingMode', e.target.checked)} className="mt-0.5 accent-emerald-500" />
+                    <span>
+                      <span className="text-[10px] font-bold uppercase text-slate-200 block"><SettingTag no="22" reg="0xE20C" /> Power Saving Mode</span>
+                      <FieldHint>Turns off AC output when load &lt; 50W to reduce idle draw; auto-wakes above 50W.</FieldHint>
+                    </span>
+                  </label>
+                  <label className="flex items-start gap-2.5 p-2.5 bg-[#151821] border border-slate-800 cursor-pointer">
+                    <input type="checkbox" checked={settings.overloadAutoRestart} onChange={(e) => update('overloadAutoRestart', e.target.checked)} className="mt-0.5 accent-emerald-500" />
+                    <span>
+                      <span className="text-[10px] font-bold uppercase text-slate-200 block"><SettingTag no="23" reg="0xE20D" /> Restart When Overload</span>
+                      <FieldHint>Auto-restarts 3 min after overload trip (stops after 5 cumulative trips).</FieldHint>
+                    </span>
+                  </label>
+                  <label className="flex items-start gap-2.5 p-2.5 bg-[#151821] border border-slate-800 cursor-pointer">
+                    <input type="checkbox" checked={settings.overTempAutoRestart} onChange={(e) => update('overTempAutoRestart', e.target.checked)} className="mt-0.5 accent-emerald-500" />
+                    <span>
+                      <span className="text-[10px] font-bold uppercase text-slate-200 block"><SettingTag no="24" reg="0xE20E" /> Restart When Over-Temp</span>
+                      <FieldHint>Automatically resumes AC output after heatsink cools down.</FieldHint>
+                    </span>
+                  </label>
+                  <label className="flex items-start gap-2.5 p-2.5 bg-[#151821] border border-slate-800 cursor-pointer">
+                    <input type="checkbox" checked={settings.buzzerEnabled} onChange={(e) => update('buzzerEnabled', e.target.checked)} className="mt-0.5 accent-emerald-500" />
+                    <span>
+                      <span className="text-[10px] font-bold uppercase text-slate-200 block"><SettingTag no="25" reg="0xE210" /> Alarm Enable</span>
+                      <FieldHint>Enable or mute the inverter audible warning/fault buzzer.</FieldHint>
+                    </span>
+                  </label>
+                  <label className="flex items-start gap-2.5 p-2.5 bg-[#151821] border border-slate-800 cursor-pointer">
+                    <input type="checkbox" checked={settings.sourceLossAlarm} onChange={(e) => update('sourceLossAlarm', e.target.checked)} className="mt-0.5 accent-emerald-500" />
+                    <span>
+                      <span className="text-[10px] font-bold uppercase text-slate-200 block"><SettingTag no="26" reg="0xE211" /> Source-Loss Beep</span>
+                      <FieldHint>Beep whenever primary power source (Grid/PV) interrupts or changes.</FieldHint>
+                    </span>
+                  </label>
+                  <label className="flex items-start gap-2.5 p-2.5 bg-[#151821] border border-slate-800 cursor-pointer">
+                    <input type="checkbox" checked={settings.overloadBypass} onChange={(e) => update('overloadBypass', e.target.checked)} className="mt-0.5 accent-emerald-500" />
+                    <span>
+                      <span className="text-[10px] font-bold uppercase text-slate-200 block"><SettingTag no="27" reg="0xE212" /> Bypass Output When Overload</span>
+                      <FieldHint>Transfer loads to Mains bypass if battery-mode inverter overloads.</FieldHint>
+                    </span>
+                  </label>
+                  <label className="flex items-start gap-2.5 p-2.5 bg-[#151821] border border-slate-800 cursor-pointer sm:col-span-2">
+                    <input type="checkbox" checked={settings.splitPhaseEnabled} onChange={(e) => update('splitPhaseEnabled', e.target.checked)} className="mt-0.5 accent-emerald-500" />
+                    <span>
+                      <span className="text-[10px] font-bold uppercase text-slate-200 block"><SettingTag no="29" reg="0xE214" /> Split Phase Transformer Supply</span>
+                      <FieldHint>Keep disabled (DIS) unless driving an external industrial-frequency split-phase transformer.</FieldHint>
+                    </span>
+                  </label>
+                </div>
+              </div>
+
+              {/* Group 4: RS485 & BMS Communication */}
+              <div className="space-y-3 pt-2 border-t border-slate-800/80">
+                <h3 className="text-[10px] font-bold uppercase tracking-widest text-purple-300 border-b border-slate-800 pb-1">
+                  4. RS485-2 &amp; BMS Communications ([32]–[33])
+                </h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1">
+                      <SettingTag no="32" reg="0xE215" /> RS485-2 Communication Mode
+                    </span>
+                    <DarkSelect
+                      value={settings.rs485CommMode}
+                      onChange={(e) => update('rs485CommMode', Number(e.target.value))}
+                      className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
+                    >
+                      <option value={0}>0 — SLA (PC / ESP32 / Telemetry Host, Default)</option>
+                      <option value={1}>1 — BMS (RS485-2 Lithium BMS Closed-Loop)</option>
+                      <option value={2}>2 — CAN-BMS (CAN Port Lithium BMS, newer FW)</option>
+                    </DarkSelect>
+                    <FieldHint>Keep SLA when polling over RS485-2; use BMS when a lithium BMS cable is connected.</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1">
+                      <SettingTag no="33" reg="0xE21B" warn="BMS" /> Battery BMS Protocol
+                    </span>
+                    <DarkSelect
+                      value={settings.bmsProtocol}
+                      onChange={(e) => update('bmsProtocol', Number(e.target.value))}
+                      className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
+                    >
+                      {BMS_PROTOCOL_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>{opt.label}</option>
+                      ))}
+                    </DarkSelect>
+                    <FieldHint>Active only when [32]=BMS. Match your lithium battery BMS brand.</FieldHint>
+                  </label>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800">
+                <span className="text-[10px] text-slate-500">Uses verified SRNE Modbus 0x06 register map. You can pick exact registers in the review step.</span>
                 <button
                   onClick={() => requestInverterWrite('inverter')}
                   disabled={pushingInverter || !writesUnlocked}
@@ -1206,79 +1345,397 @@ export const SettingsModal: React.FC<Props> = ({
           )}
 
           {tab === 'battery' && (
-            <section className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <label className="block">
-                  <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Over-Voltage Disconnect (V, 0xE005)</span>
-                  <input type="number" step={0.1} value={settings.overVoltageDisconnect} onChange={(e) => update('overVoltageDisconnect', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
-                  <FieldHint>High-voltage shutdown threshold to protect the battery &amp; inverter.</FieldHint>
-                </label>
-                <label className="block">
-                  <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Charging Limit Voltage (V, 0xE006)</span>
-                  <input type="number" step={0.1} value={settings.chargingLimitVolts} onChange={(e) => update('chargingLimitVolts', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
-                  <FieldHint>Hard upper voltage ceiling allowed during charging.</FieldHint>
-                </label>
-                <label className="block">
-                  <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Boost / Bulk Voltage (V, 0xE009)</span>
-                  <input type="number" step={0.1} value={settings.boostChargeVolts} onChange={(e) => update('boostChargeVolts', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
-                  <FieldHint>Main absorption / bulk charge target voltage (e.g. 28.4V–28.8V for 24V LiFePO4).</FieldHint>
-                </label>
-                <label className="block">
-                  <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Float Charge Voltage (V, 0xE00A)</span>
-                  <input type="number" step={0.1} value={settings.floatChargeVolts} onChange={(e) => update('floatChargeVolts', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
-                  <FieldHint>Maintenance voltage held after bulk/absorption finishes (e.g. 27.0V–27.2V for LiFePO4).</FieldHint>
-                </label>
-                <label className="block">
-                  <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Boost Reconnect Voltage (V, 0xE00B)</span>
-                  <input type="number" step={0.1} value={settings.boostReconnectVolts} onChange={(e) => update('boostReconnectVolts', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
-                  <FieldHint>Battery voltage below which a new bulk charge cycle begins.</FieldHint>
-                </label>
-                <label className="block">
-                  <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Low-Voltage Reconnect (V, 0xE00C)</span>
-                  <input type="number" step={0.1} value={settings.lowVoltageReconnect} onChange={(e) => update('lowVoltageReconnect', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
-                  <FieldHint>Voltage where inverting resumes after a low-battery cutoff.</FieldHint>
-                </label>
-                <label className="block">
-                  <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Under-Voltage Warning (V, 0xE00D)</span>
-                  <input type="number" step={0.1} value={settings.underVoltageWarning} onChange={(e) => update('underVoltageWarning', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
-                  <FieldHint>Triggers low-battery warning alarm.</FieldHint>
-                </label>
-                <label className="block">
-                  <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Low-Voltage Cutoff (V, 0xE00E)</span>
-                  <input type="number" step={0.1} value={settings.lowVoltageDisconnect} onChange={(e) => update('lowVoltageDisconnect', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
-                  <FieldHint>Stops inverting to prevent over-discharging the battery bank.</FieldHint>
-                </label>
-                <label className="block">
-                  <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Boost Duration (min, 0xE011)</span>
-                  <input type="number" min={10} max={600} value={settings.boostMinutes} onChange={(e) => update('boostMinutes', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
-                  <FieldHint>Duration of the absorption/boost charging stage.</FieldHint>
-                </label>
-                <label className="block">
-                  <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Equalization Duration (min, 0xE010)</span>
-                  <input type="number" min={0} max={600} value={settings.equalizationMinutes} onChange={(e) => update('equalizationMinutes', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
-                  <FieldHint>Set to 0 to disable equalization (recommended for LiFePO4).</FieldHint>
-                </label>
-                <label className="block">
-                  <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Charge High-Temp Limit (°C, 0xE015)</span>
-                  <input type="number" min={30} max={80} value={settings.chargeHighTempC} onChange={(e) => update('chargeHighTempC', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
-                  <FieldHint>Stops charging if temperature exceeds this limit.</FieldHint>
-                </label>
-                <label className="block">
-                  <span className="text-[10px] uppercase text-slate-300 font-bold block mb-1">Charge Low-Temp Limit (°C, 0xE016)</span>
-                  <input type="number" min={-40} max={20} value={settings.chargeLowTempC} onChange={(e) => update('chargeLowTempC', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
-                  <FieldHint>Stops charging below this temperature (0 °C recommended for LiFePO4).</FieldHint>
-                </label>
+            <section className="space-y-5">
+              {/* Group 1: Chemistry & Charging Voltages */}
+              <div className="space-y-3">
+                <h3 className="text-[10px] font-bold uppercase tracking-widest text-amber-400 border-b border-slate-800 pb-1">
+                  1. Battery Type &amp; Charging Voltages ([08]–[11], [37], [57])
+                </h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <label className="block sm:col-span-2">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1">
+                      <SettingTag no="08" reg="0xE004" /> Battery Type (Inverter Profile)
+                    </span>
+                    <DarkSelect
+                      value={settings.batteryTypeCode}
+                      onChange={(e) => update('batteryTypeCode', Number(e.target.value))}
+                      className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono"
+                    >
+                      {BATTERY_TYPE_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>{opt.label}</option>
+                      ))}
+                    </DarkSelect>
+                    <FieldHint>Select USE (0) for full control of Float [11] and custom cutoffs, or LF08 (8) for 8S 24V LiFePO4 preset.</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1"><SettingTag no="09" reg="0xE008" /> Boost / Bulk Charge Voltage (V)</span>
+                    <input type="number" step={0.2} value={settings.boostChargeVolts} onChange={(e) => update('boostChargeVolts', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
+                    <FieldHint>Constant-voltage absorption target (24.0–29.2V; 28.4V recommended for 24V LiFePO4).</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1"><SettingTag no="10" reg="0xE012" /> Boost Charge Time (min)</span>
+                    <input type="number" min={5} max={900} step={5} value={settings.boostMinutes} onChange={(e) => update('boostMinutes', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
+                    <FieldHint>Max absorption duration at boost voltage [09] (5–900 min, default 120 min).</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1"><SettingTag no="11" reg="0xE009" /> Floating Charge Voltage (V)</span>
+                    <input type="number" step={0.2} value={settings.floatChargeVolts} onChange={(e) => update('floatChargeVolts', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
+                    <FieldHint>Float voltage after boost finishes (valid in USE mode; ~27.0–27.2V for 24V LiFePO4).</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1"><SettingTag no="37" reg="0xE00A" /> Fully Charged Recovery Point (V)</span>
+                    <input type="number" step={0.2} value={settings.boostReconnectVolts} onChange={(e) => update('boostReconnectVolts', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
+                    <FieldHint>After full charge, voltage must drop below [37] to start a new bulk charge cycle (~26.6–26.8V for LiFePO4).</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1"><SettingTag no="57" reg="0xE01C" /> Stop Charging Current (A)</span>
+                    <input type="number" min={0} max={10} step={0.5} value={settings.stopChargingAmps} onChange={(e) => update('stopChargingAmps', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
+                    <FieldHint>Lithium tail-current cutoff during CV charge (0–10A, default 2.0A).</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1"><SettingTag no="MB" reg="0xE006" /> Charging Limit Voltage (V)</span>
+                    <input type="number" step={0.1} value={settings.chargingLimitVolts} onChange={(e) => update('chargingLimitVolts', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
+                    <FieldHint>Upper over-charging protection ceiling (must be ≥ [09] Boost Voltage).</FieldHint>
+                  </label>
+                  <label className="block sm:col-span-2">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1"><SettingTag no="MB" reg="0xE005" /> Over-Voltage Disconnect (V)</span>
+                    <input type="number" step={0.1} value={settings.overVoltageDisconnect} onChange={(e) => update('overVoltageDisconnect', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
+                    <FieldHint>Hard high-voltage shutdown threshold (30.0V default for 24V SLD/GEL/LF08).</FieldHint>
+                  </label>
+                </div>
               </div>
-              <div className="flex items-center justify-between pt-2">
-                <span className="text-[10px] text-slate-500">Voltages auto-scale for your {settings.batteryNominalVolts}V bank before writing via Modbus 0x06.</span>
+
+              {/* Group 2: Low-Voltage Cutoff, Delay & Recovery */}
+              <div className="space-y-3 pt-2 border-t border-slate-800/80">
+                <h3 className="text-[10px] font-bold uppercase tracking-widest text-rose-400 border-b border-slate-800 pb-1">
+                  2. Under-Voltage Alarm, Over-Discharge Cutoff &amp; Temperature ([12]–[15], [35])
+                </h3>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1"><SettingTag no="35" reg="0xE00B" /> Undervoltage Recovery (V)</span>
+                    <input type="number" step={0.2} value={settings.lowVoltageReconnect} onChange={(e) => update('lowVoltageReconnect', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
+                    <FieldHint>Recovery voltage after Fault 04 cutoff (default 26.0V / 27.2V LF08).</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1"><SettingTag no="14" reg="0xE00C" /> Under-Voltage Alarm (V)</span>
+                    <input type="number" step={0.2} value={settings.underVoltageWarning} onChange={(e) => update('underVoltageWarning', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
+                    <FieldHint>Fault 01 warning alarm without cutting output (recovers at +0.4V).</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1"><SettingTag no="12" reg="0xE00D" /> Over-Discharge Cutoff (V)</span>
+                    <input type="number" step={0.2} value={settings.lowVoltageDisconnect} onChange={(e) => update('lowVoltageDisconnect', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
+                    <FieldHint>Fault 04 delayed inverter shutdown point (20–24V; ~23.6–24.4V LiFePO4).</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1"><SettingTag no="13" reg="0xE010" /> Over-Discharge Delay (s)</span>
+                    <input type="number" min={5} max={55} step={5} value={settings.overDischargeDelaySec} onChange={(e) => update('overDischargeDelaySec', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
+                    <FieldHint>Seconds below [12] before AC output cuts off (5–55s).</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1"><SettingTag no="15" reg="0xE00E" /> Discharge Limit (V, Imm.)</span>
+                    <input type="number" step={0.2} value={settings.dischargeLimitVolts} onChange={(e) => update('dischargeLimitVolts', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
+                    <FieldHint>Immediate zero-delay inverter shutoff floor (20–26V).</FieldHint>
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="block">
+                      <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1">High °C (0xE015)</span>
+                      <input type="number" min={30} max={80} value={settings.chargeHighTempC} onChange={(e) => update('chargeHighTempC', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2 py-1.5 text-slate-200 font-mono" />
+                    </label>
+                    <label className="block">
+                      <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1">Low °C (0xE016)</span>
+                      <input type="number" min={-40} max={20} value={settings.chargeLowTempC} onChange={(e) => update('chargeLowTempC', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2 py-1.5 text-slate-200 font-mono" />
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              {/* Group 3: Lead-Acid Equalization ([16]–[21]) */}
+              <div className="space-y-3 pt-2 border-t border-slate-800/80">
+                <h3 className="text-[10px] font-bold uppercase tracking-widest text-sky-400 border-b border-slate-800 pb-1">
+                  3. Battery Equalization — Lead-Acid Only ([16]–[21])
+                </h3>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <label className="flex items-start gap-2.5 p-2.5 bg-[#151821] border border-slate-800 cursor-pointer">
+                    <input type="checkbox" checked={settings.equalizationEnabled} onChange={(e) => update('equalizationEnabled', e.target.checked)} className="mt-0.5 accent-amber-500" />
+                    <span>
+                      <span className="text-[10px] font-bold uppercase text-slate-200 block"><SettingTag no="16" reg="0xE206" /> Equalization Enable</span>
+                      <FieldHint>Keep OFF (DIS) for LiFePO4 / Lithium batteries!</FieldHint>
+                    </span>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1"><SettingTag no="17" reg="0xE007" /> Equalization Voltage (V)</span>
+                    <input type="number" step={0.2} value={settings.equalizationVolts} onChange={(e) => update('equalizationVolts', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
+                    <FieldHint>24.0–29.2V (FLd/SLd only).</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1"><SettingTag no="18" reg="0xE011" /> Equalized Time (min)</span>
+                    <input type="number" min={0} max={900} step={5} value={settings.equalizationMinutes} onChange={(e) => update('equalizationMinutes', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
+                    <FieldHint>0 for LiFePO4; 5–900 min for lead-acid.</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1"><SettingTag no="19" reg="0xE023" /> Equalized Timeout (min)</span>
+                    <input type="number" min={5} max={900} step={5} value={settings.equalizationTimeoutMin} onChange={(e) => update('equalizationTimeoutMin', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
+                    <FieldHint>Equalization delay/timeout (5–900 min).</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1"><SettingTag no="20" reg="0xE013" /> Equalization Interval (d)</span>
+                    <input type="number" min={0} max={30} value={settings.equalizationIntervalDays} onChange={(e) => update('equalizationIntervalDays', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono" />
+                    <FieldHint>Days between cycles (0–30 days).</FieldHint>
+                  </label>
+                  <label className="flex items-start gap-2.5 p-2.5 bg-[#151821] border border-slate-800 cursor-pointer">
+                    <input type="checkbox" checked={settings.equalizeImmediately} onChange={(e) => update('equalizeImmediately', e.target.checked)} className="mt-0.5 accent-amber-500" />
+                    <span>
+                      <span className="text-[10px] font-bold uppercase text-slate-200 block"><SettingTag no="21" reg="0xDF0D" warn="One-Shot" /> Equalize Immediately</span>
+                      <FieldHint>Unchecked by default in Apply review. Lead-acid only.</FieldHint>
+                    </span>
+                  </label>
+                </div>
+              </div>
+
+              {/* Group 4: BMS Closed-Loop SOC Thresholds ([58]–[62]) */}
+              <div className="space-y-3 pt-2 border-t border-slate-800/80">
+                <h3 className="text-[10px] font-bold uppercase tracking-widest text-purple-300 border-b border-slate-800 pb-1">
+                  4. BMS Closed-Loop SOC Thresholds ([58]–[62] · Active when [32]=BMS)
+                </h3>
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1"><SettingTag no="58" reg="0xE01E" /> Alarm SOC %</span>
+                    <input type="number" min={0} max={100} value={settings.dischargeAlarmSoc} onChange={(e) => update('dischargeAlarmSoc', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2 py-1.5 text-slate-200 font-mono" />
+                    <FieldHint>Default 15%.</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1"><SettingTag no="59" reg="0xE00F" /> Cutoff Dischg %</span>
+                    <input type="number" min={0} max={100} value={settings.cutoffDischargeSoc} onChange={(e) => update('cutoffDischargeSoc', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2 py-1.5 text-slate-200 font-mono" />
+                    <FieldHint>Default 5%.</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1"><SettingTag no="60" reg="0xE01D" /> Cutoff Chg %</span>
+                    <input type="number" min={0} max={100} value={settings.cutoffChargeSoc} onChange={(e) => update('cutoffChargeSoc', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2 py-1.5 text-slate-200 font-mono" />
+                    <FieldHint>Default 100%.</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1"><SettingTag no="61" reg="0xE01F" /> → Mains SOC %</span>
+                    <input type="number" min={0} max={100} value={settings.switchToMainsSoc} onChange={(e) => update('switchToMainsSoc', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2 py-1.5 text-slate-200 font-mono" />
+                    <FieldHint>Default 10% (SBU).</FieldHint>
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] uppercase text-slate-200 font-bold block mb-1"><SettingTag no="62" reg="0xE020" /> → Inv SOC %</span>
+                    <input type="number" min={1} max={100} value={settings.switchToInverterSoc} onChange={(e) => update('switchToInverterSoc', Number(e.target.value))} className="w-full bg-[#151821] border border-slate-700 px-2 py-1.5 text-slate-200 font-mono" />
+                    <FieldHint>Default 100% (try 80%).</FieldHint>
+                  </label>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800">
+                <span className="text-[10px] text-slate-500">Voltages auto-scale (12V-normalized × 0.1V) for your {settings.batteryNominalVolts}V bank before writing via Modbus 0x06.</span>
                 <button
                   onClick={() => requestInverterWrite('battery')}
                   disabled={pushingInverter || !writesUnlocked}
                   className="flex items-center gap-1.5 px-4 py-1.5 bg-amber-500 hover:bg-amber-400 text-black font-bold uppercase tracking-wider text-[10px] disabled:opacity-40 cursor-pointer"
                 >
                   <RefreshCw className={`w-3 h-3 ${pushingInverter ? 'animate-spin' : ''}`} />
-                  {pushingInverter ? 'Queueing...' : writesUnlocked ? 'Review & Apply Battery Protection' : 'Locked (Read-Only)'}
+                  {pushingInverter ? 'Queueing...' : writesUnlocked ? 'Review & Apply Battery Settings' : 'Locked (Read-Only)'}
                 </button>
+              </div>
+            </section>
+          )}
+
+          {tab === 'manual' && (
+            <section className="space-y-5 font-mono text-[10px]">
+              {/* Solar Troubleshooting Summary Card */}
+              <div className="p-3.5 bg-yellow-500/5 border border-yellow-500/30 space-y-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-yellow-300 flex items-center gap-1.5">
+                    <Sun className="w-3.5 h-3.5" />
+                    Why Solar Gets Ignored (PowMr POW-LVM3K-24V-H Key Interactions)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setTab('inverter')}
+                    className="px-2.5 py-1 bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 font-bold uppercase cursor-pointer"
+                  >
+                    Open Solar Presets →
+                  </button>
+                </div>
+                <ul className="space-y-1 text-slate-300 list-disc pl-4 leading-relaxed">
+                  <li><strong className="text-white">[01] Output Priority (0xE204):</strong> Factory default is <code className="text-amber-300">UTI</code> (Mains bypass 24/7). Switch to <code className="text-emerald-300">SBU</code> (or <code className="text-emerald-300">SOL</code>) so the inverter runs loads from solar &amp; battery.</li>
+                  <li><strong className="text-white">[06] Charger Priority (0xE20F):</strong> Factory default <code className="text-amber-300">SNU</code> (and <code className="text-amber-300">CSO</code> at night) lets Mains top the battery to 100% before sunrise, leaving nowhere for daytime solar to go. Set <code className="text-emerald-300">OSO</code> (Only Solar) to disable AC battery charging completely.</li>
+                  <li><strong className="text-white">[05] Utility → Battery Setpoint (0xE022):</strong> Factory default is <code className="text-rose-300">28.8V</code> — higher than typical 24V LiFePO4 resting/float voltages (26.8–27.2V), trapping the inverter in Mains Bypass permanently! Lower <code className="text-emerald-300">[05]</code> to ~26.8V–27.2V and set <code className="text-emerald-300">[04]</code> to ~24.8V.</li>
+                  <li><strong className="text-white">Firmware Voltage Interlock Order:</strong> <code className="text-sky-300">[15] &lt; [12] &lt; [04] &lt; [14] ≤ [35] ≤ [37] &lt; [05] ≤ [11] ≤ [09] ≤ [17] ≤ 0xE006 ≤ 0xE005</code>.</li>
+                </ul>
+              </div>
+
+              {/* Filter & Search Bar */}
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[200px]">
+                  <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-2" />
+                  <input
+                    type="text"
+                    value={manualSearch}
+                    onChange={(e) => setManualSearch(e.target.value)}
+                    placeholder="Filter by setting # (e.g. 04, 06, 34, 37), register (0xE20F), or option (SBU, OSO, Lod)..."
+                    className="w-full bg-[#151821] border border-slate-700 pl-8 pr-2.5 py-1.5 text-slate-200 font-mono text-[10px]"
+                  />
+                </div>
+                <DarkSelect
+                  value={manualCategory}
+                  onChange={(e) => setManualCategory(e.target.value as 'all' | ParameterCategory)}
+                  className="bg-[#151821] border border-slate-700 px-2.5 py-1.5 text-slate-200 font-mono text-[10px]"
+                >
+                  <option value="all">All Categories ({POWMR_MANUAL_SETTINGS.length})</option>
+                  <option value="switching">Switching &amp; Priority</option>
+                  <option value="charging">Charging Modes &amp; Amps</option>
+                  <option value="ac_output">AC Output &amp; Input</option>
+                  <option value="battery_voltage">Battery Type &amp; Voltages</option>
+                  <option value="equalization">Equalization ([16]–[21])</option>
+                  <option value="protection">Protection &amp; Alarms</option>
+                  <option value="bms_comm">RS485 &amp; BMS SOC</option>
+                  <option value="system">LCD / System</option>
+                </DarkSelect>
+              </div>
+
+              {/* Table 1: Setting Parameter Table [00]–[62] */}
+              <div className="space-y-2">
+                <h3 className="text-[10px] font-bold uppercase tracking-widest text-purple-300">
+                  Table 1 — Official POW-LVM3K-24V-H Setting Parameter Table (Manual pp. 23–31) + SRNE Modbus Registers
+                </h3>
+                <div className="overflow-x-auto border border-slate-800">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="bg-[#151821] border-b border-slate-800 text-slate-400 uppercase text-[9px]">
+                        <th className="py-2 px-2.5 w-14">No.</th>
+                        <th className="py-2 px-2.5 w-44">Parameter &amp; Register</th>
+                        <th className="py-2 px-2.5 w-32">Default / Range</th>
+                        <th className="py-2 px-2.5">Selectable Options &amp; Manual Details</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {POWMR_MANUAL_SETTINGS.filter((item) => {
+                        if (manualCategory !== 'all' && item.category !== manualCategory) return false;
+                        const q = manualSearch.trim().toLowerCase();
+                        if (!q) return true;
+                        const regHex = item.register !== undefined ? `0x${item.register.toString(16)}` : '';
+                        return (
+                          item.settingNo.toLowerCase().includes(q) ||
+                          item.name.toLowerCase().includes(q) ||
+                          regHex.toLowerCase().includes(q) ||
+                          item.manualDefault.toLowerCase().includes(q) ||
+                          item.rangeSummary.toLowerCase().includes(q) ||
+                          (item.notes || '').toLowerCase().includes(q) ||
+                          item.options.some(
+                            (o) =>
+                              o.code.toLowerCase().includes(q) ||
+                              o.label.toLowerCase().includes(q) ||
+                              o.description.toLowerCase().includes(q)
+                          )
+                        );
+                      }).map((item) => (
+                        <tr key={`${item.settingNo}-${item.name}`} className="border-b border-slate-800/70 align-top hover:bg-[#131722]">
+                          <td className="py-2 px-2.5">
+                            <span className="px-1.5 py-0.5 bg-yellow-500/15 border border-yellow-500/40 text-yellow-300 font-bold">
+                              [{item.settingNo}]
+                            </span>
+                          </td>
+                          <td className="py-2 px-2.5">
+                            <div className="text-white font-bold leading-snug">{item.name}</div>
+                            {item.register !== undefined ? (
+                              <div className="text-[9px] text-sky-400 mt-0.5">
+                                0x{item.register.toString(16).toUpperCase().padStart(4, '0')}
+                                {item.scaleNote ? <span className="text-slate-500"> · {item.scaleNote}</span> : null}
+                              </div>
+                            ) : (
+                              <div className="text-[9px] text-slate-500 mt-0.5">LCD panel only</div>
+                            )}
+                            <div className="flex flex-wrap gap-1 mt-1">
+                              {item.standbyOnly && <span className="px-1 bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[8px] uppercase">Standby Only</span>}
+                              {item.oneShotAction && <span className="px-1 bg-rose-500/15 text-rose-300 border border-rose-500/30 text-[8px] uppercase">One-Shot</span>}
+                              {item.bmsOnly && <span className="px-1 bg-purple-500/15 text-purple-300 border border-purple-500/30 text-[8px] uppercase">BMS Active</span>}
+                            </div>
+                          </td>
+                          <td className="py-2 px-2.5 text-slate-300">
+                            <div className="text-emerald-300 font-bold">{item.manualDefault}</div>
+                            <div className="text-[9px] text-slate-400 mt-0.5">{item.rangeSummary}</div>
+                          </td>
+                          <td className="py-2 px-2.5 space-y-1">
+                            {item.options.map((opt) => (
+                              <div key={opt.code} className="leading-snug">
+                                <span className="text-yellow-300 font-bold">{opt.code}</span>
+                                {opt.modbusValue !== undefined && <span className="text-slate-500"> (={opt.modbusValue})</span>}
+                                {opt.isDefault && <span className="ml-1 px-1 bg-emerald-500/15 text-emerald-300 text-[8px] uppercase">default</span>}
+                                <span className="text-slate-300"> — {opt.description}</span>
+                              </div>
+                            ))}
+                            {item.notes && <div className="text-[9px] text-amber-300/90 pt-0.5">Note: {item.notes}</div>}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Table 2: Lead-Acid Battery Type Parameters (Manual p. 32) */}
+              <div className="space-y-2">
+                <h3 className="text-[10px] font-bold uppercase tracking-widest text-amber-300">
+                  Table 2 — Lead-Acid Battery Type Parameters (Manual p. 32, 24V Model)
+                </h3>
+                <div className="overflow-x-auto border border-slate-800">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="bg-[#151821] border-b border-slate-800 text-slate-400 uppercase text-[9px]">
+                        <th className="py-2 px-2.5">Parameter</th>
+                        <th className="py-2 px-2.5">Setting / Reg</th>
+                        {LEAD_ACID_BATTERY_TABLE_COLUMNS.map((col) => (
+                          <th key={col} className="py-2 px-2.5">{col}</th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {LEAD_ACID_BATTERY_TABLE.map((row) => (
+                        <tr key={row.parameter} className="border-b border-slate-800/60 hover:bg-[#131722]">
+                          <td className="py-1.5 px-2.5 text-slate-200 font-bold">{row.parameter}</td>
+                          <td className="py-1.5 px-2.5 text-sky-400">{row.settingRef || '—'}</td>
+                          {LEAD_ACID_BATTERY_TABLE_COLUMNS.map((col) => (
+                            <td key={col} className="py-1.5 px-2.5 text-slate-300">{row.values[col]}</td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Table 3: Lithium Battery Type Parameters (Manual p. 33) */}
+              <div className="space-y-2">
+                <h3 className="text-[10px] font-bold uppercase tracking-widest text-emerald-300">
+                  Table 3 — Lithium Battery Type Parameters (Manual p. 33, 24V Model)
+                </h3>
+                <div className="overflow-x-auto border border-slate-800">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="bg-[#151821] border-b border-slate-800 text-slate-400 uppercase text-[9px]">
+                        <th className="py-2 px-2.5">Parameter</th>
+                        <th className="py-2 px-2.5">Setting / Reg</th>
+                        {LITHIUM_BATTERY_TABLE_COLUMNS.map((col) => (
+                          <th key={col} className="py-2 px-2.5">{col}</th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {LITHIUM_BATTERY_TABLE.map((row) => (
+                        <tr key={row.parameter} className="border-b border-slate-800/60 hover:bg-[#131722]">
+                          <td className="py-1.5 px-2.5 text-slate-200 font-bold">{row.parameter}</td>
+                          <td className="py-1.5 px-2.5 text-sky-400">{row.settingRef || '—'}</td>
+                          {LITHIUM_BATTERY_TABLE_COLUMNS.map((col) => (
+                            <td key={col} className={`py-1.5 px-2.5 ${col.includes('LF08') ? 'text-emerald-300 font-bold bg-emerald-500/5' : 'text-slate-300'}`}>
+                              {row.values[col]}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             </section>
           )}
@@ -1315,20 +1772,61 @@ export const SettingsModal: React.FC<Props> = ({
 
           {pendingConfirm && (
             <div className="bg-[#151821] border border-amber-500/50 p-4 space-y-3 font-mono">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-bold uppercase text-amber-300 flex items-center gap-1.5">
                   <AlertTriangle className="w-4 h-4" />
-                  Confirm Modbus 0x06 Hardware Write ({pendingConfirm.writes.length} registers)
+                  Confirm Modbus 0x06 Hardware Write ({pendingConfirm.selectedAddrs.length} / {pendingConfirm.writes.length} registers selected)
                 </span>
-                <button onClick={() => setPendingConfirm(null)} className="text-[10px] text-slate-400 hover:text-white uppercase">Cancel</button>
+                <div className="flex items-center gap-2 text-[9px]">
+                  <button
+                    type="button"
+                    onClick={() => setPendingConfirm((p) => p ? { ...p, selectedAddrs: defaultSelectedAddrs(p.writes) } : p)}
+                    className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 text-sky-300 uppercase cursor-pointer"
+                  >
+                    Safe Defaults
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPendingConfirm((p) => p ? { ...p, selectedAddrs: p.writes.map((w) => w.addr) } : p)}
+                    className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-200 uppercase cursor-pointer"
+                  >
+                    Select All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPendingConfirm((p) => p ? { ...p, selectedAddrs: [] } : p)}
+                    className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-400 uppercase cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                  <button onClick={() => setPendingConfirm(null)} className="text-slate-400 hover:text-white uppercase cursor-pointer">Cancel</button>
+                </div>
               </div>
-              <div className="max-h-40 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[10px]">
-                {pendingConfirm.writes.map((w) => (
-                  <div key={w.addr} className="flex justify-between bg-[#0e1015] border border-slate-800 px-2 py-1">
-                    <span className="text-slate-400 truncate pr-2">0x{w.addr.toString(16).toUpperCase()} {w.label}</span>
-                    <span className="text-white font-bold shrink-0">{w.display}</span>
-                  </div>
-                ))}
+              <div className="max-h-52 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[10px]">
+                {pendingConfirm.writes.map((w) => {
+                  const checked = pendingConfirm.selectedAddrs.includes(w.addr);
+                  return (
+                    <label
+                      key={w.addr}
+                      className={`flex items-center justify-between gap-2 px-2 py-1 border cursor-pointer ${
+                        checked ? 'bg-[#0e1015] border-emerald-500/40' : 'bg-[#0b0d12] border-slate-800/70 opacity-60'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5 truncate">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleConfirmAddr(w.addr)}
+                          className="accent-emerald-500 shrink-0"
+                        />
+                        <span className="text-yellow-300 font-bold shrink-0">[{w.settingNo}]</span>
+                        <span className="text-slate-500 shrink-0">0x{w.addr.toString(16).toUpperCase().padStart(4, '0')}</span>
+                        <span className="text-slate-300 truncate">{w.label}</span>
+                      </span>
+                      <span className="text-white font-bold shrink-0">{w.display}</span>
+                    </label>
+                  );
+                })}
               </div>
               <div className="flex justify-end gap-2 pt-1">
                 <button
@@ -1338,10 +1836,11 @@ export const SettingsModal: React.FC<Props> = ({
                   Cancel
                 </button>
                 <button
-                  onClick={() => pushInverterSettings(pendingConfirm.scope)}
-                  className="px-4 py-1.5 bg-emerald-500 hover:bg-emerald-400 text-black text-[10px] font-bold uppercase cursor-pointer"
+                  onClick={pushInverterSettings}
+                  disabled={pendingConfirm.selectedAddrs.length === 0}
+                  className="px-4 py-1.5 bg-emerald-500 hover:bg-emerald-400 text-black text-[10px] font-bold uppercase cursor-pointer disabled:opacity-40"
                 >
-                  Confirm &amp; Queue Writes
+                  Confirm &amp; Queue {pendingConfirm.selectedAddrs.length} Writes
                 </button>
               </div>
             </div>

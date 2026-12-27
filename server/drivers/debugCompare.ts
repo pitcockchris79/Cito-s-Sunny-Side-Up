@@ -76,11 +76,15 @@ export function buildExpectedSpec(protocolId: ProtocolId, modelId?: string): Exp
   }, null, 2);
 
   if (protocolId === 'powmr_srne') {
-    frameFormat = 'Modbus RTU FC 0x03 JSON dump: { b0[16] @ 0x0100, b1[16] @ 0x0210, b2[6] @ 0x0220 }';
-    const b0 = [78, Math.round(battSampleV * 10), 0, 0, 0, 0, 0, Math.round(pvSampleV * 10), Math.round(pvSampleA * 10), pvSampleW, 0, 0, 0, 0, 0, 0];
-    const b1 = [3, 0, 3850, 0, 0, 0, Math.round(acSampleV * 10), Math.round((acSampleW / acSampleV) * 10), 6000, 0, 0, acSampleW, Math.round(acSampleW * 1.05), 25, 0, 0];
-    const b2 = [310, 365, 0, 0, 0, 0];
-    sampleRawFrame = JSON.stringify({ b0, b1, b2 });
+    frameFormat = 'Modbus RTU FC 0x03 JSON dump: { b0[16] @ 0x0100, b1[16] @ 0x0210, b2[6] @ 0x0220, bFault[4] @ 0x0204 }';
+    const acLoadA10 = Math.round((acSampleW / acSampleV) * 10);
+    const pvBattA10 = Math.round((pvSampleW / battSampleV) * 10);
+    const loadPct = Math.round((acSampleW / Math.max(1, model.ratedAcWatts)) * 100);
+    const b0 = [78, Math.round(battSampleV * 10), 0, 245, 0, 0, 0, Math.round(pvSampleV * 10), Math.round(pvSampleA * 10), pvSampleW, pvSampleW, 1, 0, 0, pvSampleW, 0];
+    const b1 = [5, 0, 3850, 0, 0, 0, Math.round(acSampleV * 10), acLoadA10, 6000, acLoadA10, 0, acSampleW, Math.round(acSampleW * 1.05), 0, 0, loadPct];
+    const b2 = [310, 365, 340, 255, pvBattA10, 0];
+    const bFault = [0, 0, 0, 0];
+    sampleRawFrame = JSON.stringify({ b0, b1, b2, bFault });
   } else if (protocolId === 'voltronic_qpigs') {
     frameFormat = 'ASCII PI30 QPIGS response starting with "(" (17–21 space-separated fields + CRC + CR)';
     const va = Math.round(acSampleW * 1.08);

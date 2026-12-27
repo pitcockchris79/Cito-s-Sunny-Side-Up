@@ -189,47 +189,98 @@ export const UsbInverterModal: React.FC<UsbInverterModalProps> = ({
     6: 'Slave device busy'
   };
 
+  const srneBlockCacheRef = useRef<{
+    b0?: number[];
+    b1?: number[];
+    b2?: number[];
+    bFault?: number[];
+    lastAddr?: number;
+  }>({});
+
+  const SRNE_MACHINE_STATES: Record<number, string> = {
+    0: 'POWER-ON DELAY',
+    1: 'STANDBY',
+    2: 'INITIALIZING',
+    3: 'SOFT START',
+    4: 'MAINS BYPASS',
+    5: 'INVERTER / BATTERY',
+    6: 'INV → MAINS',
+    7: 'MAINS → INV',
+    8: 'BATTERY ACTIVATION',
+    9: 'MANUAL SHUTDOWN',
+    10: 'FAULT',
+  };
+
+  const SRNE_CHARGE_STATES: Record<number, string> = {
+    0: 'Charge Off',
+    1: 'Quick / Bulk',
+    2: 'Boost / Const Voltage',
+    4: 'Float',
+    6: 'Li Battery Activate',
+    8: 'Full',
+  };
+
+  const toSigned16 = (v: number) => (v >= 0x8000 ? v - 0x10000 : v);
+
   /* -------------------------------------------------------------------------- */
   /*  Frame Parser for Modbus RTU & QPIGS                                       */
   /* -------------------------------------------------------------------------- */
-  const parseInverterData = (rawText: string, rawBytes?: Uint8Array): DecodedInverterData | null => {
+  const parseInverterData = (rawText: string, rawBytes?: Uint8Array, polledAddr?: number): DecodedInverterData | null => {
     try {
-      // 1. Modbus RTU Parser (Holding registers 0x0100 - 0x0115)
+      // 1. Verified SRNE / PowMr Modbus RTU Multi-Block Parser
+      //    0x0100 (16 regs): Battery SoC/V/A/Temp, PV V/A/W, ChargeState, TotalChargeW
+      //    0x0210 (16 regs): MachineState, DC Bus, Mains V/A/Hz, AC V/A/Hz, LoadA, LoadW/VA, LineChgA, Load%
+      //    0x0220 (6 regs):  DC-DC Temp, Inv Temp, Transformer Temp, Ambient Temp, Ibuck1
+      //    0x0204 (4 regs):  Active Fault Codes
       if (rawBytes && rawBytes.length >= 5 && rawBytes[1] === 0x03 && rawBytes.length >= 3 + rawBytes[2]) {
         const byteCount = rawBytes[2];
         if (rawBytes.length >= 3 + byteCount) {
           const view = new DataView(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
-          
-          // Reg 0x0100 (Offset +3): Battery SoC (%)
-          const batterySoC = view.getUint16(3);
-          // Reg 0x0101 (Offset +5): Battery Voltage (0.1V scale)
-          const batteryVolts = Number((view.getUint16(5) * 0.1).toFixed(1));
-          // Reg 0x0102 (Offset +7): Battery Charge Current (0.1A scale)
-          const batteryAmps = Number((view.getUint16(7) * 0.1).toFixed(1));
-          
-          // Reg 0x0109 (Offset +21): PV Voltage (0.1V scale)
-          const solarVolts = Number((view.getUint16(21) * 0.1).toFixed(1));
-          // Reg 0x010A (Offset +23): PV Current (0.1A scale)
-          const solarAmps = Number((view.getUint16(23) * 0.1).toFixed(1));
-          const solarWatts = Math.round(solarVolts * solarAmps);
+          const regCount = Math.floor(byteCount / 2);
+          const regs: number[] = [];
+          for (let i = 0; i < regCount; i++) {
+            regs.push(view.getUint16(3 + i * 2));
+          }
 
-          // Reg 0x010C (Offset +27): AC Output Voltage (0.1V scale)
-          const inverterVolts = Number((view.getUint16(27) * 0.1).toFixed(1));
-          // Reg 0x010D (Offset +29): AC Output Frequency (0.01Hz scale)
-          const gridFreq = Number((view.getUint16(29) * 0.01).toFixed(2));
-          // Reg 0x010E (Offset +31): AC Active Power (Watts)
-          const inverterWatts = view.getUint16(31);
-          const inverterAmps = inverterVolts > 0 ? Number((inverterWatts / inverterVolts).toFixed(2)) : 0;
+          const cache = srneBlockCacheRef.current;
+          const addr = polledAddr ?? cache.lastAddr ?? 0x0100;
+          if (addr === 0x0100 && regCount >= 16) cache.b0 = regs;
+          else if (addr === 0x0210 && regCount >= 16) cache.b1 = regs;
+          else if (addr === 0x0220 && regCount >= 6) cache.b2 = regs;
+          else if (addr === 0x0204 && regCount >= 4) cache.bFault = regs;
+          else if (regCount >= 16 && !cache.b0) cache.b0 = regs;
 
-          // Reg 0x0113 (Offset +41): Load Percent (%)
-          const loadPercent = rawBytes.length >= 43 ? view.getUint16(41) : 0;
-          // Reg 0x0115 (Offset +45): Heatsink Temp (°C)
-          // Heatsink temp lives outside this unit's readable block - report
-          // nothing rather than a fake value.
-          const temp = rawBytes.length >= 47 ? view.getInt16(45) : 0;
+          if (!cache.b0 || cache.b0.length < 16) return null;
+          const b0 = cache.b0;
+          const b1 = cache.b1;
+          const b2 = cache.b2;
 
-          const eff = calcEff({ solarWatts, inverterWatts });
-          const loss = calcLoss({ solarWatts, inverterWatts });
+          // P01 DC Data Area (0x0100..0x010F)
+          const batterySoC = Math.min(100, Math.max(0, b0[0]));
+          const batteryVolts = Number((b0[1] * 0.1).toFixed(1));
+          const batteryAmps = Number((toSigned16(b0[2]) * 0.1).toFixed(1)); // signed: >0 disch, <0 chg
+          const solarVolts = Number((b0[7] * 0.1).toFixed(1));
+          const solarAmps = Number((b0[8] * 0.1).toFixed(1));
+          const solarWatts = Math.max(b0[9], b0[10]);
+
+          // P02 Inverter/AC Area (0x0210..0x021F)
+          const machineState = b1 ? b1[0] : 5;
+          const mainsBypass = machineState === 4;
+          const mainsFreq = b1 ? Number((b1[5] * 0.01).toFixed(2)) : 0;
+          const inverterVolts = b1 ? Number((b1[6] * 0.1).toFixed(1)) : 0;
+          const invIndAmps = b1 ? Number((b1[7] * 0.1).toFixed(2)) : 0;
+          const acFreq = b1 ? Number((b1[8] * 0.01).toFixed(2)) : 0;
+          const loadAmps = b1 ? Number((b1[9] * 0.1).toFixed(2)) : 0;
+          const inverterWatts = b1 ? b1[11] : 0;
+          const loadPercent = b1 ? b1[15] : 0;
+          const inverterAmps = loadAmps > 0 ? loadAmps : (invIndAmps > 0 ? invIndAmps : (inverterVolts > 0 ? Number((inverterWatts / inverterVolts).toFixed(2)) : 0));
+          const gridFreq = mainsFreq || acFreq;
+
+          // P02 Thermal Area (0x0220..0x0225)
+          const temp = b2 ? Number((toSigned16(b2[1]) * 0.1).toFixed(1)) : 0;
+
+          const eff = !mainsBypass ? calcEff({ solarWatts, inverterWatts }) : 0;
+          const loss = !mainsBypass ? calcLoss({ solarWatts, inverterWatts }) : 0;
 
           return {
             solarVolts,
@@ -240,7 +291,7 @@ export const UsbInverterModal: React.FC<UsbInverterModalProps> = ({
             inverterWatts,
             batteryVolts,
             batteryAmps,
-            batterySoC: Math.min(100, Math.max(0, batterySoC)),
+            batterySoC,
             loadPercent,
             temp,
             gridFreq,
@@ -451,25 +502,33 @@ export const UsbInverterModal: React.FC<UsbInverterModalProps> = ({
     const tick = async () => {
       if (!port || !port.writable) return;
       try {
-        const writer = port.writable.getWriter();
-        
         if (protocol === 'qpigs') {
-          // Send QPIGS\r
+          const writer = port.writable.getWriter();
           const cmd = new TextEncoder().encode('QPIGS\r');
           await writer.write(cmd);
           writer.releaseLock();
           setTxCount(c => c + cmd.length);
           appendLog('tx', 'Sent ASCII Query: QPIGS<CR>', '51 50 49 47 53 0D');
         } else {
-          // Modbus RTU Read Holding Registers: Slave 1, 0x0100, 16 regs
-          // (0x0100-0x010F is the only block this unit implements). The CRC
-          // is computed, never hard-coded.
-          const cmd = buildReadRegisters(0x0100, 16);
-          const cmdHex = Array.from(cmd).map(b => b.toString(16).padStart(2, '0').toUpperCase()).join(' ');
-          await writer.write(cmd);
-          writer.releaseLock();
-          setTxCount(c => c + cmd.length);
-          appendLog('tx', 'Sent Modbus RTU: Slave 1, Func 0x03 (Reg 0x0100..0x010F, 16 regs)', cmdHex);
+          // Verified SRNE multi-block read: 0x0100 (16), 0x0210 (16), 0x0220 (6), 0x0204 (4)
+          const blocks: Array<[number, number, string]> = [
+            [0x0100, 16, 'P01 Battery/PV/ChargeState (0x0100..0x010F)'],
+            [0x0210, 16, 'P02 Inverter/Mains/Load (0x0210..0x021F)'],
+            [0x0220, 6,  'P02 Temps/Ibuck1 (0x0220..0x0225)'],
+            [0x0204, 4,  'P02 Active Faults (0x0204..0x0207)'],
+          ];
+          for (const [addr, qty, desc] of blocks) {
+            if (!port.writable) break;
+            srneBlockCacheRef.current.lastAddr = addr;
+            const writer = port.writable.getWriter();
+            const cmd = buildReadRegisters(addr, qty);
+            const cmdHex = Array.from(cmd).map(b => b.toString(16).padStart(2, '0').toUpperCase()).join(' ');
+            await writer.write(cmd);
+            writer.releaseLock();
+            setTxCount(c => c + cmd.length);
+            appendLog('tx', `Modbus 0x03 ${desc}`, cmdHex);
+            await new Promise((r) => setTimeout(r, 220));
+          }
         }
       } catch (err: any) {
         appendLog('err', `Failed to send query: ${err.message || err}`);
@@ -478,7 +537,7 @@ export const UsbInverterModal: React.FC<UsbInverterModalProps> = ({
 
     // First immediate tick
     tick();
-    pollTimerRef.current = setInterval(tick, pollIntervalSec * 1000);
+    pollTimerRef.current = setInterval(tick, Math.max(2, pollIntervalSec) * 1000);
   };
 
   /* -------------------------------------------------------------------------- */
@@ -488,6 +547,58 @@ export const UsbInverterModal: React.FC<UsbInverterModalProps> = ({
     setLatestData(data);
 
     if (autoLogToDashboard && onNewLog) {
+      const cache = srneBlockCacheRef.current;
+      const b0 = cache.b0;
+      const b1 = cache.b1;
+      const b2 = cache.b2;
+      const bFault = cache.bFault;
+      const extra: Record<string, number | boolean | string | null> = {};
+      if (protocol === 'modbus' && b0 && b0.length >= 16) {
+        extra.protocol = 'powmr_srne';
+        extra.chargeState = b0[11];
+        extra.chargeStateLabel = SRNE_CHARGE_STATES[b0[11]] ?? `Stage ${b0[11]}`;
+        extra.totalChargeWatts = b0[14];
+        if (b0[3] !== 0 && b0[3] !== 0xffff) {
+          const bt = Number((toSigned16(b0[3]) * 0.1).toFixed(1));
+          if (bt >= -40 && bt <= 100) extra.batteryTempC = bt;
+        }
+      }
+      if (protocol === 'modbus' && b1 && b1.length >= 16) {
+        const ms = b1[0];
+        extra.machineState = ms;
+        extra.mode = SRNE_MACHINE_STATES[ms] ?? `STATE ${ms}`;
+        extra.mainsBypass = ms === 4;
+        extra.inverterOn = ms === 3 || ms === 5 || ms === 6;
+        extra.dcBusVolts = Number((b1[2] * 0.1).toFixed(1));
+        extra.busVolts = extra.dcBusVolts;
+        extra.mainsVolts = Number((b1[3] * 0.1).toFixed(1));
+        extra.mainsAmps = Number((b1[4] * 0.1).toFixed(2));
+        extra.mainsFreq = Number((b1[5] * 0.01).toFixed(2));
+        extra.acFreq = Number((b1[8] * 0.01).toFixed(2));
+        extra.loadAmps = Number((b1[9] * 0.1).toFixed(2));
+        extra.apparentVA = b1[12];
+        extra.acChargeAmps = Number((b1[14] * 0.1).toFixed(2));
+        extra.loadPct = b1[15];
+      }
+      if (protocol === 'modbus' && b2 && b2.length >= 5) {
+        extra.dcdcTempC = Number((toSigned16(b2[0]) * 0.1).toFixed(1));
+        extra.heatsinkTempC = Number((toSigned16(b2[1]) * 0.1).toFixed(1));
+        if (b2[2] !== 0 && b2[2] !== 0xffff) {
+          const tt = Number((toSigned16(b2[2]) * 0.1).toFixed(1));
+          if (tt >= -40 && tt <= 125) extra.transformerTempC = tt;
+        }
+        if (b2[3] !== 0 && b2[3] !== 0xffff) {
+          const at = Number((toSigned16(b2[3]) * 0.1).toFixed(1));
+          if (at >= -40 && at <= 100) extra.ambientTempC = at;
+        }
+        extra.pvBattChargeAmps = Number((b2[4] * 0.1).toFixed(1));
+      }
+      if (protocol === 'modbus' && bFault) {
+        const active = bFault.filter((c) => c > 0 && c < 256);
+        extra.faultCodes = active.join(',');
+        extra.faultCodeCount = active.length;
+      }
+
       const entry: Omit<LogEntry, 'id' | 'timestamp'> & { timestamp?: string } = {
         timestamp: new Date().toISOString(),
         solarVolts: data.solarVolts,
@@ -501,6 +612,9 @@ export const UsbInverterModal: React.FC<UsbInverterModalProps> = ({
         panelTemp: data.temp,
         gridFreq: data.gridFreq,
         batterySoC: data.batterySoC,
+        batteryVolts: data.batteryVolts,
+        batteryAmps: data.batteryAmps,
+        extra: Object.keys(extra).length > 0 ? extra : undefined,
         systemMode: data.mode,
         weather: data.solarWatts > 1500 ? 'sunny' : (data.solarWatts > 300 ? 'cloudy' : 'overcast'),
         notes: `Live USB link PowMr 24V (Batt: ${data.batteryVolts}V, Load: ${data.loadPercent}%)`
@@ -528,18 +642,16 @@ export const UsbInverterModal: React.FC<UsbInverterModalProps> = ({
       appendLog('sys', 'Simulating: 72V Max PV MPPT into 24V LiFePO4 bank with 120VAC split-phase output.');
 
       const simTick = () => {
-        // Vary PV around 72.0V
         const solarVolts = Number((71.5 + (Math.random() * 1.2)).toFixed(1));
         const solarAmps = Number((5.1 + (Math.random() * 0.4)).toFixed(1));
         const solarWatts = Math.round(solarVolts * solarAmps);
 
-        // 120V AC Pure Sine Wave output
         const inverterVolts = Number((119.8 + (Math.random() * 0.5)).toFixed(1));
         const inverterWatts = Math.round(solarWatts * 0.93);
         const inverterAmps = Number((inverterWatts / inverterVolts).toFixed(2));
 
         const batteryVolts = Number((26.75 + (Math.random() * 0.15)).toFixed(2));
-        const batteryAmps = Number((solarAmps * 2.6).toFixed(1));
+        const batteryAmps = Number((-solarAmps * 2.6).toFixed(1)); // negative = charging
         const batterySoC = 85;
         const loadPercent = Math.round((inverterWatts / 3000) * 100);
         const temp = Math.round(41 + (Math.random() * 2));
@@ -548,8 +660,8 @@ export const UsbInverterModal: React.FC<UsbInverterModalProps> = ({
         const eff = calcEff({ solarWatts, inverterWatts });
         const loss = calcLoss({ solarWatts, inverterWatts });
 
-        appendLog('tx', 'Sent Modbus RTU: Slave 1, Func 0x03 (Reg 0x0100..0x0115)', '01 03 01 00 00 16 44 32');
-        appendLog('rx', `PowMr 24V Reply: PV=${solarVolts}V @ ${solarAmps}A (${solarWatts}W) | AC=${inverterVolts}V @ ${inverterWatts}W (${gridFreq}Hz) | Eff=${eff}%`, `01 03 2C 00 ${batterySoC.toString(16)} 01 0B ...`);
+        appendLog('tx', 'Modbus RTU Poll: 0x0100(16), 0x0210(16), 0x0220(6), 0x0204(4)', '01 03 01 00 00 10 44 3A');
+        appendLog('rx', `PowMr 24V Reply: PV=${solarVolts}V @ ${solarAmps}A (${solarWatts}W) | AC=${inverterVolts}V @ ${inverterWatts}W (${gridFreq}Hz) | Eff=${eff}%`, `01 03 20 00 ${batterySoC.toString(16)} 01 0B ...`);
 
         const reading: DecodedInverterData = {
           solarVolts,
@@ -578,56 +690,68 @@ export const UsbInverterModal: React.FC<UsbInverterModalProps> = ({
   };
 
   const copyPythonScript = () => {
-    const code = `# powmr_usb_bridge.py
-# Turnkey Python Serial Bridge for PowMr 24V 3000W Inverter (80A MPPT, 120VAC)
+    const code = `# powmr_usb_bridge.py (Quick Snippet — full version in scripts/powmr_usb_bridge.py)
+# Turnkey Python Serial Bridge for PowMr POW-LVM3K-24V-H (SRNE Modbus RTU)
 # Requirements: pip install pyserial requests
-import serial
-import time
-import requests
+import serial, time, requests
 
 PORT = 'COM3'  # Windows: 'COM3' | Linux: '/dev/ttyUSB0' | Mac: '/dev/tty.usbserial-*'
 BAUD = 9600
 API_URL = 'http://localhost:3000/api/logs'
 
-print(f"Connecting to PowMr Inverter on {PORT} at {BAUD} 8N1...")
-try:
-    ser = serial.Serial(PORT, BAUD, timeout=2)
-    print("USB Serial link active! Streaming telemetry to Sunny Side Up...")
-    while True:
-        # Send Modbus RTU Read Holding Registers (Reg 0x0100 - 0x0115)
-        ser.write(bytes([0x01, 0x03, 0x01, 0x00, 0x00, 0x16, 0x44, 0x32]))
-        time.sleep(0.3)
-        res = ser.read(49)
-        if len(res) >= 25 and res[1] == 0x03:
-            batt_soc = int.from_bytes(res[3:5], 'big')
-            batt_v = int.from_bytes(res[5:7], 'big') * 0.1
-            pv_v = int.from_bytes(res[21:23], 'big') * 0.1
-            pv_a = int.from_bytes(res[23:25], 'big') * 0.1
-            pv_w = round(pv_v * pv_a)
-            ac_v = int.from_bytes(res[27:29], 'big') * 0.1
-            grid_hz = int.from_bytes(res[29:31], 'big') * 0.01
-            ac_w = int.from_bytes(res[31:33], 'big')
-            ac_a = round(ac_w / ac_v, 2) if ac_v > 0 else 0
-            eff = round((ac_w / pv_w * 100), 1) if pv_w > 0 else 0
-            
-            payload = {
-                "logs": [{
-                    "id": f"usb-{int(time.time()*1000)}",
-                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "solarVolts": pv_v, "solarAmps": pv_a, "solarWatts": pv_w,
-                    "inverterVolts": ac_v, "inverterAmps": ac_a, "inverterWatts": ac_w,
-                    "efficiency": eff, "lossWatts": max(0, pv_w - ac_w),
-                    "gridFreq": grid_hz, "batterySoC": batt_soc, "systemMode": "hybrid"
-                }]
+def crc16(buf: bytes) -> int:
+    c = 0xFFFF
+    for b in buf:
+        c ^= b
+        for _ in range(8):
+            c = (c >> 1) ^ 0xA001 if (c & 1) else (c >> 1)
+    return c & 0xFFFF
+
+def read_regs(ser, addr: int, qty: int):
+    req = bytes([1, 3, (addr >> 8) & 0xFF, addr & 0xFF, (qty >> 8) & 0xFF, qty & 0xFF])
+    crc = crc16(req)
+    ser.reset_input_buffer()
+    ser.write(req + bytes([crc & 0xFF, (crc >> 8) & 0xFF]))
+    time.sleep(0.2)
+    res = ser.read(3 + qty * 2 + 2)
+    if len(res) >= 3 + qty * 2 + 2 and res[1] == 3 and res[2] == qty * 2:
+        return [int.from_bytes(res[3 + 2*i : 5 + 2*i], 'big') for i in range(qty)]
+    return None
+
+def s16(v): return v - 0x10000 if v >= 0x8000 else v
+
+ser = serial.Serial(PORT, BAUD, timeout=1.5)
+while True:
+    b0 = read_regs(ser, 0x0100, 16)
+    b1 = read_regs(ser, 0x0210, 16)
+    b2 = read_regs(ser, 0x0220, 6)
+    bf = read_regs(ser, 0x0204, 4)
+    if b0 and b1:
+        batt_soc, batt_v, batt_a = b0[0], b0[1] * 0.1, s16(b0[2]) * 0.1
+        pv_v, pv_a, pv_w = b0[7] * 0.1, b0[8] * 0.1, max(b0[9], b0[10])
+        ac_v, ac_w, load_a = b1[6] * 0.1, b1[11], b1[9] * 0.1
+        grid_hz = (b1[5] or b1[8]) * 0.01
+        heatsink_c = s16(b2[1]) * 0.1 if b2 else 0
+        payload = {"logs": [{
+            "id": f"usb-{int(time.time()*1000)}",
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "solarVolts": round(pv_v, 1), "solarAmps": round(pv_a, 1), "solarWatts": pv_w,
+            "inverterVolts": round(ac_v, 1), "inverterAmps": round(load_a or b1[7]*0.1, 2), "inverterWatts": ac_w,
+            "batteryVolts": round(batt_v, 1), "batteryAmps": round(batt_a, 1), "batterySoC": batt_soc,
+            "gridFreq": round(grid_hz, 2), "panelTemp": round(heatsink_c, 1),
+            "efficiency": 0, "lossWatts": 0, "systemMode": "hybrid",
+            "extra": {
+                "protocol": "powmr_srne", "machineState": b1[0], "mainsBypass": b1[0] == 4,
+                "chargeState": b0[11], "totalChargeWatts": b0[14],
+                "mainsVolts": round(b1[3]*0.1, 1), "mainsAmps": round(b1[4]*0.1, 2),
+                "acChargeAmps": round(b1[14]*0.1, 2), "loadAmps": round(load_a, 2), "loadPct": b1[15],
+                "dcdcTempC": round(s16(b2[0])*0.1, 1) if b2 else None,
+                "pvBattChargeAmps": round(b2[4]*0.1, 1) if b2 else None,
+                "faultCodes": ",".join(str(c) for c in (bf or []) if 0 < c < 256),
             }
-            try:
-                requests.post(API_URL, json=payload, timeout=2)
-                print(f"PV: {pv_v}V @ {pv_a}A ({pv_w}W) -> AC: {ac_v}V @ {ac_w}W ({eff}% eff) -> Logged!")
-            except Exception as e:
-                print(f"Failed to post to Sunny Side Up API: {e}")
-        time.sleep(3)
-except Exception as e:
-    print(f"Error: {e}")
+        }]}
+        requests.post(API_URL, json=payload, timeout=2)
+    time.sleep(3)
 `;
     navigator.clipboard.writeText(code);
     setCopiedCode(true);
@@ -756,7 +880,7 @@ except Exception as e:
                       onChange={(e) => setProtocol(e.target.value as any)}
                       className="bg-[#1A1C20] border border-slate-700 text-white text-[10px] font-mono px-2 py-1 outline-none cursor-pointer"
                     >
-                      <option value="modbus">PowMr Modbus RTU (Reg 0x0100..0x0115)</option>
+                      <option value="modbus">PowMr / SRNE Modbus RTU (0x0100, 0x0210, 0x0220, 0x0204)</option>
                       <option value="qpigs">Axpert ASCII (QPIGS Command)</option>
                     </select>
                   </div>

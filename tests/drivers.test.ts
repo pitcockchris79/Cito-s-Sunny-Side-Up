@@ -128,6 +128,76 @@ describe('PowMr / SRNE Modbus RTU Driver', () => {
     expect(reading!.batteryAmps).toBeGreaterThan(10);
     expect(reading!.panelTemp).toBe(36.5);
   });
+
+  it('decodes full SRNE P01/P02/Fault/F02D/Config blocks with exact register alignment and signed temps', () => {
+    // 0x0100..0x010F: SoC=88%, Batt=26.8V, BattA=-18.5A (charging), BattTemp=-2.5C (0xFFE7),
+    // PV=74.2V / 12.0A / 890W, ChargeState=2 (Boost CV), TotalChargePower=1120W
+    const b0 = [88, 268, 0x10000 - 185, 0x10000 - 25, 0, 0, 0, 742, 120, 890, 890, 2, 0, 0, 1120, 0];
+    // 0x0210..0x021F: MachineState=4 (Mains Bypass), Bus=392.0V, Mains=121.0V / 9.5A / 60.01Hz,
+    // Inv=120.5V / Ind=2.0A / 60.00Hz, LoadCurrA(0x0219)=6.4A, LoadW=760W, LoadVA=780VA, LineChgCurr(0x021E)=15.0A, Load%=25%
+    const b1 = [4, 0, 3920, 1210, 95, 6001, 1205, 20, 6000, 64, 0, 760, 780, 0, 150, 25];
+    // 0x0220..0x0225: DCDC=41.2C, Inv=44.8C, Trans=49.5C, Ambient=-1.0C (0xFFF6), Ibuck1(0x0224)=32.4A
+    const b2 = [412, 448, 495, 0x10000 - 10, 324, 0];
+    // 0x0204..0x0207: Fault [01] BatVoltLow + [14] OverloadInverter
+    const bFault = [1, 14, 0, 0];
+    // 0xF02D..0xF03F (19 regs): 32-bit LE word order for lifetime PV/Load kWh
+    const bStats = new Array(19).fill(0);
+    bStats[0] = 65;    // BatChgAHToday = 65 Ah
+    bStats[1] = 42;    // BatDischgAHToday = 42 Ah
+    bStats[2] = 48;    // GeneratEnergyToday = 4.8 kWh
+    bStats[3] = 36;    // UsedEnergyToday = 3.6 kWh
+    bStats[4] = 128;   // WorkDaysTotal = 128 days
+    bStats[11] = 0x2710; bStats[12] = 0x0001; // (1<<16)+10000 = 75536 -> 7553.6 kWh lifetime PV
+    bStats[13] = 0x1388; bStats[14] = 0x0000; // 5000 -> 500.0 kWh lifetime Load
+    bStats[15] = 12;   // LineChgAHToday = 12 Ah
+    bStats[16] = 15;   // LoadConsumLineToday = 1.5 kWh
+    bStats[18] = 95;   // LineWorkTimeToday = 95 min
+
+    const bCfg = {
+      outputPriority: 2,      // SBU
+      chargerPriority: 3,     // OSO
+      maxAcChargeAmps: 200,   // 20.0 A
+      maxTotalChargeAmps: 600,// 60.0 A
+      ratedBattVolts: 24,
+      batteryType: 8,         // LF08
+      boostVoltsRaw: 142,     // 28.4 V on 24V bank
+      floatVoltsRaw: 136,     // 27.2 V on 24V bank
+      battToUtilRaw: 122,     // 24.4 V on 24V bank
+      utilToBattRaw: 134,     // 26.8 V on 24V bank
+    };
+
+    const reading = decodePowMrBlocks(
+      { b0, b1, b2, bFault, bStats, bCfg },
+      getModelById('powmr-lmv3k24v-h')
+    );
+    expect(reading).not.toBeNull();
+    expect(reading!.inverterAmps).toBe(6.4); // prefers 0x0219 LoadCurrA over 0x0217 InvCurrA
+    expect(reading!.extra?.loadAmps).toBe(6.4);
+    expect(reading!.extra?.inverterInductiveAmps).toBe(2.0);
+    expect(reading!.extra?.acChargeAmps).toBe(15.0); // true 0x021E LineChgCurr, NOT 0x0219!
+    expect(reading!.extra?.chargeState).toBe(2);
+    expect(reading!.extra?.chargeStateLabel).toBe('Boost / Const Voltage');
+    expect(reading!.extra?.totalChargeWatts).toBe(1120);
+    expect(reading!.extra?.batteryTempC).toBe(-2.5);
+    expect(reading!.extra?.dcdcTempC).toBe(41.2);
+    expect(reading!.extra?.heatsinkTempC).toBe(44.8);
+    expect(reading!.extra?.transformerTempC).toBe(49.5);
+    expect(reading!.extra?.ambientTempC).toBe(-1.0);
+    expect(reading!.extra?.pvBattChargeAmps).toBe(32.4); // 0x0224 Ibuck1
+    expect(reading!.extra?.faultCodes).toBe('1,14');
+    expect(reading!.extra?.faultCodeCount).toBe(2);
+    expect(reading!.extra?.faultSummary).toBe('[01] BatVoltLow · [14] OverloadInverter');
+    expect(reading!.extra?.invPvTodayKwh).toBe(4.8);
+    expect(reading!.extra?.invPvTotalKwh).toBe(7553.6);
+    expect(reading!.extra?.invLoadTotalKwh).toBe(500.0);
+    expect(reading!.extra?.invBypassTodayMin).toBe(95);
+    expect(reading!.extra?.cfgOutputPriorityCode).toBe('SBU');
+    expect(reading!.extra?.cfgChargerPriorityCode).toBe('OSO');
+    expect(reading!.extra?.cfgBoostVolts).toBe(28.4);
+    expect(reading!.extra?.cfgFloatVolts).toBe(27.2);
+    expect(reading!.extra?.cfgBattToUtilVolts).toBe(24.4);
+    expect(reading!.extra?.cfgUtilToBattVolts).toBe(26.8);
+  });
 });
 
 describe('EG4 / LuxPower Modbus Driver', () => {
