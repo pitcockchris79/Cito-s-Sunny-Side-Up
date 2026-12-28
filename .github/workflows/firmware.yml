@@ -1,0 +1,52 @@
+name: Build ESP32-S3 Firmware
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "firmware/**"
+      - ".github/workflows/firmware.yml"
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-esp32s3-firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache PlatformIO packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: ${{ runner.os }}-pio-${{ hashFiles('firmware/esp32s3_powmr_wifi/platformio.ini') }}
+
+      - name: Install PlatformIO
+        run: pip install --upgrade platformio
+
+      - name: Build ESP32-S3-N16R8 firmware
+        run: pio run -d firmware/esp32s3_powmr_wifi -e esp32-s3-n16r8
+
+      - name: Package OTA binary & checksum
+        run: |
+          mkdir -p dist-firmware
+          cp firmware/esp32s3_powmr_wifi/.pio/build/esp32-s3-n16r8/firmware.bin dist-firmware/sunny-side-up-esp32s3-n16r8-ota.bin
+          (cd dist-firmware && sha256sum sunny-side-up-esp32s3-n16r8-ota.bin > SHA256SUMS.txt)
+          ls -lh dist-firmware/
+
+      - name: Upload ESP32-S3 OTA firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp32s3-n16r8-ota-firmware
+          path: dist-firmware/
+          retention-days: 90

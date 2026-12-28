@@ -228,7 +228,14 @@ CHECK_HOST="127.0.0.1"
 URL="http://\${CHECK_HOST}:\${APP_PORT}"
 LOG_FILE="\$APP_DIR/data/server.log"
 PID_FILE="\$APP_DIR/data/server.pid"
+STAMP_FILE="\$APP_DIR/data/server.build-mtime"
 mkdir -p "\$APP_DIR/data"
+
+build_mtime() {
+  if [[ -f "\$APP_DIR/dist/server.cjs" ]]; then
+    stat -c %Y "\$APP_DIR/dist/server.cjs" 2>/dev/null || stat -f %m "\$APP_DIR/dist/server.cjs" 2>/dev/null || true
+  fi
+}
 
 check_health() {
   if command -v curl >/dev/null 2>&1; then
@@ -236,6 +243,34 @@ check_health() {
   else
     "\$NODE_BIN" -e "fetch('\$URL/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" >/dev/null 2>&1
   fi
+}
+
+stop_server() {
+  local stopped=false
+  if [[ -f "\$PID_FILE" ]]; then
+    local pid
+    pid="\$(cat "\$PID_FILE" 2>/dev/null || true)"
+    if [[ -n "\$pid" ]] && kill -0 "\$pid" 2>/dev/null; then
+      kill "\$pid" 2>/dev/null || true
+      stopped=true
+    fi
+  fi
+  if command -v pkill >/dev/null 2>&1; then
+    if pkill -f "\$APP_DIR/dist/server.cjs" 2>/dev/null; then
+      stopped=true
+    fi
+  fi
+  rm -f "\$PID_FILE" "\$STAMP_FILE"
+  if [[ "\$stopped" == true ]]; then
+    for _ in \$(seq 1 15); do
+      if ! check_health; then
+        break
+      fi
+      sleep 0.2
+    done
+    return 0
+  fi
+  return 1
 }
 
 spawn_detached() {
@@ -264,13 +299,37 @@ open_url() {
 }
 
 if [[ "\${1:-}" == "stop" ]]; then
-  if [[ -f "\$PID_FILE" ]] && kill -0 "\$(cat "\$PID_FILE")" 2>/dev/null; then
-    kill "\$(cat "\$PID_FILE")" && rm -f "\$PID_FILE"
+  if stop_server; then
     echo "Sunny Side Up server stopped."
   else
     echo "Sunny Side Up server is not running."
   fi
   exit 0
+elif [[ "\${1:-}" == "restart" ]]; then
+  stop_server || true
+elif [[ "\${1:-}" == "update" ]]; then
+  NPM_BIN="\$(dirname "\$NODE_BIN")/npm"
+  [[ ! -x "\$NPM_BIN" ]] && NPM_BIN="\$(command -v npm || true)"
+  if command -v git >/dev/null 2>&1 && [[ -d "\$APP_DIR/.git" ]]; then
+    git -C "\$APP_DIR" pull --ff-only
+  fi
+  if [[ -n "\$NPM_BIN" && -x "\$NPM_BIN" ]]; then
+    "\$NPM_BIN" install --no-audit --no-fund
+    "\$NPM_BIN" run build
+  else
+    echo "Error: npm binary not found." >&2
+    exit 1
+  fi
+  stop_server || true
+fi
+
+if check_health && [[ -f "\$APP_DIR/dist/server.cjs" ]]; then
+  CUR_MTIME="\$(build_mtime)"
+  RUN_MTIME="\$(cat "\$STAMP_FILE" 2>/dev/null || true)"
+  if [[ -n "\$CUR_MTIME" && "\$CUR_MTIME" != "\$RUN_MTIME" ]]; then
+    echo "Detected updated Sunny Side Up build — restarting server..."
+    stop_server || true
+  fi
 fi
 
 if ! check_health; then
@@ -288,6 +347,8 @@ if ! check_health; then
     sleep 0.3
     SERVER_PID="\$(pgrep -nf "\$APP_DIR/dist/server.cjs" 2>/dev/null || true)"
     [[ -n "\$SERVER_PID" ]] && echo "\$SERVER_PID" > "\$PID_FILE"
+    CUR_MTIME="\$(build_mtime)"
+    [[ -n "\$CUR_MTIME" ]] && echo "\$CUR_MTIME" > "\$STAMP_FILE"
   fi
 
   READY=false
@@ -312,7 +373,7 @@ echo "Sunny Side Up is running at \$URL"
 open_url
 EOF
 chmod +x "$LAUNCHER"
-ok "Installed CLI launcher: $LAUNCHER (run 'sunny-side-up' or 'sunny-side-up stop')"
+ok "Installed CLI launcher: $LAUNCHER (run 'sunny-side-up', 'stop', 'restart', or 'update')"
 
 # Install Desktop Entry & Icon on Linux desktop environments
 if [[ "$(uname -s)" == "Linux" ]]; then
@@ -381,11 +442,33 @@ APP_URL="http://127.0.0.1:$PORT"
 if [[ "$NO_START" == false ]]; then
   PID_FILE="$INSTALL_DIR/data/server.pid"
   LOG_FILE="$INSTALL_DIR/data/server.log"
+  STAMP_FILE="$INSTALL_DIR/data/server.build-mtime"
 
-  # Stop previous instance started by this launcher if still alive
-  if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
-    kill "$(cat "$PID_FILE")" 2>/dev/null || true
-    sleep 0.5
+  # Stop previous instance (PID file or stray process matching dist/server.cjs)
+  STOPPED_ANY=false
+  if [[ -f "$PID_FILE" ]]; then
+    OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [[ -n "$OLD_PID" ]] && kill -0 "$OLD_PID" 2>/dev/null; then
+      kill "$OLD_PID" 2>/dev/null || true
+      STOPPED_ANY=true
+    fi
+  fi
+  if command -v pkill >/dev/null 2>&1; then
+    if pkill -f "$INSTALL_DIR/dist/server.cjs" 2>/dev/null; then
+      STOPPED_ANY=true
+    fi
+  fi
+  rm -f "$PID_FILE" "$STAMP_FILE"
+  if [[ "$STOPPED_ANY" == true ]]; then
+    for _ in $(seq 1 15); do
+      if command -v curl >/dev/null 2>&1; then
+        curl -fsS --max-time 1 "$APP_URL/api/health" >/dev/null 2>&1 || break
+      else
+        sleep 0.5
+        break
+      fi
+      sleep 0.2
+    done
   fi
 
   if [[ "$DEV_MODE" == true ]]; then
@@ -402,6 +485,8 @@ if [[ "$NO_START" == false ]]; then
     sleep 0.3
     SERVER_PID="$(pgrep -nf "$INSTALL_DIR/dist/server.cjs" 2>/dev/null || true)"
     [[ -n "$SERVER_PID" ]] && echo "$SERVER_PID" > "$PID_FILE"
+    STAMP_MTIME="$(stat -c %Y "$INSTALL_DIR/dist/server.cjs" 2>/dev/null || stat -f %m "$INSTALL_DIR/dist/server.cjs" 2>/dev/null || true)"
+    [[ -n "$STAMP_MTIME" ]] && echo "$STAMP_MTIME" > "$STAMP_FILE"
   fi
 
   READY=false
@@ -432,7 +517,7 @@ printf "${GREEN}☀  Sunny Side Up is ready!${RESET}\n"
 printf "   Dashboard URL : ${CYAN}%s${RESET}\n" "$APP_URL"
 printf "   Install Path  : %s\n" "$INSTALL_DIR"
 printf "   Config File   : %s\n" "$ENV_FILE"
-printf "   Launcher Cmd  : sunny-side-up  (stop: sunny-side-up stop)\n"
+printf "   Launcher Cmd  : sunny-side-up  (stop | restart | update)\n"
 if [[ ":$PATH:" != *":$HOME/.local/bin:"* ]]; then
   printf "   ${YELLOW}Note:${RESET} Add ~/.local/bin to PATH or run: %s\n" "$LAUNCHER"
 fi
