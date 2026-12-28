@@ -28,6 +28,7 @@
 #include <Update.h>
 #include <Preferences.h>
 #include <time.h>
+#include <esp_idf_version.h>
 #include <esp_task_wdt.h>
 #include <esp_system.h>
 #include "usb/usb_host.h"
@@ -1401,7 +1402,17 @@ void setup() {
          (int)esp_reset_reason(), (unsigned long)rtcWdtRebootCount, (unsigned)rtcWdtCooldownActive);
 
   // Hardware task watchdog (resets MCU if loop() ever freezes > 30s)
+#if defined(ESP_IDF_VERSION) && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
+  esp_task_wdt_config_t wdtCfg = {};
+  wdtCfg.timeout_ms = HW_WDT_TIMEOUT_SEC * 1000U;
+  wdtCfg.idle_core_mask = 0;
+  wdtCfg.trigger_panic = true;
+  if (esp_task_wdt_reconfigure(&wdtCfg) != ESP_OK) {
+    esp_task_wdt_init(&wdtCfg);
+  }
+#else
   esp_task_wdt_init(HW_WDT_TIMEOUT_SEC, true);
+#endif
   esp_task_wdt_add(nullptr);
 
   if (!LittleFS.begin(true)) {
